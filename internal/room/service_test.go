@@ -3,6 +3,7 @@ package room
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"path/filepath"
@@ -520,7 +521,7 @@ func TestSnapshotDescribesRoomFromCold(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	snap, err := s.Snapshot(ctx, r.ID, hlc.Stamp{}, 0)
+	snap, err := s.Snapshot(ctx, r.ID, Page{}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -538,12 +539,154 @@ func TestSnapshotDescribesRoomFromCold(t *testing.T) {
 	}
 	// Resuming from the cursor yields nothing new.
 	after, _ := hlc.ParseStamp(snap.Cursor)
-	again, err := s.Snapshot(ctx, r.ID, after, 0)
+	again, err := s.Snapshot(ctx, r.ID, Page{After: after}, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(again.Messages) != 0 {
 		t.Errorf("resuming from the cursor returned %d messages, want 0", len(again.Messages))
+	}
+	if _, err := s.Snapshot(ctx, r.ID, Page{After: after, Before: after}, 0); !errors.Is(err, ErrBadPage) {
+		t.Errorf("a page with both cursors: err = %v, want ErrBadPage", err)
+	}
+}
+
+// Opening a long room must cost one page, the newest, and that page must be
+// enough to walk back from and to resume the stream from without a gap.
+func TestSnapshotIsTheNewestPageAndPagesBack(t *testing.T) {
+	s, ctx := newTest(t)
+	r := mustRoom(t, s, ctx, "lounge")
+	if err := s.Join(ctx, r.ID, human("alice")); err != nil {
+		t.Fatal(err)
+	}
+	const total = 25
+	var posted []chat.Message
+	for i := range total {
+		m, err := s.Post(ctx, r.ID, human("alice"), fmt.Sprintf("line %02d", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		posted = append(posted, m)
+	}
+	// The join notice sorts first, so the log is one notice and 25 lines.
+
+	snap, err := s.Snapshot(ctx, r.ID, Page{}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Messages) != 10 {
+		t.Fatalf("newest page holds %d messages, want 10", len(snap.Messages))
+	}
+	if got := snap.Messages[9].Text; got != "line 24" {
+		t.Errorf("page ends with %q, want the newest line", got)
+	}
+	if got := snap.Messages[0].Text; got != "line 15" {
+		t.Errorf("page starts with %q, want line 15", got)
+	}
+	if !snap.More {
+		t.Error("a page that did not reach the start of the log must report more")
+	}
+	if snap.Cursor != posted[24].Cursor() || snap.Oldest != posted[15].Cursor() {
+		t.Errorf("cursors = %q..%q, want %q..%q", snap.Oldest, snap.Cursor, posted[15].Cursor(), posted[24].Cursor())
+	}
+	if snap.Arrived != posted[24].Arrived {
+		t.Errorf("arrived = %d, want the room's latest %d", snap.Arrived, posted[24].Arrived)
+	}
+
+	// Walk back page by page: every message once, oldest page last, and the
+	// final page says there is nothing before it.
+	seen := map[string]bool{}
+	for _, m := range snap.Messages {
+		seen[m.Cursor()] = true
+	}
+	oldest, _ := hlc.ParseStamp(snap.Oldest)
+	more := snap.More
+	for pages := 0; more; pages++ {
+		if pages > 5 {
+			t.Fatal("paging back did not terminate")
+		}
+		older, err := s.Snapshot(ctx, r.ID, Page{Before: oldest}, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range older.Messages {
+			if seen[m.Cursor()] {
+				t.Errorf("message %q returned twice", m.Text)
+			}
+			seen[m.Cursor()] = true
+		}
+		oldest, _ = hlc.ParseStamp(older.Oldest)
+		more = older.More
+	}
+	if len(seen) != total+1 {
+		t.Errorf("paging back visited %d messages, want %d", len(seen), total+1)
+	}
+}
+
+// The resume position of the newest page is the room's latest arrival, not the
+// page's. A message replicated late has an old stamp and so sits outside the
+// page, yet it carries the highest arrival number; resuming from the page's
+// own high-water mark would replay it and everything that came with it.
+func TestSnapshotResumesFromLatestArrivalNotThePage(t *testing.T) {
+	s, ctx := newTest(t)
+	r := mustRoom(t, s, ctx, "lounge")
+	if err := s.Join(ctx, r.ID, human("alice")); err != nil {
+		t.Fatal(err)
+	}
+	var newest chat.Message
+	for i := range 3 {
+		m, err := s.Post(ctx, r.ID, human("alice"), fmt.Sprintf("line %d", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		newest = m
+	}
+	// A peer's message from long ago arrives now.
+	late := chat.Message{
+		Node: "peer", Seq: 1, Room: r.ID, Kind: chat.KindChat,
+		Author: "zed", AuthorKind: chat.AuthorHuman, Text: "from before",
+		Stamp: hlc.Stamp{Wall: 1, Node: "peer"},
+	}
+	fresh, _, err := s.Store().InsertRemote(ctx, late)
+	if err != nil || !fresh {
+		t.Fatalf("inserting the late message: fresh=%v err=%v", fresh, err)
+	}
+	latest, err := s.Store().LatestArrival(ctx, r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if latest <= newest.Arrived {
+		t.Fatalf("the late message should carry the highest arrival; latest=%d newest=%d", latest, newest.Arrived)
+	}
+
+	snap, err := s.Snapshot(ctx, r.ID, Page{}, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range snap.Messages {
+		if m.Text == "from before" {
+			t.Fatal("the late message sorts before the newest page and must not be in it")
+		}
+	}
+	if snap.Arrived != latest {
+		t.Errorf("arrived = %d, want the room's latest arrival %d", snap.Arrived, latest)
+	}
+	// Streaming from there replays nothing: the late message is history now,
+	// reached by paging back.
+	replay, err := s.MessagesByArrival(ctx, r.ID, snap.Arrived, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(replay) != 0 {
+		t.Errorf("resuming from the snapshot replays %d messages, want 0", len(replay))
+	}
+	oldest, _ := hlc.ParseStamp(snap.Oldest)
+	older, err := s.MessagesBefore(ctx, r.ID, oldest, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(older) == 0 || older[0].Text != "from before" {
+		t.Errorf("paging back gave %+v, want the late message first", older)
 	}
 }
 
@@ -797,7 +940,7 @@ func TestDeleteRoomTombstonesAndHides(t *testing.T) {
 	if err := s.Touch(ctx, r.ID, human("bob")); !errors.Is(err, ErrRoomDeleted) {
 		t.Errorf("Touch: err = %v, want ErrRoomDeleted", err)
 	}
-	if _, err := s.Snapshot(ctx, r.ID, hlc.Stamp{}, 10); !errors.Is(err, ErrRoomDeleted) {
+	if _, err := s.Snapshot(ctx, r.ID, Page{}, 10); !errors.Is(err, ErrRoomDeleted) {
 		t.Errorf("Snapshot: err = %v, want ErrRoomDeleted", err)
 	}
 	if _, err := s.SetRoomMeta(ctx, r.ID, "", "", chat.RoomOpen); !errors.Is(err, ErrRoomDeleted) {

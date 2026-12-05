@@ -268,11 +268,11 @@ func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRoom(w http.ResponseWriter, r *http.Request) {
-	after, ok := cursorParam(w, r)
+	page, ok := pageParams(w, r)
 	if !ok {
 		return
 	}
-	snap, err := s.svc.Snapshot(r.Context(), r.PathValue("id"), after, limitParam(r))
+	snap, err := s.svc.Snapshot(r.Context(), r.PathValue("id"), page, limitParam(r))
 	if err != nil {
 		s.failErr(w, err)
 		return
@@ -354,8 +354,11 @@ func stateVerb(state chat.RoomState) string {
 
 // --- messages ---------------------------------------------------------------
 
+// handleMessages reads one page of a room's log. With no cursor it reads from
+// the beginning, as it always has; `before` is how a client scrolls back from
+// the newest page a snapshot gave it.
 func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
-	after, ok := cursorParam(w, r)
+	page, ok := pageParams(w, r)
 	if !ok {
 		return
 	}
@@ -364,19 +367,27 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		s.failErr(w, err)
 		return
 	}
-	msgs, err := s.svc.Messages(r.Context(), id, after, limitParam(r))
+	limit := limitParam(r)
+	var msgs []chat.Message
+	var err error
+	if !page.Before.IsZero() {
+		msgs, err = s.svc.MessagesBefore(r.Context(), id, page.Before, limit)
+	} else {
+		msgs, err = s.svc.Messages(r.Context(), id, page.After, limit)
+	}
 	if err != nil {
 		s.failErr(w, err)
 		return
 	}
-	cursor := after
+	newest, oldest := page.After, page.Before
 	if len(msgs) > 0 {
-		cursor = msgs[len(msgs)-1].Stamp
+		newest, oldest = msgs[len(msgs)-1].Stamp, msgs[0].Stamp
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"messages": msgs,
-		"cursor":   cursor.String(),
-		"more":     len(msgs) == chat.PageSize,
+		"cursor":   newest.String(),
+		"oldest":   oldest.String(),
+		"more":     len(msgs) == limit,
 	})
 }
 
@@ -448,7 +459,7 @@ func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
 		s.failErr(w, err)
 		return
 	}
-	snap, err := s.svc.Snapshot(r.Context(), id, hlc.Stamp{}, limitParam(r))
+	snap, err := s.svc.Snapshot(r.Context(), id, room.Page{}, limitParam(r))
 	if err != nil {
 		s.failErr(w, err)
 		return
@@ -545,14 +556,24 @@ func bearer(r *http.Request) string {
 	return strings.TrimSpace(r.URL.Query().Get("token"))
 }
 
-func cursorParam(w http.ResponseWriter, r *http.Request) (hlc.Stamp, bool) {
-	raw := r.URL.Query().Get("after")
-	st, err := hlc.ParseStamp(raw)
-	if err != nil {
+// pageParams reads the `after` and `before` cursors. Both at once is refused:
+// a page is read in one direction.
+func pageParams(w http.ResponseWriter, r *http.Request) (room.Page, bool) {
+	var page room.Page
+	var err error
+	if page.After, err = hlc.ParseStamp(r.URL.Query().Get("after")); err != nil {
 		fail(w, http.StatusBadRequest, "invalid cursor: "+err.Error())
-		return hlc.Stamp{}, false
+		return room.Page{}, false
 	}
-	return st, true
+	if page.Before, err = hlc.ParseStamp(r.URL.Query().Get("before")); err != nil {
+		fail(w, http.StatusBadRequest, "invalid cursor: "+err.Error())
+		return room.Page{}, false
+	}
+	if !page.After.IsZero() && !page.Before.IsZero() {
+		fail(w, http.StatusBadRequest, room.ErrBadPage.Error())
+		return room.Page{}, false
+	}
+	return page, true
 }
 
 func limitParam(r *http.Request) int {
@@ -601,7 +622,8 @@ func (s *Server) failErr(w http.ResponseWriter, err error) {
 	case errors.Is(err, room.ErrClosed):
 		fail(w, http.StatusConflict, err.Error())
 	case errors.Is(err, room.ErrEmpty), errors.Is(err, room.ErrTooLong),
-		errors.Is(err, room.ErrBadName), errors.Is(err, room.ErrInvalid):
+		errors.Is(err, room.ErrBadName), errors.Is(err, room.ErrInvalid),
+		errors.Is(err, room.ErrBadPage):
 		fail(w, http.StatusBadRequest, err.Error())
 	default:
 		s.log.Error("request failed", "err", err)
