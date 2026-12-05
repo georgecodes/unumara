@@ -1,5 +1,7 @@
 # chatagents
 
+[![CI](https://github.com/georgecodes/chat-agents/actions/workflows/ci.yml/badge.svg)](https://github.com/georgecodes/chat-agents/actions/workflows/ci.yml)
+
 A chat room you can talk in, that LLMs can take part in, spread across the
 machines you own.
 

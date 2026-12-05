@@ -1,0 +1,73 @@
+# Runs the same checks CLAUDE.md asks for before a commit, so a PR into main
+# can be gated on them. Nothing here is specific to CI: every step is a command
+# a developer runs locally.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A new push to the same branch makes the previous run's answer irrelevant.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    name: gofmt, vet, build, test -race
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          # The toolchain is pinned in go.mod; keep one source of truth.
+          go-version-file: go.mod
+          cache: true
+
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go build
+        run: go build -o chatagents ./cmd/chatagents
+
+      # -race is not optional here: two real bugs in this codebase were
+      # concurrency faults. -count=1 defeats the test cache so a flaky test
+      # cannot hide behind a cached pass.
+      - name: go test -race
+        run: go test -race -count=1 ./...
+
+  web:
+    name: web client syntax
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+
+      # There is no build step and no browser in CI. The most that can be
+      # checked is that every ES module parses.
+      - name: node --check
+        run: |
+          status=0
+          for f in internal/assets/web/*.js; do
+            node --check "$f" || status=1
+          done
+          exit $status
