@@ -98,6 +98,11 @@ func New(svc *room.Service, opts Options) *Server {
 	s.mux.HandleFunc("PATCH /api/templates/{id}", s.handlePatchTemplate)
 	s.mux.HandleFunc("DELETE /api/templates/{id}", s.handleDeleteTemplate)
 
+	s.mux.HandleFunc("GET /api/prompts", s.handleListPrompts)
+	s.mux.HandleFunc("POST /api/prompts", s.handleCreatePrompt)
+	s.mux.HandleFunc("PATCH /api/prompts/{id}", s.handlePatchPrompt)
+	s.mux.HandleFunc("DELETE /api/prompts/{id}", s.handleDeletePrompt)
+
 	s.mux.HandleFunc("GET /api/openapi.yaml", s.handleSpec)
 	s.mux.HandleFunc("/api/", s.handleAPIFallback)
 
@@ -500,6 +505,7 @@ var apiRoutes = map[string]string{
 	"/api/rooms":        "GET, POST",
 	"/api/agents":       "GET, POST",
 	"/api/templates":    "GET, POST",
+	"/api/prompts":      "GET, POST",
 	"/api/openapi.yaml": "GET",
 }
 
@@ -520,6 +526,9 @@ func (s *Server) handleAPIFallback(w http.ResponseWriter, r *http.Request) {
 			return
 		case "templates":
 			fail(w, http.StatusMethodNotAllowed, "method not allowed on this template endpoint")
+			return
+		case "prompts":
+			fail(w, http.StatusMethodNotAllowed, "method not allowed on this prompt endpoint")
 			return
 		}
 	}

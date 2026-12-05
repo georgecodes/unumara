@@ -45,6 +45,10 @@ type AgentWrite struct {
 	// nothing wrong to lose. The node taking the request has the room in
 	// hand; carrying it removes the race rather than reporting it.
 	Room *chat.Room `json:"room,omitempty"`
+	// Prompt is the saved prompt Spec.Prompt names, carried for the same
+	// reason as Room: it was saved a moment ago on the node taking the
+	// request, and the home node may not have it yet.
+	Prompt *chat.Prompt `json:"prompt,omitempty"`
 }
 
 // agentWriteResult is the home node's answer. The status is carried so the
@@ -226,6 +230,12 @@ func (h *Handler) handleAgentWrite(w http.ResponseWriter, r *http.Request) {
 				"room", req.Room.ID, "peer", from, "err", err)
 		}
 	}
+	if req.Prompt != nil {
+		if _, err := h.svc.ApplyPrompt(r.Context(), *req.Prompt, from); err != nil {
+			h.log.Warn("applying the prompt carried with an agent write",
+				"prompt", req.Prompt.ID, "peer", from, "err", err)
+		}
+	}
 
 	switch req.Op {
 	case OpCreate:
@@ -318,11 +328,12 @@ func AgentWriteStatus(err error) int {
 	case errors.Is(err, room.ErrNotHome):
 		return http.StatusConflict
 	case errors.Is(err, room.ErrAgentDeleted), errors.Is(err, room.ErrTemplateDeleted),
-		errors.Is(err, room.ErrRoomDeleted):
+		errors.Is(err, room.ErrPromptDeleted), errors.Is(err, room.ErrRoomDeleted):
 		return http.StatusGone
 	case errors.Is(err, room.ErrBadName), errors.Is(err, room.ErrInvalid):
 		return http.StatusBadRequest
-	case errors.Is(err, store.ErrAgentNameTaken), errors.Is(err, store.ErrTemplateNameTaken):
+	case errors.Is(err, store.ErrAgentNameTaken), errors.Is(err, store.ErrTemplateNameTaken),
+		errors.Is(err, store.ErrPromptNameTaken):
 		return http.StatusConflict
 	case errors.Is(err, store.ErrNotFound):
 		return http.StatusNotFound

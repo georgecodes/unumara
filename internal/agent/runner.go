@@ -88,6 +88,13 @@ type Runner struct {
 	draftAt    time.Time
 	draftShown bool
 
+	// promptMissing is set when the agent names a saved prompt this node
+	// cannot read — deleted, or not replicated here yet — and so ran its last
+	// turn on the built-in text instead. Reported rather than only logged: the
+	// operator who deleted the prompt is probably looking at the panel, not
+	// at this machine's log.
+	promptMissing string
+
 	// --- reported status ---
 	state     chat.AgentRunState
 	lastErr   string
@@ -144,8 +151,12 @@ func (r *Runner) Config() chat.Agent { return r.cfg }
 func (r *Runner) Status() chat.AgentStatus {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	lastErr := r.lastErr
+	if lastErr == "" && r.promptMissing != "" {
+		lastErr = "saved prompt " + r.promptMissing + " is not available on this node; using the built-in prompt"
+	}
 	return chat.AgentStatus{
-		Agent: r.cfg, State: r.state, LastError: r.lastErr,
+		Agent: r.cfg, State: r.state, LastError: lastErr,
 		LastSpoke: r.lastSpoke, Turns: r.turns, Waiting: r.waiting,
 	}
 }
@@ -475,7 +486,7 @@ func (r *Runner) takeTurn(ctx context.Context, nudge string) {
 	defer r.retractDraft()
 
 	r.setState(chat.RunThinking, nil)
-	act, text, err := r.think(ctx, Conversation(r.cfg, history, here, r.caps.Tools, nudge))
+	act, text, err := r.think(ctx, ConversationWith(r.promptText(ctx), r.cfg, history, here, r.caps.Tools, nudge))
 
 	// Whether it spoke or passed, this was its turn: the cooldown starts and
 	// what it was shown counts as dealt with, or a model that keeps passing
@@ -549,6 +560,26 @@ func (r *Runner) noteSpoke() {
 	r.turns++
 	r.lastSpoke = &now
 	r.mu.Unlock()
+}
+
+// promptText fetches the saved prompt the agent names, afresh for every turn
+// so an edit made anywhere takes effect at the next one. A prompt that cannot
+// be read here is reported in the status and the built-in text used instead:
+// a deleted prompt should not silence twenty agents, and the operator can see
+// which ones need repointing.
+func (r *Runner) promptText(ctx context.Context) string {
+	text, err := r.svc.PromptText(ctx, r.cfg.Prompt)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err != nil {
+		if r.promptMissing != r.cfg.Prompt {
+			r.log.Warn("saved prompt unavailable; using the built-in", "prompt", r.cfg.Prompt, "err", err)
+		}
+		r.promptMissing = r.cfg.Prompt
+		return ""
+	}
+	r.promptMissing = ""
+	return text
 }
 
 // think asks the model for a turn and interprets it as an optional action plus

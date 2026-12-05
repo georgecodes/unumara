@@ -219,6 +219,7 @@
                       title="The model is loaded in memory on its node">in memory</span>
                 <span class="muted small">on {{ nodeName(a.agent.home) }}</span>
                 <span class="muted small">{{ a.agent.mode }}</span>
+                <span v-if="a.agent.prompt" class="muted small" title="The saved system prompt this agent runs on">prompt: {{ promptName(a.agent.prompt) }}</span>
                 <span v-if="a.turns" class="muted small">{{ a.turns }} turn(s)</span>
               </div>
               <p v-if="a.last_error" class="error small agent-err">{{ a.last_error }}</p>
@@ -252,6 +253,7 @@
                   <strong>{{ t.name }}</strong>
                   <span v-if="t.model" class="muted small">{{ t.model }}</span>
                   <span class="muted small">{{ t.mode }}</span>
+                  <span v-if="t.prompt" class="muted small">prompt: {{ promptName(t.prompt) }}</span>
                 </div>
                 <p v-if="t.persona" class="muted small persona">{{ t.persona }}</p>
                 <div v-if="canWrite" class="agent-actions">
@@ -260,6 +262,56 @@
                 </div>
               </li>
             </ul>
+          </details>
+
+          <details v-if="prompts.length || canWrite" class="templates prompts">
+            <summary>System prompts <span v-if="prompts.length" class="count-chip">{{ prompts.length }}</span></summary>
+            <p class="muted small">
+              The system prompt tells a model how the room works and how to respond. The one
+              built in suits most models; save your own to change the wording, and point agents at it.
+              Agents read it afresh each turn, so an edit takes effect at once.
+            </p>
+            <ul class="template-list">
+              <li v-for="p in prompts" :key="p.id">
+                <div class="agent-head">
+                  <strong>{{ p.name }}</strong>
+                  <span class="muted small">{{ p.text.length }} chars</span>
+                </div>
+                <div v-if="canWrite" class="agent-actions">
+                  <button type="button" class="ghost" @click="editPrompt(p)">Edit</button>
+                  <button type="button" class="ghost danger" @click="removePrompt(p)">Delete</button>
+                </div>
+              </li>
+            </ul>
+            <div v-if="canWrite && !promptForm" class="agent-actions">
+              <button type="button" class="ghost" @click="newPrompt"
+                      title="Start from the built-in prompt and change it">New prompt</button>
+            </div>
+
+            <form v-if="promptForm && canWrite" class="agent-form prompt-form" @submit.prevent="savePrompt">
+              <h3>{{ promptForm.id ? 'Edit ' + promptForm.name : 'New system prompt' }}</h3>
+              <label>
+                Name
+                <input v-model.trim="promptForm.name" maxlength="64" autocomplete="off"
+                       placeholder="e.g. terse, for small models" :disabled="busy">
+              </label>
+              <label>
+                Prompt
+                <textarea v-model="promptForm.text" rows="18" spellcheck="false" :disabled="busy"></textarea>
+                <span class="muted small">
+                  Placeholders, filled in for each agent and each turn:
+                  <code v-for="ph in placeholders" :key="ph" v-text="'{{' + ph + '}}'"></code>.
+                  Actions and the personality are appended if their placeholders are left out.
+                </span>
+              </label>
+              <p v-if="promptError" class="error small">{{ promptError }}</p>
+              <div class="row">
+                <button type="submit" :disabled="busy || !promptForm.name || !promptForm.text.trim()">
+                  {{ busy ? 'Saving…' : (promptForm.id ? 'Save' : 'Create') }}
+                </button>
+                <button type="button" class="ghost" @click="cancelPromptForm" :disabled="busy">Cancel</button>
+              </div>
+            </form>
           </details>
 
           <form v-if="agentForm && canWrite" class="agent-form" @submit.prevent="saveAgent">
@@ -327,6 +379,17 @@
                   <option v-for="m in MODES" :key="m.value" :value="m.value">{{ m.label }}</option>
                 </select>
                 <span class="muted small">{{ (MODES.find(m => m.value === agentForm.mode) || {}).hint }}</span>
+              </label>
+
+              <label>
+                System prompt
+                <select v-model="agentForm.prompt" :disabled="busy">
+                  <option value="">Built in</option>
+                  <option v-for="p in prompts" :key="p.id" :value="p.id">{{ p.name }}</option>
+                  <option v-if="agentForm.prompt && !prompts.some(p => p.id === agentForm.prompt)"
+                          :value="agentForm.prompt">missing prompt</option>
+                </select>
+                <span class="muted small">How the room works, as told to the model. Saved ones are in the System prompts list.</span>
               </label>
             </div>
 

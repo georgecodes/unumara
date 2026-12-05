@@ -7,6 +7,7 @@ import { openStream } from './stream.js';
 import {
   MODES, blankAgent, formFor, specFrom, stateLabel, modelsByNode, inMemory, modelSummary,
   fillFromTemplate, templateSpecFrom,
+  blankPrompt, promptFormFor, promptSpecFrom, promptLabel,
 } from './agents.js';
 
 const { createApp, ref, reactive, computed, nextTick, onBeforeUnmount } = Vue;
@@ -78,6 +79,11 @@ createApp({
     const agentError = ref('');
     const hostsAgents = ref(false);
     const templates = ref([]);
+    const prompts = ref([]);
+    const defaultPrompt = ref('');
+    const placeholders = ref([]);
+    const promptForm = ref(null);
+    const promptError = ref('');
 
     const showNewRoom = ref(false);
     const newRoomName = ref('');
@@ -766,6 +772,11 @@ createApp({
         // another node should turn up here without a reload.
         const saved = await api.templates();
         templates.value = saved.templates || [];
+        // So do prompts, for the same reason.
+        const sys = await api.prompts();
+        prompts.value = sys.prompts || [];
+        defaultPrompt.value = sys.default || '';
+        placeholders.value = sys.placeholders || [];
       } catch (err) {
         handle(err);
       }
@@ -840,12 +851,79 @@ createApp({
       }
     }
 
+    // --- system prompts -----------------------------------------------------
+    //
+    // A prompt is the protocol text every agent is given — how the room
+    // works, how to respond — saved in place of the one built in. An agent
+    // names one by id and reads it afresh each turn, so editing a prompt
+    // changes every agent using it without touching their records.
+
+    const promptName = (id) => promptLabel(id, prompts.value);
+
+    function newPrompt() {
+      if (!canWrite.value) return;
+      promptError.value = '';
+      promptForm.value = blankPrompt(defaultPrompt.value);
+    }
+
+    function editPrompt(p) {
+      if (!canWrite.value) return;
+      promptError.value = '';
+      promptForm.value = promptFormFor(p);
+    }
+
+    function cancelPromptForm() {
+      promptForm.value = null;
+      promptError.value = '';
+    }
+
+    async function savePrompt() {
+      const form = promptForm.value;
+      if (!form || !canWrite.value || busy.value) return;
+      const spec = promptSpecFrom(form);
+      if (!spec.name || !spec.text.trim()) return;
+      promptError.value = '';
+      try {
+        const saved = form.id
+          ? await api.patchPrompt(form.id, spec)
+          : await api.createPrompt(spec);
+        promptForm.value = null;
+        // A prompt saved while the agent form is open is almost always the
+        // one the agent is meant to use.
+        if (agentForm.value && !form.id) agentForm.value.prompt = saved.id;
+        await loadAgents();
+        notice.value = `Saved prompt "${saved.name}".`;
+      } catch (err) {
+        if (err instanceof ApiError && err.expired) handle(err);
+        else promptError.value = err.message || String(err);
+      }
+    }
+
+    async function removePrompt(p) {
+      if (!canWrite.value) return;
+      const users = agents.value.filter((a) => a.agent.prompt === p.id).length;
+      const warning = users
+        ? ` ${users} agent(s) use it and will fall back to the built-in prompt.`
+        : '';
+      if (!window.confirm(`Delete the prompt "${p.name}"?${warning}`)) return;
+      try {
+        await api.deletePrompt(p.id);
+        if (agentForm.value && agentForm.value.prompt === p.id) agentForm.value.prompt = '';
+        if (promptForm.value && promptForm.value.id === p.id) promptForm.value = null;
+        await loadAgents();
+      } catch (err) {
+        if (err instanceof ApiError && err.expired) handle(err);
+        else promptError.value = err.message || String(err);
+      }
+    }
+
     function toggleAgents() {
       showAgents.value = !showAgents.value;
       if (!showAgents.value) {
         if (agentTimer) clearInterval(agentTimer);
         agentTimer = null;
         agentForm.value = null;
+        promptForm.value = null;
         return;
       }
       loadAgents();
@@ -966,6 +1044,8 @@ createApp({
       toggleAgents, newAgent, editAgent, cancelAgentForm, saveAgent,
       setAgentEnabled, removeAgent, loadAgents,
       templates, templateModelMissing, applyTemplate, useTemplate, saveTemplate, removeTemplate,
+      prompts, placeholders, promptForm, promptError, promptName,
+      newPrompt, editPrompt, cancelPromptForm, savePrompt, removePrompt,
     };
   },
 }).mount('#app');

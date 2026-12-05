@@ -21,6 +21,7 @@ type TemplateSpec struct {
 	Name    string            `json:"name"`
 	Model   string            `json:"model"`
 	Persona *string           `json:"persona"`
+	Prompt  *string           `json:"prompt"`
 	Mode    chat.AgentMode    `json:"mode"`
 	Params  *chat.AgentParams `json:"params"`
 }
@@ -50,6 +51,9 @@ func (s *Service) CreateTemplate(ctx context.Context, spec TemplateSpec) (chat.A
 		Params: chat.DefaultAgentParams(),
 	}
 	if err := applyTemplateSpec(&t, spec); err != nil {
+		return chat.AgentTemplate{}, err
+	}
+	if err := s.requirePrompt(ctx, t.Prompt); err != nil {
 		return chat.AgentTemplate{}, err
 	}
 	if t.Name == "" {
@@ -91,6 +95,11 @@ func (s *Service) UpdateTemplate(ctx context.Context, id string, spec TemplateSp
 	before := t.Name
 	if err := applyTemplateSpec(&t, spec); err != nil {
 		return chat.AgentTemplate{}, err
+	}
+	if spec.Prompt != nil {
+		if err := s.requirePrompt(ctx, t.Prompt); err != nil {
+			return chat.AgentTemplate{}, err
+		}
 	}
 	if !strings.EqualFold(before, t.Name) {
 		free, err := s.store.TemplateNameAvailable(ctx, t.Name, t.ID)
@@ -174,6 +183,10 @@ func (s *Service) FromTemplate(ctx context.Context, spec AgentSpec) (AgentSpec, 
 		persona := t.Persona
 		spec.Persona = &persona
 	}
+	if spec.Prompt == nil {
+		prompt := t.Prompt
+		spec.Prompt = &prompt
+	}
 	if spec.Mode == "" {
 		spec.Mode = t.Mode
 	}
@@ -208,6 +221,9 @@ func applyTemplateSpec(t *chat.AgentTemplate, spec TemplateSpec) error {
 			return fmt.Errorf("%w: personality is longer than %d characters", ErrInvalid, MaxPersonaRunes)
 		}
 		t.Persona = strings.TrimSpace(*spec.Persona)
+	}
+	if spec.Prompt != nil {
+		t.Prompt = strings.TrimSpace(*spec.Prompt)
 	}
 	if spec.Mode != "" {
 		if !spec.Mode.Valid() {

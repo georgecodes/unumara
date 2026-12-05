@@ -230,7 +230,7 @@ func (h *Handler) catchUp(r *http.Request, have map[string]int64, limit int) (Sy
 // syncBatch is shared by pull and push catch-up. The wire format stays the
 // same, including for a peer that can accept connections but cannot dial back.
 //
-// Metadata — rooms, nodes, agents, templates, presence — has no watermark, so
+// Metadata — rooms, nodes, agents, templates, prompts, presence — has no watermark, so
 // it goes whole: a pull includes it in every reply, since the caller cannot say
 // what it already holds, and the push side sends it with its first batch only.
 func syncBatch(ctx context.Context, svc *room.Service, have map[string]int64, limit int, metadata bool) (SyncResponse, error) {
@@ -318,6 +318,13 @@ func appendMetadata(ctx context.Context, svc *room.Service, envs []Envelope) ([]
 	}
 	for i := range templates {
 		envs = append(envs, Envelope{Kind: KindTemplate, Template: &templates[i]})
+	}
+	prompts, err := svc.Store().PromptsAll(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range prompts {
+		envs = append(envs, Envelope{Kind: KindPrompt, Prompt: &prompts[i]})
 	}
 	return envs, nil
 }

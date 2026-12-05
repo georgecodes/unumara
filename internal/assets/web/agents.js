@@ -29,6 +29,8 @@ export function blankAgent(roomID, homeNode) {
     name: '',
     model: '',
     persona: '',
+    // prompt is the id of a saved system prompt; '' is the built-in one.
+    prompt: '',
     mode: 'passive',
     enabled: true,
     params: defaultParams(),
@@ -49,6 +51,7 @@ export function fillFromTemplate(form, tpl, models) {
   form.name = tpl.name;
   form.model = (models || []).includes(tpl.model) ? tpl.model : '';
   form.persona = tpl.persona || '';
+  form.prompt = tpl.prompt || '';
   form.mode = tpl.mode || 'passive';
   form.params = { ...defaultParams(), ...(tpl.params || {}) };
   return form;
@@ -61,6 +64,7 @@ export function templateSpecFrom(source, name) {
     name: (name || source.name || '').trim(),
     model: source.model || '',
     persona: source.persona || '',
+    prompt: source.prompt || '',
     mode: source.mode || 'passive',
     params: {
       temperature: Number(source.params.temperature),
@@ -73,6 +77,31 @@ export function templateSpecFrom(source, name) {
   };
 }
 
+// blankPrompt is the prompt editor's starting state: the built-in text, so
+// the usual change — a tweak to the wording — starts from what runs today.
+export function blankPrompt(defaultText) {
+  return { id: '', name: '', text: defaultText || '' };
+}
+
+// promptFormFor copies a saved prompt into the editor.
+export function promptFormFor(prompt) {
+  return { id: prompt.id, name: prompt.name, text: prompt.text || '' };
+}
+
+// promptSpecFrom reduces the editor to what the API takes.
+export function promptSpecFrom(form) {
+  return { name: form.name.trim(), text: form.text };
+}
+
+// promptLabel names the prompt an agent or template uses, for the list. An id
+// nothing here resolves is shown as such rather than hidden: it may be a
+// prompt deleted from under the agent, which is worth seeing.
+export function promptLabel(id, prompts) {
+  if (!id) return '';
+  const p = (prompts || []).find((x) => x.id === id);
+  return p ? p.name : 'missing prompt';
+}
+
 // formFor copies an existing agent into an editable form, so cancelling an
 // edit cannot leave half-typed values in the list.
 export function formFor(agent) {
@@ -83,6 +112,7 @@ export function formFor(agent) {
     name: agent.name,
     model: agent.model,
     persona: agent.persona || '',
+    prompt: agent.prompt || '',
     mode: agent.mode,
     enabled: agent.enabled,
     params: { ...defaultParams(), ...(agent.params || {}) },
@@ -99,6 +129,7 @@ export function specFrom(form, { creating }) {
     name: form.name.trim(),
     model: form.model,
     persona: form.persona,
+    prompt: form.prompt || '',
     mode: form.mode,
     enabled: form.enabled,
     params: {

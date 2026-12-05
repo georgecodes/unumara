@@ -144,6 +144,18 @@ store produces a message no subscriber ever hears about.
   stamp, like rooms. A `POST /api/agents` naming a template is expanded on the
   node that took the request, before any proxying, because that node is the
   one certain to hold what the operator just saved (`Service.FromTemplate`).
+- **Saved system prompts are a reference, not a copy.** An agent's record
+  names a prompt by id and the runner re-reads the text every turn, so an edit
+  reaches every agent using it without a record write or a restart. The
+  built-in text is `agent.DefaultPrompt`, written in the same `{{placeholders}}`
+  a saved one uses, and `RenderPrompt` serves both; the actions and persona
+  sections are appended when a prompt leaves them out, because the parser
+  enforces the commands regardless. Prompts replicate like templates, and a
+  proxied agent write carries the prompt record for the same reason it carries
+  the room, and is refused when the home node publishes a schema older than
+  `store.PromptsSchema`, because that build drops the field without a word. A
+  prompt that is gone makes the agent fall back to the built-in text and say
+  so in its status, never go silent.
 - **Drafts never touch the log or the wire.** `EventDraft` is an agent's
   partial reply, published straight to local subscribers by
   `Service.PublishDraft`, with no arrival number so it never moves a resume

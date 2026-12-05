@@ -519,6 +519,58 @@ func TestSystemPromptDescribesTheRoom(t *testing.T) {
 	}
 }
 
+// A saved prompt replaces the built-in text, with the same facts filled in.
+func TestRenderPromptFillsPlaceholders(t *testing.T) {
+	a := testAgent(chat.Room{ID: "r"}, func(a *chat.Agent) {
+		a.Persona = "A grumpy lighthouse keeper."
+		a.Mode = chat.ModeAssertive
+	})
+	here := []chat.Participant{{Name: "marina"}, {Name: "george"}, {Name: "ada"}}
+
+	// Empty means the built-in, byte for byte.
+	if RenderPrompt("", a, here, false) != SystemPrompt(a, here, false) {
+		t.Error("an empty prompt should render the built-in one")
+	}
+	if !strings.Contains(DefaultPrompt, "{{name}}") || strings.Contains(SystemPrompt(a, here, false), "{{") {
+		t.Error("the built-in prompt should be written in placeholders and render without any left")
+	}
+
+	got := RenderPrompt("Hi {{name}}. With: {{here}}. Limit {{max_chars}}. Quiet: {{pass}}.\n{{mode}}", a, here, false)
+	for _, want := range []string{
+		"Hi marina.", "With: george, ada.", "Limit 4000.", "Quiet: " + PassToken + ".",
+		"You are assertive",
+		// Left out of the text, so appended: the parser enforces these
+		// commands, and the persona is the one thing written for this agent.
+		"/wave", "Your personality and style:\nA grumpy lighthouse keeper.",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("rendered prompt lacks %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "{{") {
+		t.Errorf("a placeholder survived:\n%s", got)
+	}
+
+	// Placed explicitly, the sections land where the text puts them and are
+	// not appended again.
+	got = RenderPrompt("{{persona}}\n---\n{{actions}}\n---\nend", a, here, true)
+	if strings.Count(got, "Actions you can take:") != 1 || strings.Count(got, "lighthouse keeper") != 1 {
+		t.Errorf("sections duplicated or lost:\n%s", got)
+	}
+	if !strings.HasSuffix(got, "end") {
+		t.Errorf("appended something after an explicit placement:\n%s", got)
+	}
+	// No persona renders as nothing, not as an empty heading.
+	a.Persona = ""
+	if got := RenderPrompt("x{{persona}}", a, nil, false); strings.Contains(got, "personality") {
+		t.Errorf("empty persona rendered a heading: %q", got)
+	}
+	// Alone in the room.
+	if got := RenderPrompt("{{here}}", a, nil, false); !strings.HasPrefix(got, "only you") {
+		t.Errorf("empty room = %q", got)
+	}
+}
+
 func TestConversationShape(t *testing.T) {
 	a := testAgent(chat.Room{ID: "r"}, nil)
 	history := []chat.Message{
@@ -1274,6 +1326,65 @@ func TestAnObserverIsNotInTheSystemPrompt(t *testing.T) {
 		return
 	}
 	t.Error("the prompt does not say who is present at all")
+}
+
+// A running agent is given the saved prompt it names, re-read each turn so an
+// edit takes effect at the next one; a prompt that disappears is reported and
+// the built-in text used instead rather than the agent going silent.
+func TestRunnerUsesTheSavedPromptAndFallsBack(t *testing.T) {
+	svc, rm, ctx := newRoomService(t)
+	say := func(text string) {
+		t.Helper()
+		if _, err := svc.Post(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}, text); err != nil {
+			t.Fatal(err)
+		}
+	}
+	text := "You are {{name}}, a terse participant. Reply {{pass}} to stay quiet."
+	p, err := svc.CreatePrompt(ctx, room.PromptSpec{Name: "terse", Text: &text})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, llm := newFakeLLM(t, nil, reply{text: "hello"})
+	cfg := testAgent(rm, func(a *chat.Agent) { a.Prompt = p.ID })
+	r := startRunner(t, svc, llm, cfg)
+	waitForAgent(t, svc, rm.ID, "marina")
+	say("@marina hi")
+
+	eventually(t, "a completion", func() bool { return len(f.requests()) > 0 })
+	sys := f.requests()[0].Messages[0]
+	if sys.Role != "system" || !strings.HasPrefix(sys.Content, "You are marina, a terse participant.") {
+		t.Fatalf("system turn = %+v, want the saved prompt rendered", sys)
+	}
+	if !strings.Contains(sys.Content, "Actions you can take:") {
+		t.Error("the actions section was not appended to a prompt that left it out")
+	}
+	if st := r.Status(); st.LastError != "" {
+		t.Errorf("status reports an error with the prompt present: %q", st.LastError)
+	}
+
+	// Edited: the next turn sees the new wording without a restart.
+	changed := "Changed wording for {{name}}."
+	if _, err := svc.UpdatePrompt(ctx, p.ID, room.PromptSpec{Text: &changed}); err != nil {
+		t.Fatal(err)
+	}
+	say("@marina again")
+	eventually(t, "a second completion", func() bool { return len(f.requests()) > 1 })
+	if sys := f.requests()[1].Messages[0]; !strings.HasPrefix(sys.Content, "Changed wording for marina.") {
+		t.Errorf("second system turn = %q, want the edited prompt", sys.Content)
+	}
+
+	// Deleted: the built-in prompt, and the status says why.
+	if err := svc.DeletePrompt(ctx, p.ID); err != nil {
+		t.Fatal(err)
+	}
+	say("@marina once more")
+	eventually(t, "a third completion", func() bool { return len(f.requests()) > 2 })
+	if sys := f.requests()[2].Messages[0]; !strings.HasPrefix(sys.Content, "You are marina, a participant in a small public chat room.") {
+		t.Errorf("third system turn = %q, want the built-in prompt", sys.Content)
+	}
+	eventually(t, "the status to report the missing prompt", func() bool {
+		return strings.Contains(r.Status().LastError, "using the built-in prompt")
+	})
 }
 
 // --- prompt logging ---------------------------------------------------------

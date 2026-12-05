@@ -30,11 +30,14 @@ const MaxPersonaRunes = 8000
 // alone" on an update and "use the default" on a create, so one shape serves
 // both and a client need not resend everything to change one thing.
 type AgentSpec struct {
-	Home    string            `json:"home"`
-	Room    string            `json:"room"`
-	Name    string            `json:"name"`
-	Model   string            `json:"model"`
-	Persona *string           `json:"persona"`
+	Home    string  `json:"home"`
+	Room    string  `json:"room"`
+	Name    string  `json:"name"`
+	Model   string  `json:"model"`
+	Persona *string `json:"persona"`
+	// Prompt is the id of a saved system prompt, or "" to go back to the
+	// built-in one. A pointer so that "unset" and "clear" are different.
+	Prompt  *string           `json:"prompt"`
 	Mode    chat.AgentMode    `json:"mode"`
 	Enabled *bool             `json:"enabled"`
 	Params  *chat.AgentParams `json:"params"`
@@ -110,6 +113,9 @@ func (s *Service) CreateAgent(ctx context.Context, spec AgentSpec) (chat.Agent, 
 	if err := applySpec(&a, spec); err != nil {
 		return chat.Agent{}, err
 	}
+	if err := s.requirePrompt(ctx, a.Prompt); err != nil {
+		return chat.Agent{}, err
+	}
 	if a.Model == "" {
 		return chat.Agent{}, fmt.Errorf("%w: a model is required", ErrInvalid)
 	}
@@ -169,6 +175,11 @@ func (s *Service) UpdateAgent(ctx context.Context, id string, spec AgentSpec) (c
 	before := a.Name
 	if err := applySpec(&a, spec); err != nil {
 		return chat.Agent{}, err
+	}
+	if spec.Prompt != nil {
+		if err := s.requirePrompt(ctx, a.Prompt); err != nil {
+			return chat.Agent{}, err
+		}
 	}
 	if !strings.EqualFold(before, a.Name) {
 		free, err := s.store.AgentNameAvailable(ctx, s.id.NodeID, a.Name, a.ID, s.ttl)
@@ -281,6 +292,9 @@ func applySpec(a *chat.Agent, spec AgentSpec) error {
 			return fmt.Errorf("%w: personality is longer than %d characters", ErrInvalid, MaxPersonaRunes)
 		}
 		a.Persona = strings.TrimSpace(*spec.Persona)
+	}
+	if spec.Prompt != nil {
+		a.Prompt = strings.TrimSpace(*spec.Prompt)
 	}
 	if spec.Mode != "" {
 		if !spec.Mode.Valid() {

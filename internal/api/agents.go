@@ -2,6 +2,7 @@ package api
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 
 	"chatagents/internal/chat"
@@ -73,9 +74,12 @@ func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
 			s.failRoom(w, spec.Room, err)
 			return
 		}
-		agent, err := s.proxy(r, spec.Home, peer.AgentWrite{
-			Op: peer.OpCreate, Spec: spec, Room: &rm,
-		})
+		write := peer.AgentWrite{Op: peer.OpCreate, Spec: spec, Room: &rm}
+		if write.Prompt, err = s.carriedPrompt(r, spec.Home, spec); err != nil {
+			s.failPrompt(w, err)
+			return
+		}
+		agent, err := s.proxy(r, spec.Home, write)
 		if err != nil {
 			s.failProxy(w, spec.Home, err)
 			return
@@ -115,6 +119,10 @@ func (s *Server) handlePatchAgent(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			write.Room = &rm
+		}
+		if write.Prompt, err = s.carriedPrompt(r, existing.Home, spec); err != nil {
+			s.failPrompt(w, err)
+			return
 		}
 		agent, err := s.proxy(r, existing.Home, write)
 		if err != nil {
@@ -198,6 +206,37 @@ func (s *Server) failRoom(w http.ResponseWriter, id string, err error) {
 		return
 	}
 	s.failErr(w, err)
+}
+
+// ErrPromptUnsupported reports a home node too old to hold a saved prompt.
+var ErrPromptUnsupported = errors.New("that node runs an older build without saved prompts; update it, or use the built-in prompt")
+
+// carriedPrompt fetches the saved prompt a spec names, to travel with a
+// proxied write. Checked here, where the operator is, for the same reason the
+// room is: they may have saved it a moment ago, and this node is the one
+// certain to hold it. Nil when the spec leaves the prompt alone or clears it.
+//
+// It also refuses a home node whose published schema predates prompts. Such a
+// node accepts the write and drops the field, and an agent that quietly runs on
+// the built-in text when the operator chose otherwise is worse than a refusal.
+func (s *Server) carriedPrompt(r *http.Request, home string, spec room.AgentSpec) (*chat.Prompt, error) {
+	if spec.Prompt == nil || *spec.Prompt == "" {
+		return nil, nil
+	}
+	p, err := s.svc.Prompt(r.Context(), *spec.Prompt)
+	if err != nil {
+		return nil, err
+	}
+	nodes, err := s.svc.Store().Nodes(r.Context())
+	if err != nil {
+		return nil, err
+	}
+	for _, n := range nodes {
+		if n.ID == home && n.Schema < store.PromptsSchema {
+			return nil, fmt.Errorf("%w (%s publishes schema %d)", ErrPromptUnsupported, n.Name, n.Schema)
+		}
+	}
+	return &p, nil
 }
 
 // failAgent maps an agent-write error to a status, using the same mapping the

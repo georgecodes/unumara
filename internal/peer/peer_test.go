@@ -2073,3 +2073,118 @@ func TestRecreatedRoomReplicatesOverItsTombstone(t *testing.T) {
 		return err == nil && got.State == chat.RoomOpen && got.Topic == "second life"
 	})
 }
+
+// A saved system prompt is replicated like a template: usable from every
+// node, editable from any, last edit wins, and a deletion stays deleted.
+func TestPromptsReplicateAndSettle(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	studio, barn := newNode(t, "studio"), newNode(t, "barn")
+	rm, _ := studio.svc.CreateRoom(ctx, "lounge", "")
+	// Saved before the link is up, so it travels by catch-up.
+	text := "You are {{name}}, terse."
+	p, err := studio.svc.CreatePrompt(ctx, room.PromptSpec{Name: "terse", Text: &text})
+	if err != nil {
+		t.Fatal(err)
+	}
+	studio.start(ctx, barn)
+	barn.start(ctx, studio)
+
+	eventually(t, "barn to learn the prompt", func() bool {
+		got, err := barn.svc.Prompt(ctx, p.ID)
+		return err == nil && got.Text == text
+	})
+
+	// barn points an agent of its own at studio's prompt, and reads it.
+	a, err := barn.svc.CreateAgent(ctx, room.AgentSpec{Room: rm.ID, Name: "marina", Model: "m", Prompt: &p.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := barn.svc.PromptText(ctx, a.Prompt); err != nil || got != text {
+		t.Errorf("PromptText on barn = %q, %v", got, err)
+	}
+	// The reference replicates with the agent record.
+	eventually(t, "studio to see barn's agent with its prompt", func() bool {
+		got, err := studio.svc.Agent(ctx, a.ID)
+		return err == nil && got.Prompt == p.ID
+	})
+
+	// barn edits the prompt; studio, which wrote it, takes the edit.
+	changed := "Changed on barn."
+	if _, err := barn.svc.UpdatePrompt(ctx, p.ID, room.PromptSpec{Text: &changed}); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "studio to take barn's edit", func() bool {
+		got, err := studio.svc.Prompt(ctx, p.ID)
+		return err == nil && got.Text == changed
+	})
+
+	if err := studio.svc.DeletePrompt(ctx, p.ID); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "barn to see the deletion", func() bool {
+		_, err := barn.svc.Prompt(ctx, p.ID)
+		return errors.Is(err, room.ErrPromptDeleted)
+	})
+	studio.sever()
+	barn.sever()
+	time.Sleep(150 * time.Millisecond)
+	studio.heal()
+	barn.heal()
+	time.Sleep(900 * time.Millisecond)
+	for _, n := range []*node{studio, barn} {
+		if _, err := n.svc.Prompt(ctx, p.ID); !errors.Is(err, room.ErrPromptDeleted) {
+			t.Errorf("%s resurrected a deleted prompt: err = %v", n.name, err)
+		}
+	}
+}
+
+// A prompt saved a moment ago on the node taking the request may not have
+// replicated to the agent's home node yet, the same race a new room is in,
+// and is covered the same way: the record travels with the write. Unlinked
+// nodes, so replication cannot supply it behind the test's back.
+func TestAgentCreateCarriesThePromptToItsHomeNode(t *testing.T) {
+	ctx := context.Background()
+	studio, barn := newNode(t, "studio"), newNode(t, "barn")
+
+	rm, err := studio.svc.CreateRoom(ctx, "lounge", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := "You are {{name}}."
+	p, err := studio.svc.CreatePrompt(ctx, room.PromptSpec{Name: "terse", Text: &text})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Without the prompt, barn cannot honour the reference and says so.
+	res := barn.agentWrite(t, AgentWrite{
+		Op:   OpCreate,
+		Spec: room.AgentSpec{Room: rm.ID, Name: "marina", Model: "m", Prompt: &p.ID},
+		Room: &rm,
+	})
+	if res.Error == "" {
+		t.Fatal("barn accepted a prompt it had never heard of")
+	}
+	if res.Status != 404 || !strings.Contains(res.Error, "prompt") {
+		t.Errorf("refusal = %d %q; it should be a 404 about the prompt", res.Status, res.Error)
+	}
+
+	// Carrying the prompt is enough, and barn keeps it.
+	res = barn.agentWrite(t, AgentWrite{
+		Op:     OpCreate,
+		Spec:   room.AgentSpec{Room: rm.ID, Name: "marina", Model: "m", Prompt: &p.ID},
+		Room:   &rm,
+		Prompt: &p,
+	})
+	if res.Error != "" {
+		t.Fatalf("creating an agent with the prompt carried: %s", res.Error)
+	}
+	if res.Agent == nil || res.Agent.Prompt != p.ID {
+		t.Fatalf("created agent = %+v", res.Agent)
+	}
+	if got, err := barn.svc.PromptText(ctx, p.ID); err != nil || got != text {
+		t.Errorf("barn's copy of the prompt = %q, %v", got, err)
+	}
+}

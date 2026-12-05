@@ -24,7 +24,7 @@ func (s *Store) PutTemplate(ctx context.Context, t chat.AgentTemplate) error {
 		return err
 	}
 	_, err = s.db.ExecContext(ctx, templateUpsert,
-		t.ID, t.Name, t.Model, t.Persona, string(t.Mode), string(params),
+		t.ID, t.Name, t.Model, t.Persona, t.Prompt, string(t.Mode), string(params),
 		t.Deleted, t.CreatedBy, t.CreatedAt.UnixMilli(), t.Updated.String())
 	return err
 }
@@ -58,7 +58,7 @@ func (s *Store) UpsertTemplate(ctx context.Context, t chat.AgentTemplate) (bool,
 		return false, merr
 	}
 	if _, err := tx.ExecContext(ctx, templateUpsert,
-		t.ID, t.Name, t.Model, t.Persona, string(t.Mode), string(params),
+		t.ID, t.Name, t.Model, t.Persona, t.Prompt, string(t.Mode), string(params),
 		t.Deleted, t.CreatedBy, t.CreatedAt.UnixMilli(), t.Updated.String()); err != nil {
 		return false, err
 	}
@@ -67,12 +67,13 @@ func (s *Store) UpsertTemplate(ctx context.Context, t chat.AgentTemplate) (bool,
 
 const templateUpsert = `
 	INSERT INTO agent_templates
-		(template_id, name, model, persona, mode, params, deleted, created_by, created_at, updated)
-	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		(template_id, name, model, persona, prompt, mode, params, deleted, created_by, created_at, updated)
+	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	ON CONFLICT(template_id) DO UPDATE SET
 		name       = excluded.name,
 		model      = excluded.model,
 		persona    = excluded.persona,
+		prompt     = excluded.prompt,
 		mode       = excluded.mode,
 		params     = excluded.params,
 		deleted    = excluded.deleted,
@@ -134,7 +135,7 @@ func (s *Store) TemplateNameAvailable(ctx context.Context, name, exclude string)
 }
 
 const templateSelect = `
-	SELECT template_id, name, model, persona, mode, params, deleted, created_by, created_at, updated
+	SELECT template_id, name, model, persona, prompt, mode, params, deleted, created_by, created_at, updated
 	FROM agent_templates`
 
 func scanTemplates(rows *sql.Rows) ([]chat.AgentTemplate, error) {
@@ -143,7 +144,7 @@ func scanTemplates(rows *sql.Rows) ([]chat.AgentTemplate, error) {
 		var t chat.AgentTemplate
 		var mode, params, updated string
 		var createdAt int64
-		if err := rows.Scan(&t.ID, &t.Name, &t.Model, &t.Persona, &mode, &params,
+		if err := rows.Scan(&t.ID, &t.Name, &t.Model, &t.Persona, &t.Prompt, &mode, &params,
 			&t.Deleted, &t.CreatedBy, &createdAt, &updated); err != nil {
 			return nil, err
 		}

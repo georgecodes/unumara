@@ -123,6 +123,14 @@ export const api = {
   patchTemplate: (id, spec) => request('PATCH', `/api/templates/${encodeURIComponent(id)}`, spec),
   deleteTemplate: (id) => request('DELETE', `/api/templates/${encodeURIComponent(id)}`),
 
+  // Prompts are saved system prompts, offered in place of the one built into
+  // the binary. Like templates they belong to no node. The list also carries
+  // the built-in text, which is what a new prompt starts from.
+  prompts: () => request('GET', '/api/prompts'),
+  createPrompt: (spec) => request('POST', '/api/prompts', spec),
+  patchPrompt: (id, spec) => request('PATCH', `/api/prompts/${encodeURIComponent(id)}`, spec),
+  deletePrompt: (id) => request('DELETE', `/api/prompts/${encodeURIComponent(id)}`),
+
   // eventsURL is handed to EventSource, which cannot set an Authorization
   // header, so the token travels as a parameter instead. `after` is an
   // arrival number, not a message cursor — see log.js.

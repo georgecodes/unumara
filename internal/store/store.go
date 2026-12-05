@@ -168,6 +168,11 @@ func NewAgentID() (string, error) { return newID() }
 // merging them would silently lose one of the descriptions.
 func NewTemplateID() (string, error) { return newID() }
 
+// NewPromptID returns an id for a new saved system prompt. Random for the
+// same reason a template's is: two operators saving a "terse" prompt on two
+// machines have written two prompts, and neither should silently win.
+func NewPromptID() (string, error) { return newID() }
+
 // RoomID derives a room's id from its name, so two nodes that independently
 // create a room of the same name create the *same* room and their histories
 // merge.

@@ -268,12 +268,17 @@ func (p AgentParams) Silence() time.Duration {
 // how it behaves — can be changed from any node, with the write proxied to its
 // home.
 type Agent struct {
-	ID      string      `json:"id"`
-	Home    string      `json:"home"`
-	Room    string      `json:"room"`
-	Name    string      `json:"name"`
-	Model   string      `json:"model"`
-	Persona string      `json:"persona,omitempty"`
+	ID      string `json:"id"`
+	Home    string `json:"home"`
+	Room    string `json:"room"`
+	Name    string `json:"name"`
+	Model   string `json:"model"`
+	Persona string `json:"persona,omitempty"`
+	// Prompt is the id of a saved system prompt that replaces the built-in
+	// one, or empty for the built-in. A reference rather than a copy, so an
+	// operator can tune the wording while agents run and see the effect on
+	// their next turn; the runner reads the text afresh each time.
+	Prompt  string      `json:"prompt,omitempty"`
 	Mode    AgentMode   `json:"mode"`
 	Enabled bool        `json:"enabled"`
 	Params  AgentParams `json:"params"`
@@ -296,15 +301,46 @@ type Agent struct {
 // preference rather than a requirement: a node that lacks it leaves the
 // choice to whoever is creating the agent.
 type AgentTemplate struct {
-	ID      string      `json:"id"`
-	Name    string      `json:"name"`
-	Model   string      `json:"model,omitempty"`
-	Persona string      `json:"persona,omitempty"`
-	Mode    AgentMode   `json:"mode"`
-	Params  AgentParams `json:"params"`
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Model   string `json:"model,omitempty"`
+	Persona string `json:"persona,omitempty"`
+	// Prompt is the saved system prompt an agent built from the template
+	// uses, by id; empty for the built-in.
+	Prompt string      `json:"prompt,omitempty"`
+	Mode   AgentMode   `json:"mode"`
+	Params AgentParams `json:"params"`
 	// Deleted is a tombstone, for the same reason an agent's is.
 	Deleted bool `json:"deleted,omitempty"`
 	// CreatedBy is the node the template was first saved on.
+	CreatedBy string    `json:"created_by"`
+	CreatedAt time.Time `json:"created_at"`
+	Updated   hlc.Stamp `json:"updated"`
+}
+
+// Prompt is a saved system prompt: the text that tells a model how the room
+// works, offered by an operator in place of the one built into the binary.
+//
+// It is kept apart from the persona on purpose. The persona is who an agent
+// is; the system prompt is the protocol every agent follows — how messages
+// are shown, how to address people, when to stay silent — and the wording
+// that suits one model family confuses another. Keeping the protocol text as
+// its own record lets one wording serve many agents and be tuned in one place.
+//
+// Text may use placeholders, which the agent runtime fills in: {{name}},
+// {{here}}, {{max_chars}}, {{pass}}, {{mode}}, {{actions}} and {{persona}}.
+// The actions and persona sections are appended if their placeholders are
+// absent, so a prompt that forgets them still produces a working agent.
+//
+// Like a template, a prompt describes no hardware, so any node may write one
+// and copies settle last-writer-wins on Updated.
+type Prompt struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	Text string `json:"text"`
+	// Deleted is a tombstone, for the same reason a template's is.
+	Deleted bool `json:"deleted,omitempty"`
+	// CreatedBy is the node the prompt was first saved on.
 	CreatedBy string    `json:"created_by"`
 	CreatedAt time.Time `json:"created_at"`
 	Updated   hlc.Stamp `json:"updated"`

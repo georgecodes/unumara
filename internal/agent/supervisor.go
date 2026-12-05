@@ -216,6 +216,7 @@ func needsRestart(before, after chat.Agent) bool {
 		before.Name != after.Name ||
 		before.Model != after.Model ||
 		before.Persona != after.Persona ||
+		before.Prompt != after.Prompt ||
 		before.Mode != after.Mode ||
 		before.Params != after.Params
 }

@@ -31,6 +31,9 @@ const (
 	// so only whole-service subscribers — peer links — hear it; a browser
 	// re-reads the list when it opens the panel.
 	EventTemplate EventKind = "template"
+	// EventPrompt carries a changed saved system prompt. Like a template it
+	// belongs to no room, so only peer links hear it.
+	EventPrompt EventKind = "prompt"
 	// EventDraft carries the text an agent has generated so far. It is
 	// ephemeral: nothing is written, nothing is replicated, and a subscriber
 	// that misses one has missed nothing, because the message it was a draft
@@ -58,6 +61,7 @@ type Event struct {
 	AgentInfo    *chat.Agent         `json:"agent_info,omitempty"`
 	NodeInfo     *chat.Node          `json:"node_info,omitempty"`
 	TemplateInfo *chat.AgentTemplate `json:"template_info,omitempty"`
+	PromptInfo   *chat.Prompt        `json:"prompt_info,omitempty"`
 	Draft        *chat.Draft         `json:"draft,omitempty"`
 	Participants []chat.Participant  `json:"participants,omitempty"`
 	// From is the id of the peer node this change was learned from, empty when

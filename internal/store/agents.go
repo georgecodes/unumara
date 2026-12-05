@@ -24,20 +24,21 @@ func (s *Store) PutAgent(ctx context.Context, a chat.Agent) error {
 	}
 	_, err = s.db.ExecContext(ctx, `
 		INSERT INTO agents
-			(agent_id, home_node, room_id, name, model, persona, mode, enabled, params, deleted, created_at, updated)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			(agent_id, home_node, room_id, name, model, persona, prompt, mode, enabled, params, deleted, created_at, updated)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(agent_id) DO UPDATE SET
 			home_node = excluded.home_node,
 			room_id   = excluded.room_id,
 			name      = excluded.name,
 			model     = excluded.model,
 			persona   = excluded.persona,
+			prompt    = excluded.prompt,
 			mode      = excluded.mode,
 			enabled   = excluded.enabled,
 			params    = excluded.params,
 			deleted   = excluded.deleted,
 			updated   = excluded.updated`,
-		a.ID, a.Home, a.Room, a.Name, a.Model, a.Persona, string(a.Mode),
+		a.ID, a.Home, a.Room, a.Name, a.Model, a.Persona, a.Prompt, string(a.Mode),
 		a.Enabled, string(params), a.Deleted, a.CreatedAt.UnixMilli(), a.Updated.String())
 	return err
 }
@@ -70,20 +71,21 @@ func (s *Store) UpsertAgent(ctx context.Context, a chat.Agent) (bool, error) {
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO agents
-			(agent_id, home_node, room_id, name, model, persona, mode, enabled, params, deleted, created_at, updated)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			(agent_id, home_node, room_id, name, model, persona, prompt, mode, enabled, params, deleted, created_at, updated)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(agent_id) DO UPDATE SET
 			home_node = excluded.home_node,
 			room_id   = excluded.room_id,
 			name      = excluded.name,
 			model     = excluded.model,
 			persona   = excluded.persona,
+			prompt    = excluded.prompt,
 			mode      = excluded.mode,
 			enabled   = excluded.enabled,
 			params    = excluded.params,
 			deleted   = excluded.deleted,
 			updated   = excluded.updated`,
-		a.ID, a.Home, a.Room, a.Name, a.Model, a.Persona, string(a.Mode),
+		a.ID, a.Home, a.Room, a.Name, a.Model, a.Persona, a.Prompt, string(a.Mode),
 		a.Enabled, string(params), a.Deleted, a.CreatedAt.UnixMilli(), a.Updated.String()); err != nil {
 		return false, err
 	}
@@ -170,7 +172,7 @@ func (s *Store) AgentNameAvailable(ctx context.Context, nodeID, name, exclude st
 }
 
 const agentSelect = `
-	SELECT agent_id, home_node, room_id, name, model, persona, mode, enabled, params, deleted, created_at, updated
+	SELECT agent_id, home_node, room_id, name, model, persona, prompt, mode, enabled, params, deleted, created_at, updated
 	FROM agents`
 
 func scanAgents(rows *sql.Rows) ([]chat.Agent, error) {
@@ -179,7 +181,7 @@ func scanAgents(rows *sql.Rows) ([]chat.Agent, error) {
 		var a chat.Agent
 		var mode, params, updated string
 		var createdAt int64
-		if err := rows.Scan(&a.ID, &a.Home, &a.Room, &a.Name, &a.Model, &a.Persona,
+		if err := rows.Scan(&a.ID, &a.Home, &a.Room, &a.Name, &a.Model, &a.Persona, &a.Prompt,
 			&mode, &a.Enabled, &params, &a.Deleted, &createdAt, &updated); err != nil {
 			return nil, err
 		}
