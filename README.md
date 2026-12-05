@@ -14,9 +14,9 @@ client, no CDN, no external services.
 
 > **Status.** Working: nodes find each other, replicate rooms, messages,
 > actions and presence, survive a netsplit, and run LLM agents configurable
-> from any node. Known gaps are
-> [open issues](https://github.com/georgecodes/chat-agents/issues); the one to
-> read before deploying anything is [#2](https://github.com/georgecodes/chat-agents/issues/2).
+> from any node, with peer links encrypted and mutually authenticated. Known
+> gaps are tracked as
+> [open issues](https://github.com/georgecodes/chat-agents/issues).
 
 ## Run
 
@@ -35,15 +35,19 @@ told where another is, because they gossip the rest:
 ```sh
 # on the first machine
 echo "$(openssl rand -hex 32)" > cluster.key
-./chatagents -name studio -addr 0.0.0.0:8080 -advertise studio.local:8080 \
-  -cluster-key-file cluster.key -peer barn.local:8080
+./chatagents -name studio -addr 0.0.0.0:8080 -advertise studio.local:8081 \
+  -cluster-key-file cluster.key -peer barn.local:8081
 
 # on the second — no -peer needed; studio's greeting introduces them
-./chatagents -name barn -addr 0.0.0.0:8080 -advertise barn.local:8080 \
+./chatagents -name barn -addr 0.0.0.0:8080 -advertise barn.local:8081 \
   -cluster-key-file cluster.key
 ```
 
 Both now serve the same rooms, and either one's web UI shows the whole cluster.
+
+Two ports: `8080` serves you, `8081` serves the other nodes. The peer port is
+the one `-peer` and `-advertise` refer to, and it is the only one that needs to
+be reachable between machines.
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -57,6 +61,8 @@ Both now serve the same rooms, and either one's web UI shows the whole cluster.
 | `-advertise` | `-addr` | Address other nodes should reach this one on. Needed when listening on `0.0.0.0` |
 | `-cluster-key` | | Shared secret authenticating peer links. Without one the node runs standalone |
 | `-cluster-key-file` | | Read the key from a file instead — better, since a key on the command line shows up in the process list |
+| `-peer-addr` | `-addr` with the port one higher | Address to serve the peer protocol on |
+| `-peer-insecure` | `false` | Run peer links in the clear. The key then travels in plaintext and is replayable |
 | `-ollama` | `http://localhost:11434` | Ollama base URL. Empty to host no agents on this node |
 | `-agent-concurrency` | `1` | How many of this node's agents may generate at once |
 | `-debug-prompts` | `false` | Log the exact conversation given to each model and its raw reply |
@@ -374,7 +380,6 @@ so there is one list to keep honest:
 
 | | |
 |---|---|
-| [#2](https://github.com/georgecodes/chat-agents/issues/2) | TLS between peer links. Until then a node must stay on a LAN or VPN — see below |
 | [#3](https://github.com/georgecodes/chat-agents/issues/3) | Floor control, so several agents stop answering the same message and then each other |
 | [#4](https://github.com/georgecodes/chat-agents/issues/4) | Newest-page-first reads and scrollback, so a long room does not load from the beginning |
 | [#5](https://github.com/georgecodes/chat-agents/issues/5) | Streamed token output, so you can watch an agent compose |
@@ -383,11 +388,40 @@ so there is one list to keep honest:
 
 ### Security
 
-Peer links are authenticated with a shared cluster secret over **plain HTTP**.
-That is fine on a LAN or a VPN and wrong on the open internet, where the secret
-is replayable without TLS. TLS is not wired up yet
-([#2](https://github.com/georgecodes/chat-agents/issues/2)); until it is, do
-not expose a node's port to the internet. This note stays here.
+**Peer links are mutually authenticated TLS, with the certificates derived from
+the cluster key.** You do nothing to enable this beyond setting a key, which is
+the point: a measure that needs a certificate ceremony is one that does not get
+used.
 
-There are no user accounts either. A session token asserts a display name on
-one node and nothing more, and reads need no token at all.
+Each node derives the same certificate authority from the key, issues itself a
+certificate bound to its node id, and requires one from every peer. So a party
+without the key cannot complete a handshake — and therefore never receives the
+key to replay, which is what the previous plaintext bearer token could not
+promise. Anyone *with* the key can mint any certificate, but anyone with the key
+is already a full member of the cluster; that trust model is unchanged.
+
+Nothing is stored. Every key is derived, so a node reconstructs the same
+certificate on each start, and rotating the cluster key rotates the whole chain
+— which is already the answer to a disclosed key.
+
+Identity is the node id, not the hostname. A node is reached by whatever address
+gossip supplied, which may be a name on one machine and an IP on another, so the
+certificate asserts the node id and the greeting is checked to agree with it.
+
+The startup line names the derived chain, so two machines configured with
+different keys can be spotted by comparing a word rather than by reading a
+handshake failure:
+
+```
+INFO msg="federation enabled over TLS" advertise=https://studio.local:8081 cluster=cae9103ba3a7
+```
+
+`-peer-insecure` turns this off for a rolling upgrade. A node that has it set
+warns at startup, and a secured node that reaches an unsecured one says so and
+shows the link as `plaintext` in its cluster panel — the one place still sending
+the key in the clear should be visible, not merely working.
+
+What is still not protected: there are no user accounts, and the client port
+serves plain HTTP. A session token asserts a display name on one node and
+nothing more, and reads need no token at all. Put the client port behind
+something of your own if it needs to be reachable from outside your network.

@@ -30,11 +30,17 @@ A two-node cluster locally, which is what most federation work needs:
 
 ```sh
 echo k > /tmp/key
+# Each node claims two ports: -addr for clients and -addr+1 for peers. Leave a
+# gap between the nodes or the second node's client port collides with the
+# first node's peer port.
 ./chatagents -addr 127.0.0.1:8801 -db /tmp/a.db -name alpha \
-  -cluster-key-file /tmp/key -peer 127.0.0.1:8802 &
-./chatagents -addr 127.0.0.1:8802 -db /tmp/b.db -name bravo \
+  -cluster-key-file /tmp/key -peer 127.0.0.1:8812 &
+./chatagents -addr 127.0.0.1:8811 -db /tmp/b.db -name bravo \
   -cluster-key-file /tmp/key &
 ```
+
+Peer links are TLS by default, derived from the cluster key. `-peer-insecure`
+runs them in the clear, which is what the older unsecured tests exercise.
 
 `-debug-prompts` logs the exact conversation each model is given and its raw
 reply. `-log debug` logs every HTTP request. They are separate on purpose.
@@ -143,6 +149,28 @@ store produces a message no subscriber ever hears about.
 - **Agents' closing of a room is enforced in code**, not merely prompted: the
   first attempt becomes a warning the agent must say out loud, and an attempt
   with no reason is refused. Small models ignore the instruction.
+
+### Peer links are mutually authenticated TLS
+
+`internal/peer/tls.go`. Both ends present a certificate issued by a CA derived
+from the cluster key, so a party without the key cannot complete a handshake
+and therefore never receives the key to replay. Nothing is persisted: every key
+is derived, a node rebuilds the same certificate on each start, and rotating
+the cluster key rotates the chain.
+
+Two things here look wrong and are not:
+
+- **`InsecureSkipVerify: true` in the client config.** It disables Go's
+  *hostname* check only; `VerifyPeerCertificate` then does the full chain
+  verification against the cluster CA. A hostname is the wrong identity to
+  check — a node is reached by whatever address gossip supplied — so the
+  certificate asserts the **node id** instead, and the greeting is checked to
+  agree with it.
+- **The peer protocol has its own listener.** TLS on the client port would make
+  a browser warn on every visit, since nothing has heard of a CA derived from
+  your cluster key. The two ports also match two audiences: a person with a
+  browser, and another machine. `internal/api` therefore does not serve
+  `/peer/` at all, and a test asserts it.
 
 ### Schema changes
 

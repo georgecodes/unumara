@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -50,20 +51,22 @@ type Link struct {
 	nodeID    string
 	connected bool
 	lastErr   string
+	// secured records whether the last greeting arrived over TLS, so a link
+	// running in the clear inside an otherwise secured cluster can be named.
+	secured bool
 }
 
 func newLink(mgr *Manager, addr string) *Link {
-	return &Link{
-		mgr:  mgr,
-		addr: addr,
-		http: &http.Client{},
-	}
+	return &Link{mgr: mgr, addr: addr, http: mgr.client}
 }
 
 func (l *Link) status() Status {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return Status{Addr: l.addr, Node: l.nodeID, Connected: l.connected, LastError: l.lastErr}
+	return Status{
+		Addr: l.addr, Node: l.nodeID, Connected: l.connected,
+		LastError: l.lastErr, Secured: l.secured,
+	}
 }
 
 func (l *Link) setErr(err error) {
@@ -151,6 +154,15 @@ func (l *Link) session(ctx context.Context) error {
 	l.nodeID = peerID
 	l.mu.Unlock()
 
+	// A secured node reaching a peer in the clear is the upgrade path, and it
+	// works — but silently, which is the wrong way round for the one link in
+	// the cluster that is still replayable. Say so once per session.
+	if l.mgr.Secure() && !l.secured {
+		l.mgr.log.Warn("peer link is NOT encrypted; this node's cluster key is "+
+			"sent in plaintext to it. Update that machine and drop -peer-insecure there.",
+			"addr", l.addr, "node", hello.Node.Name)
+	}
+
 	if err := l.catchUp(ctx, peerID); err != nil {
 		return fmt.Errorf("catch up: %w", err)
 	}
@@ -215,8 +227,20 @@ func (l *Link) hello(ctx context.Context) (Hello, error) {
 	}
 
 	var theirs Hello
-	if err := l.call(reqCtx, "/peer/hello", mine, &theirs); err != nil {
+	certNode, err := l.callWithPeer(reqCtx, "/peer/hello", mine, &theirs)
+	if err != nil {
 		return Hello{}, err
+	}
+	l.mu.Lock()
+	l.secured = certNode != ""
+	l.mu.Unlock()
+	// On a secured link the greeting must agree with the certificate. Without
+	// this the TLS identity and the application identity are two unrelated
+	// claims, and a member of the cluster could answer for any node it liked.
+	if certNode != "" && theirs.Node.ID != "" && certNode != theirs.Node.ID {
+		return Hello{}, fmt.Errorf(
+			"peer at %s presented a certificate for node %s but claims to be %s",
+			l.addr, certNode, theirs.Node.ID)
 	}
 
 	// Apply their side before returning, so the rest of the session already
@@ -401,39 +425,60 @@ func (l *Link) applyBatch(ctx context.Context, batch []Envelope, peerID string) 
 
 // call makes one JSON request to the peer.
 func (l *Link) call(ctx context.Context, path string, body, out any) error {
+	_, err := l.callWithPeer(ctx, path, body, out)
+	return err
+}
+
+// callWithPeer is call, additionally reporting the node id the peer's
+// certificate asserted — empty on an unsecured link, where there is none.
+func (l *Link) callWithPeer(ctx context.Context, path string, body, out any) (string, error) {
 	raw, err := json.Marshal(body)
 	if err != nil {
-		return err
+		return "", err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, l.addr+path, bytes.NewReader(raw))
 	if err != nil {
-		return err
+		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	l.authorise(req)
 
 	resp, err := l.http.Do(req)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer resp.Body.Close()
+	certNode := certifiedNode(resp.TLS)
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxPeerBody))
 	if err != nil {
-		return err
+		return certNode, err
 	}
 	if resp.StatusCode != http.StatusOK {
 		msg := strings.TrimSpace(string(data))
 		if resp.StatusCode == http.StatusForbidden {
 			// Worth saying plainly: a mismatched cluster key looks like a
 			// network fault otherwise, and the symptom is a silent cluster.
-			return fmt.Errorf("peer refused the cluster key (%s); check -cluster-key matches", resp.Status)
+			return certNode, fmt.Errorf("peer refused the cluster key (%s); check -cluster-key matches", resp.Status)
 		}
-		return fmt.Errorf("peer %s: %s: %s", path, resp.Status, msg)
+		return certNode, fmt.Errorf("peer %s: %s: %s", path, resp.Status, msg)
 	}
 	if out != nil && len(data) > 0 {
-		return json.Unmarshal(data, out)
+		return certNode, json.Unmarshal(data, out)
 	}
-	return nil
+	return certNode, nil
+}
+
+// certifiedNode reads the node id from a completed handshake's peer
+// certificate, or "" when the connection was not secured.
+func certifiedNode(state *tls.ConnectionState) string {
+	if state == nil || len(state.PeerCertificates) == 0 {
+		return ""
+	}
+	id, err := NodeIDFromCert(state.PeerCertificates[0])
+	if err != nil {
+		return ""
+	}
+	return id
 }
 
 func (l *Link) authorise(req *http.Request) {

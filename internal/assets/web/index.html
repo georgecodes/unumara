@@ -101,6 +101,8 @@
             <li v-for="l in links" :key="l.addr" :class="{ bad: !l.connected }">
               <span class="addr">{{ l.addr.replace(/^https?:\/\//, '') }}</span>
               <span v-if="!l.connected" class="muted small" :title="l.last_error">not linked</span>
+              <span v-else-if="!l.secured" class="badge skew"
+                    title="This link is not encrypted: the cluster key is sent to it in plaintext. Update that machine.">plaintext</span>
             </li>
           </ul>
         </section>
@@ -153,6 +155,11 @@
           <strong>Observing.</strong>
           You are not in this room and the agents are not told you are here.
           <button type="button" class="link" @click="stopObserving">Join instead</button>
+        </div>
+        <div v-if="anyPlaintextLink" class="bar skew-bar" role="status">
+          A peer link is not encrypted, so this node's cluster key is being sent
+          to it in plaintext. Update that machine and stop passing
+          <code>-peer-insecure</code> there.
         </div>
         <div v-if="anySkew" class="bar skew-bar" role="status">
           A node in this cluster is running a different build. Rooms and agents

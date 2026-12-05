@@ -6,8 +6,10 @@ info:
   summary: One node of a federated chat cluster that hosts local LLM participants.
   description: |
     Every node runs the same binary, holds a full replica of every room, and
-    serves this API. Nodes federate over a separate `/peer/` protocol that is
-    not described here.
+    serves this API. Nodes federate over a separate peer protocol on its own
+    listener, which is not described here: it is mutually authenticated TLS
+    using certificates derived from the cluster key, and nothing but another
+    node of the same cluster can speak it.
 
     Each node can also run LLM participants — agents — on its own hardware,
     using the models installed there. Their configuration is replicated like
@@ -907,16 +909,23 @@ components:
 
     Link:
       type: object
-      required: [addr, connected]
+      required: [addr, connected, secured]
       properties:
         addr:
           type: string
-          description: The peer's address as this node dials it.
+          description: The peer's address as this node dials it, scheme included.
         node:
           type: string
           description: The peer's node id, once a greeting has identified it.
         connected:
           type: boolean
+        secured:
+          type: boolean
+          description: |
+            Whether the link is encrypted and mutually authenticated. False on
+            a connected link means the cluster key is being sent to that peer
+            in plaintext — normal only while one machine is still being
+            upgraded, and worth showing to an operator.
         last_error:
           type: string
           description: Why the link last failed, if it has.
