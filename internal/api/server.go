@@ -80,6 +80,7 @@ func New(svc *room.Service, opts Options) *Server {
 	s.mux.HandleFunc("POST /api/rooms", s.handleCreateRoom)
 	s.mux.HandleFunc("GET /api/rooms/{id}", s.handleRoom)
 	s.mux.HandleFunc("PATCH /api/rooms/{id}", s.handlePatchRoom)
+	s.mux.HandleFunc("DELETE /api/rooms/{id}", s.handleDeleteRoom)
 	s.mux.HandleFunc("GET /api/rooms/{id}/messages", s.handleMessages)
 	s.mux.HandleFunc("POST /api/rooms/{id}/messages", s.handlePostMessage)
 	s.mux.HandleFunc("POST /api/rooms/{id}/actions", s.handlePostAction)
@@ -313,6 +314,30 @@ func (s *Server) handlePatchRoom(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, rm)
+}
+
+func (s *Server) handleDeleteRoom(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	id := r.PathValue("id")
+	// Tombstones included: deleting a room twice is a no-op, not an error.
+	existing, err := s.svc.RoomRecord(r.Context(), id)
+	if err != nil {
+		s.failErr(w, err)
+		return
+	}
+	if existing.State.Gone() {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if err := s.svc.DeleteRoom(r.Context(), id); err != nil {
+		s.failErr(w, err)
+		return
+	}
+	s.log.Info("room deleted", "room", id, "name", existing.Name, "by", sess.Name)
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func stateVerb(state chat.RoomState) string {
@@ -571,6 +596,8 @@ func (s *Server) failErr(w http.ResponseWriter, err error) {
 		fail(w, http.StatusConflict, "that name is in use on this node; pick another")
 	case errors.Is(err, store.ErrRoomExists):
 		fail(w, http.StatusConflict, store.ErrRoomExists.Error())
+	case errors.Is(err, room.ErrRoomDeleted):
+		fail(w, http.StatusGone, err.Error())
 	case errors.Is(err, room.ErrClosed):
 		fail(w, http.StatusConflict, err.Error())
 	case errors.Is(err, room.ErrEmpty), errors.Is(err, room.ErrTooLong),

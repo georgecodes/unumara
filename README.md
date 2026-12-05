@@ -292,12 +292,24 @@ happens to be using is never checked, because replication must not be refusable
 over a label. Where two rooms do end up sharing a name, the client shows which
 node made each.
 
-### Rooms end reversibly
+### Rooms end reversibly, or not at all
 
 A room is `open`, `closed` or `archived`. Closing refuses new messages but
 keeps the history readable, and can be undone. This replaces the previous
 design's single irreversible kill switch, which was a poor fit for a tool meant
 for running one conversation after another.
+
+Deleting is the one step that is not reversible. It takes the room out of every
+node's list, and the agents in it go with it: each node deletes the agents it
+runs there as the deletion reaches it, so nobody writes an agent record for a
+machine they do not own, and a machine that is offline at the time catches up
+when it next connects. Under the covers a deleted room is a tombstone — the
+record stays, marked `deleted` — because every node holds every room and a row
+that was merely removed would be handed straight back by the next peer that
+still had it. The transcript stays too: removing a room's messages would punch
+holes in their origins' logs, which catch-up assumes are gapless. It is simply
+unreadable once the room is gone. A room's id is a hash of its name, so creating
+a room of the same name later brings that history back with it.
 
 ### Live updates
 
@@ -371,7 +383,7 @@ In short — all JSON, errors are `{"error": "..."}`:
 | `DELETE /api/session` | Release it immediately |
 | `GET /api/cluster` | This node, and the nodes and models it knows of |
 | `GET`/`POST /api/rooms` | List and create rooms |
-| `GET`/`PATCH /api/rooms/{id}` | Read a room from cold; rename, re-topic, close, reopen, archive |
+| `GET`/`PATCH`/`DELETE /api/rooms/{id}` | Read a room from cold; rename, re-topic, close, reopen, archive; delete it everywhere |
 | `GET`/`POST /api/rooms/{id}/messages` | Read a page of the log; post |
 | `POST /api/rooms/{id}/actions` | Announce something you did — `marina waves @george` |
 | `POST /api/rooms/{id}/join` `…/leave` | Presence |

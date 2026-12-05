@@ -953,3 +953,88 @@ func TestNodeWithNothingLoadedReadsAsEmptyLists(t *testing.T) {
 		t.Errorf("nodes = %+v, want empty, non-nil lists", nodes)
 	}
 }
+
+// A deleted room is a tombstone: hidden from every listing and lookup by
+// name, kept for replication, and no longer holding its name.
+func TestDeletedRoomIsHiddenButKept(t *testing.T) {
+	s, ctx := openTest(t)
+	rm, err := s.CreateRoom(ctx, "lounge", "", "node1", stamp("node1", 0, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetRoomMeta(ctx, rm.ID, "", "", chat.RoomDeleted, stamp("node1", 10, 0)); err != nil {
+		t.Fatal(err)
+	}
+
+	live, err := s.Rooms(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(live) != 0 {
+		t.Errorf("Rooms lists a deleted room: %+v", live)
+	}
+	all, err := s.RoomsAll(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 1 || all[0].State != chat.RoomDeleted {
+		t.Errorf("RoomsAll = %+v, want the tombstone", all)
+	}
+	got, err := s.Room(ctx, rm.ID)
+	if err != nil || got.State != chat.RoomDeleted {
+		t.Errorf("Room(id) = %+v, %v; want the tombstone", got, err)
+	}
+	if _, err := s.RoomByName(ctx, "lounge"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("RoomByName found a deleted room: %v", err)
+	}
+
+	// The name is free again, and reusing it revives the same id — the id is
+	// the name — as an open room with a fresh stamp that wins everywhere.
+	again, err := s.CreateRoom(ctx, "lounge", "back", "node2", stamp("node2", 20, 0))
+	if err != nil {
+		t.Fatalf("recreating a deleted room: %v", err)
+	}
+	if again.ID != rm.ID {
+		t.Errorf("recreated room has id %q, want the original %q", again.ID, rm.ID)
+	}
+	got, err = s.Room(ctx, rm.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != chat.RoomOpen || got.Topic != "back" || got.CreatedBy != "node2" {
+		t.Errorf("revived room = %+v", got)
+	}
+	if !stamp("node1", 10, 0).Before(got.Updated) {
+		t.Errorf("revived stamp %s does not beat the tombstone's", got.Updated)
+	}
+	live, _ = s.Rooms(ctx)
+	if len(live) != 1 {
+		t.Errorf("Rooms = %+v after recreation, want one", live)
+	}
+}
+
+// Renaming onto a deleted room's name is allowed: the tombstone does not own it.
+func TestRenameOntoADeletedRoomsName(t *testing.T) {
+	s, ctx := openTest(t)
+	keep, err := s.CreateRoom(ctx, "study", "", "node1", stamp("node1", 0, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gone, err := s.CreateRoom(ctx, "lounge", "", "node1", stamp("node1", 1, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetRoomMeta(ctx, keep.ID, "lounge", "", "", stamp("node1", 2, 0)); !errors.Is(err, ErrRoomExists) {
+		t.Fatalf("renaming onto a live room's name: err = %v, want ErrRoomExists", err)
+	}
+	if _, err := s.SetRoomMeta(ctx, gone.ID, "", "", chat.RoomDeleted, stamp("node1", 3, 0)); err != nil {
+		t.Fatal(err)
+	}
+	renamed, err := s.SetRoomMeta(ctx, keep.ID, "lounge", "", "", stamp("node1", 4, 0))
+	if err != nil {
+		t.Fatalf("renaming onto a deleted room's name: %v", err)
+	}
+	if renamed.Name != "lounge" || renamed.ID != keep.ID {
+		t.Errorf("renamed = %+v", renamed)
+	}
+}

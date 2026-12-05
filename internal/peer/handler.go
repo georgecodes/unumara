@@ -163,7 +163,10 @@ func (h *Handler) absorbHello(r *http.Request, in Hello) {
 // greeting builds this node's side of a hello.
 func (h *Handler) greeting(r *http.Request) (Hello, error) {
 	ctx := r.Context()
-	rooms, err := h.svc.Rooms(ctx)
+	// Tombstones included, for the same reason as agents below: a deleted
+	// room left out of the greeting is resurrected by whichever peer still
+	// holds it live.
+	rooms, err := h.svc.Store().RoomsAll(ctx)
 	if err != nil {
 		return Hello{}, err
 	}
@@ -218,8 +221,8 @@ func (h *Handler) catchUp(r *http.Request, have map[string]int64, limit int) (Sy
 
 	res := SyncResponse{Envelopes: []Envelope{}}
 	// Rooms first: a message for a room the caller has never heard of is of
-	// little use to it, and room records are few.
-	rooms, err := h.svc.Rooms(ctx)
+	// little use to it, and room records are few. Tombstones included.
+	rooms, err := h.svc.Store().RoomsAll(ctx)
 	if err != nil {
 		return SyncResponse{}, err
 	}
@@ -278,6 +281,9 @@ func (h *Handler) catchUp(r *http.Request, have map[string]int64, limit int) (Sy
 	// messages has no use for who is in a room yet.
 	if !res.More {
 		for _, rm := range rooms {
+			if rm.State.Gone() {
+				continue // nobody is in a deleted room
+			}
 			people, err := h.svc.LocalPresence(ctx, rm.ID)
 			if err != nil {
 				return SyncResponse{}, err

@@ -43,19 +43,27 @@ const SystemAuthor = "system"
 
 // RoomState is a room's lifecycle. Unlike the switch this replaces, closing is
 // reversible: closed rooms refuse posts but can be reopened, and archiving is
-// for getting a finished transcript out of the way.
+// for getting a finished transcript out of the way. Deleting is the one
+// irreversible step, and takes the room out of every list on every node.
 type RoomState string
 
 const (
 	RoomOpen     RoomState = "open"
 	RoomClosed   RoomState = "closed"
 	RoomArchived RoomState = "archived"
+	// RoomDeleted is a tombstone. A room is replicated to every node, so a
+	// removed row would be handed straight back by the next peer that still
+	// held it; instead the record stays, marked, and settles on its stamp
+	// like any other room change. It is a state rather than a separate flag
+	// so that a node running an older build still takes the record and, at
+	// worst, shows a room it cannot post to.
+	RoomDeleted RoomState = "deleted"
 )
 
 // Valid reports whether s is a known state.
 func (s RoomState) Valid() bool {
 	switch s {
-	case RoomOpen, RoomClosed, RoomArchived:
+	case RoomOpen, RoomClosed, RoomArchived, RoomDeleted:
 		return true
 	}
 	return false
@@ -63,6 +71,10 @@ func (s RoomState) Valid() bool {
 
 // Accepts reports whether the room takes new messages in this state.
 func (s RoomState) Accepts() bool { return s == RoomOpen }
+
+// Gone reports whether the room has been deleted. Nothing is read from or
+// written to a room in this state; it exists only to be replicated.
+func (s RoomState) Gone() bool { return s == RoomDeleted }
 
 // Limits that the API enforces and that clients should mirror.
 const (

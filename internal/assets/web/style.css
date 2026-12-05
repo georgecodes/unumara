@@ -242,6 +242,7 @@ input:focus-visible, button:focus-visible {
   border: none;
 }
 .menu-items button:hover { background: var(--panel-2); }
+.menu-items button.danger { color: var(--danger); }
 
 .bar {
   margin: 0;

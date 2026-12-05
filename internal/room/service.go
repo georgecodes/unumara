@@ -28,6 +28,12 @@ import (
 var (
 	// ErrClosed is returned when posting to a room that is not open.
 	ErrClosed = errors.New("the room is not open")
+	// ErrRoomDeleted is returned for a room that has been deleted. It is
+	// distinct from store.ErrNotFound so a client can tell "gone" from "never
+	// here", which on a federated system are different stories: one is a
+	// tombstone every node agrees on, the other may be a room this node has
+	// yet to learn of.
+	ErrRoomDeleted = errors.New("that room has been deleted")
 	// ErrEmpty is returned when a message has no text.
 	ErrEmpty = errors.New("message is empty")
 	// ErrTooLong is returned when a message exceeds chat.MaxTextRunes.
@@ -111,17 +117,41 @@ func (s *Service) CreateRoom(ctx context.Context, name, topic string) (chat.Room
 	return r, nil
 }
 
-// Rooms lists every room this node holds.
+// Rooms lists every live room this node holds. Deleted rooms are left out;
+// the peer layer, which must replicate tombstones, reads the store directly.
 func (s *Service) Rooms(ctx context.Context) ([]chat.Room, error) { return s.store.Rooms(ctx) }
 
-// Room returns one room by id.
+// Room returns one live room by id. A deleted room is ErrRoomDeleted, so that
+// every read and write path treats a tombstone as absence without each having
+// to remember to look.
 func (s *Service) Room(ctx context.Context, id string) (chat.Room, error) {
+	return s.liveRoom(ctx, id)
+}
+
+// RoomRecord returns a room including a tombstone, for a caller that needs to
+// know a room was deleted rather than never existed — a repeat delete, say.
+// Use Room for anything that should treat a deletion as absence.
+func (s *Service) RoomRecord(ctx context.Context, id string) (chat.Room, error) {
 	return s.store.Room(ctx, id)
+}
+
+func (s *Service) liveRoom(ctx context.Context, id string) (chat.Room, error) {
+	r, err := s.store.Room(ctx, id)
+	if err != nil {
+		return chat.Room{}, err
+	}
+	if r.State.Gone() {
+		return chat.Room{}, ErrRoomDeleted
+	}
+	return r, nil
 }
 
 // SetRoomMeta renames, re-topics or changes the state of a room, announcing the
 // result. Unlike the switch it replaces, closing is reversible: a closed room
-// refuses posts but keeps its history readable and can be reopened.
+// refuses posts but keeps its history readable and can be reopened. Deletion
+// is not a state a caller may set here — it has consequences for the room's
+// agents and presence that DeleteRoom carries out — and a deleted room cannot
+// be edited back to life; recreate it instead.
 func (s *Service) SetRoomMeta(ctx context.Context, id, name, topic string, state chat.RoomState) (chat.Room, error) {
 	if name != "" && !chat.ValidName(name) {
 		return chat.Room{}, ErrBadName
@@ -129,8 +159,14 @@ func (s *Service) SetRoomMeta(ctx context.Context, id, name, topic string, state
 	if state != "" && !state.Valid() {
 		return chat.Room{}, fmt.Errorf("%w: unknown room state %q", ErrInvalid, state)
 	}
+	if state.Gone() {
+		return chat.Room{}, fmt.Errorf("%w: a room is deleted with DELETE, not by setting its state", ErrInvalid)
+	}
 	if utf8.RuneCountInString(topic) > chat.MaxTopicRunes {
 		return chat.Room{}, fmt.Errorf("%w: topic is longer than %d characters", ErrInvalid, chat.MaxTopicRunes)
+	}
+	if _, err := s.liveRoom(ctx, id); err != nil {
+		return chat.Room{}, err
 	}
 	r, err := s.store.SetRoomMeta(ctx, id, strings.TrimSpace(name), strings.TrimSpace(topic), state, s.clock.Now())
 	if err != nil {
@@ -141,13 +177,61 @@ func (s *Service) SetRoomMeta(ctx context.Context, id, name, topic string, state
 	return r, nil
 }
 
+// DeleteRoom removes a room from the cluster. The record becomes a tombstone
+// — a row that was simply removed would be handed straight back by the next
+// peer that still held it — and the agents this node runs in the room are
+// deleted with it, since an agent in a room nobody can open is configuration
+// nobody can reach. Agents homed elsewhere are retired by their own home
+// nodes as the tombstone reaches them (see ApplyRoom), so no write is made on
+// another node's behalf and a home node that is offline right now catches up
+// when it next can. Deleting twice is not an error.
+//
+// The transcript is kept. Removing a room's messages would punch holes in
+// their origins' streams, and catch-up is a per-origin watermark that assumes
+// every node's log is gapless: a peer that found the hole would ask for the
+// missing range forever. The rows are unreadable through the API once the
+// room is gone, and because a room's id is a hash of its name, recreating the
+// room under the same name brings its history back with it.
+func (s *Service) DeleteRoom(ctx context.Context, id string) error {
+	r, err := s.store.Room(ctx, id)
+	if err != nil {
+		return err
+	}
+	if r.State.Gone() {
+		return nil // already gone; saying so twice is not an error
+	}
+	s.retireAgentsIn(ctx, id)
+	r, err = s.store.SetRoomMeta(ctx, id, "", "", chat.RoomDeleted, s.clock.Now())
+	if err != nil {
+		return err
+	}
+	s.log.Info("room deleted", "room", r.ID, "name", r.Name)
+	s.publish(Event{Kind: EventRoom, Room: r.ID, RoomInfo: &r})
+	s.clearPresence(ctx, id)
+	return nil
+}
+
+// clearPresence takes this node's participants out of a room at once rather
+// than letting them lapse, and tells peers so. It is for a room that has just
+// been deleted: nobody is in a room that no longer exists.
+func (s *Service) clearPresence(ctx context.Context, roomID string) {
+	changed, err := s.store.ReplacePresence(ctx, roomID, s.id.NodeID, nil)
+	if err != nil {
+		s.log.Warn("clearing presence in a deleted room", "room", roomID, "err", err)
+		return
+	}
+	if changed {
+		s.publishPresence(ctx, roomID)
+	}
+}
+
 // --- presence ---------------------------------------------------------------
 
 // Join records a participant in a room and announces an arrival the first time.
 // Calling it repeatedly is how presence is kept alive, so only a genuine
 // arrival produces a notice.
 func (s *Service) Join(ctx context.Context, roomID string, a Author) error {
-	if _, err := s.store.Room(ctx, roomID); err != nil {
+	if _, err := s.liveRoom(ctx, roomID); err != nil {
 		return err
 	}
 	p := chat.Participant{
@@ -171,9 +255,16 @@ func (s *Service) Join(ctx context.Context, roomID string, a Author) error {
 }
 
 // Leave removes a participant and announces it.
+//
+// Leaving a deleted room is silent. An agent stopped because its room went
+// away still says goodbye on the way out, and announcing that would append to
+// a log nobody can read any more and replicate it everywhere.
 func (s *Service) Leave(ctx context.Context, roomID string, a Author) error {
 	if err := s.store.RemoveParticipant(ctx, roomID, s.id.NodeID, a.Name); err != nil {
 		return err
+	}
+	if r, err := s.store.Room(ctx, roomID); err == nil && r.State.Gone() {
+		return nil
 	}
 	if _, err := s.notice(ctx, roomID, a.Name+" left"); err != nil {
 		return err
@@ -184,6 +275,9 @@ func (s *Service) Leave(ctx context.Context, roomID string, a Author) error {
 
 // Touch refreshes presence without announcing anything.
 func (s *Service) Touch(ctx context.Context, roomID string, a Author) error {
+	if _, err := s.liveRoom(ctx, roomID); err != nil {
+		return err
+	}
 	_, err := s.store.TouchParticipant(ctx, roomID, chat.Participant{
 		Node: s.id.NodeID, Name: a.Name, Kind: a.Kind,
 		AgentID: a.AgentID, LastSeen: time.Now(),
@@ -342,6 +436,11 @@ func (s *Service) ApplyRemote(ctx context.Context, m chat.Message, from string) 
 // ApplyRoom folds a room record replicated from a peer into this replica,
 // settling against what we hold by last-writer-wins on the record's stamp. It
 // reports whether anything changed.
+//
+// A tombstone has the same consequences here as a local deletion: the agents
+// this node runs in the room are deleted and its participants dropped. That
+// is how a room deleted on one machine takes the agents on every other
+// machine with it without anybody writing an agent record they do not own.
 func (s *Service) ApplyRoom(ctx context.Context, r chat.Room, from string) (bool, error) {
 	if _, err := s.clock.Observe(r.Updated); err != nil {
 		s.log.Warn("peer clock drift", "peer", r.Updated.Node, "err", err)
@@ -351,7 +450,13 @@ func (s *Service) ApplyRoom(ctx context.Context, r chat.Room, from string) (bool
 		return false, err
 	}
 	s.log.Info("room learned from peer", "room", r.ID, "name", r.Name, "state", r.State, "peer", from)
+	if r.State.Gone() {
+		s.retireAgentsIn(ctx, r.ID)
+	}
 	s.publish(Event{Kind: EventRoom, Room: r.ID, RoomInfo: &r, From: from})
+	if r.State.Gone() {
+		s.clearPresence(ctx, r.ID)
+	}
 	return true, nil
 }
 
@@ -475,7 +580,7 @@ func (s *Service) PublishSelf(ctx context.Context, addr string, models, loaded [
 }
 
 func (s *Service) requireOpen(ctx context.Context, roomID string) error {
-	r, err := s.store.Room(ctx, roomID)
+	r, err := s.liveRoom(ctx, roomID)
 	if err != nil {
 		return err
 	}
@@ -517,7 +622,7 @@ type Snapshot struct {
 
 // Snapshot loads a room, its recent messages and who is present.
 func (s *Service) Snapshot(ctx context.Context, roomID string, after hlc.Stamp, limit int) (Snapshot, error) {
-	r, err := s.store.Room(ctx, roomID)
+	r, err := s.liveRoom(ctx, roomID)
 	if err != nil {
 		return Snapshot{}, err
 	}

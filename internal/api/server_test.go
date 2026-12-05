@@ -1139,3 +1139,81 @@ func TestAgentCanBeMovedBetweenRooms(t *testing.T) {
 		t.Errorf("a refused move changed the agent: %+v", list.Agents)
 	}
 }
+
+func TestDeleteRoom(t *testing.T) {
+	h := newHarness(t)
+	h.join("alice")
+	rm := h.room("lounge")
+	keep := h.room("study")
+	h.expect(http.MethodPost, "/api/rooms/"+rm.ID+"/messages",
+		map[string]string{"text": "last words"}, http.StatusCreated, nil)
+
+	// Deletion is its own verb: the state cannot be patched there.
+	h.expect(http.MethodPatch, "/api/rooms/"+rm.ID,
+		map[string]string{"state": "deleted"}, http.StatusBadRequest, nil)
+
+	h.expect(http.MethodDelete, "/api/rooms/"+rm.ID, nil, http.StatusNoContent, nil)
+
+	// Gone from the list, and every read or write of it says so — 410, not
+	// 404, because the room is known to have existed.
+	var list struct {
+		Rooms []chat.Room `json:"rooms"`
+	}
+	h.expect(http.MethodGet, "/api/rooms", nil, http.StatusOK, &list)
+	if len(list.Rooms) != 1 || list.Rooms[0].ID != keep.ID {
+		t.Errorf("rooms after delete = %+v, want only %q", list.Rooms, keep.Name)
+	}
+	for _, c := range []struct {
+		method, path string
+		body         any
+	}{
+		{http.MethodGet, "/api/rooms/" + rm.ID, nil},
+		{http.MethodGet, "/api/rooms/" + rm.ID + "/messages", nil},
+		{http.MethodGet, "/api/rooms/" + rm.ID + "/events", nil},
+		{http.MethodPatch, "/api/rooms/" + rm.ID, map[string]string{"topic": "x"}},
+		{http.MethodPost, "/api/rooms/" + rm.ID + "/messages", map[string]string{"text": "hello?"}},
+		{http.MethodPost, "/api/rooms/" + rm.ID + "/join", nil},
+		{http.MethodPost, "/api/agents", map[string]string{"room": rm.ID, "name": "marina", "model": "m"}},
+	} {
+		resp, body := h.do(c.method, c.path, c.body)
+		if resp.StatusCode != http.StatusGone {
+			t.Errorf("%s %s: status %d, want 410: %s", c.method, c.path, resp.StatusCode, body)
+		}
+	}
+
+	// Again is a no-op; a room that never existed is still a 404.
+	h.expect(http.MethodDelete, "/api/rooms/"+rm.ID, nil, http.StatusNoContent, nil)
+	h.expect(http.MethodDelete, "/api/rooms/nope", nil, http.StatusNotFound, nil)
+
+	// Deleting needs a session.
+	h.token = ""
+	h.expect(http.MethodDelete, "/api/rooms/"+keep.ID, nil, http.StatusUnauthorized, nil)
+}
+
+// A browser in the room hears the deletion on its stream as a room event in
+// the deleted state, which is what moves it out.
+func TestDeletedRoomIsAnnouncedOnItsStream(t *testing.T) {
+	h := newHarness(t)
+	h.join("alice")
+	rm := h.room("lounge")
+
+	body, stop := h.openStream("/api/rooms/"+rm.ID+"/events", nil)
+	defer stop()
+	if err := h.svc.DeleteRoom(context.Background(), rm.ID); err != nil {
+		t.Fatal(err)
+	}
+	// The stream opens with a presence snapshot; the tombstone follows it.
+	frames := readFrames(t, body, 2)
+	if len(frames) != 2 || frames[1].event != "room" {
+		t.Fatalf("frames = %+v, want presence then room", frames)
+	}
+	var ev struct {
+		RoomInfo chat.Room `json:"room_info"`
+	}
+	if err := json.Unmarshal([]byte(frames[1].data), &ev); err != nil {
+		t.Fatal(err)
+	}
+	if ev.RoomInfo.ID != rm.ID || ev.RoomInfo.State != chat.RoomDeleted {
+		t.Errorf("room event = %+v, want the tombstone", ev.RoomInfo)
+	}
+}
