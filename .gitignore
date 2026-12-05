@@ -24,3 +24,10 @@ Thumbs.db
 
 # Built binary (new layout)
 /chatagents
+
+# Cluster secrets. The key authenticates every peer link, so it must never be
+# committed — and a wildcard rather than one filename, because the next one
+# will be called something else.
+*.key
+*.pem
+cluster.key
