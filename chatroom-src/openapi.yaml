@@ -1,0 +1,580 @@
+openapi: 3.1.0
+info:
+  title: Chatroom API
+  version: 1.0.0
+  summary: A simple single-room HTTP chat protocol.
+  description: |
+    A minimal, poll-based chat protocol intended to run locally.
+
+    ## Flow
+
+    1. **Join** with `POST /api/chat/hello`, supplying a username. If the name
+       is not held by an active user the server returns a session token.
+    2. **Chat** with `POST /api/chat`, supplying the username, token, optional
+       message text, and `since`: the highest message ID already seen. The
+       response contains every newer message (oldest first, at most 200) and
+       the list of users currently online. Send an empty `text` to poll
+       without posting.
+    3. **Act** with `POST /api/action` to announce something you did rather
+       than something you said. The server posts a notice authored by the
+       reserved user `system`, such as `alice waves @bob`, with `kind` set to
+       `action` and the actor and optional recipient recorded on the message.
+    4. **Leave** with `POST /api/chat/bye` to release the username at once.
+       Otherwise it is released automatically after a period of inactivity
+       (two minutes by default; see the server's `-user-ttl` flag).
+    5. **End** the chat with `POST /api/chat/end`. Any participant may do
+       this. The room is marked over, a final notice with `kind: end` is
+       recorded, and every later attempt to post a message or an action is
+       refused with `409`. Joining and polling keep working so the outcome and
+       the history remain readable. Every `hello` and update response carries
+       the room state in `room`.
+
+    ## Mentions
+
+    Participants address one another by writing `@username` anywhere in the
+    message text. All messages are public. When a message is posted the server
+    extracts the mentions, resolves each case-insensitively against the users
+    online at that moment (so `@BOB` is stored as `bob`), drops trailing `.`
+    or `-` that is not part of a name, and returns them in the message's
+    `mentions` array. A mention of a name that is not online is kept as typed.
+
+    ## Conventions
+
+    * All request and response bodies are JSON.
+    * Every error response has the shape `{"error": "<message>"}`.
+    * Request bodies are limited to 64 KiB and unknown fields are rejected.
+    * Usernames are compared case-insensitively. The name `system` is reserved
+      for action notices and cannot be claimed.
+    * A known path called with the wrong method returns `405` with an `Allow`
+      header; an unknown `/api/...` path returns `404`. Both carry the JSON
+      error shape.
+    * This specification is served by the application at `/api/openapi.yaml`.
+servers:
+  - url: http://127.0.0.1:8080
+    description: Default local address (`-addr` flag).
+tags:
+  - name: session
+    description: Joining and leaving the room.
+  - name: chat
+    description: Sending and receiving messages.
+  - name: meta
+    description: Documentation.
+paths:
+  /api/chat/hello:
+    post:
+      tags: [session]
+      operationId: hello
+      summary: Join the room and obtain a session token
+      description: |
+        Claims the username for a new session. A name is "in use" if its
+        current holder has been active within the inactivity window; otherwise
+        it is reassigned to the caller and any previous token stops working.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HelloRequest'
+            example:
+              username: alice
+      responses:
+        '200':
+          description: Username accepted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HelloResponse'
+              example:
+                username: alice
+                token: 9112a73f76565562f49eb73070cf49f5
+                room:
+                  ended: false
+        '400':
+          description: Malformed body or invalid username.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: "username must be 1-32 characters: letters, digits, '_', '.', '-'"
+        '409':
+          description: The username belongs to an active user.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: username already in use
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/chat:
+    post:
+      tags: [chat]
+      operationId: chat
+      summary: Post a message and/or fetch new messages
+      description: |
+        Authenticates the session (which also counts as activity), stores
+        `text` as a new message if it is non-empty after trimming whitespace,
+        and then returns all messages with an ID greater than `since`, oldest
+        first, up to 200. If exactly 200 are returned the client should call
+        again with the last ID to catch up. The caller's own new message is
+        included when its ID exceeds `since`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChatRequest'
+            examples:
+              post:
+                summary: Send a message addressed to bob
+                value:
+                  username: alice
+                  token: 9112a73f76565562f49eb73070cf49f5
+                  text: "@bob are you there?"
+                  since: 41
+              poll:
+                summary: Poll only
+                value:
+                  username: alice
+                  token: 9112a73f76565562f49eb73070cf49f5
+                  text: ""
+                  since: 42
+      responses:
+        '200':
+          description: New messages and the current user list.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatResponse'
+              example:
+                messages:
+                  - id: 42
+                    username: alice
+                    text: "@bob are you there?"
+                    mentions: [bob]
+                    created_at: 2026-12-04T12:53:19.345Z
+                users: [alice, bob]
+                room:
+                  ended: false
+        '400':
+          description: Malformed body or message longer than 2000 characters.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: message too long
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Ended'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/action:
+    post:
+      tags: [chat]
+      operationId: action
+      summary: Announce an action taken by the caller
+      description: |
+        Records that the caller did something, as a public notice rather than a
+        message from them. The stored message has `kind: action`, is authored
+        by the reserved user `system`, and its `text` is the caller's name
+        followed by the action text, for example `alice waves`.
+
+        If `recipient` is given it is resolved case-insensitively against the
+        users online (keeping the given spelling if none matches), stored on
+        the message, placed first in `mentions`, and appended to the text as
+        `@recipient` unless the action text already mentions them. Any other
+        `@name` in the text is also recorded in `mentions`.
+
+        Like `/api/chat`, the response carries all messages newer than `since`
+        and the current user list, so a client can treat the two endpoints
+        interchangeably for receiving updates.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ActionRequest'
+            examples:
+              plain:
+                summary: An action with no recipient
+                value:
+                  username: alice
+                  token: 9112a73f76565562f49eb73070cf49f5
+                  text: waves
+                  since: 42
+              directed:
+                summary: An action directed at another user
+                value:
+                  username: alice
+                  token: 9112a73f76565562f49eb73070cf49f5
+                  text: hands a cup of tea to
+                  recipient: bob
+                  since: 42
+      responses:
+        '200':
+          description: New messages, including the action notice, and the current user list.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatResponse'
+              example:
+                messages:
+                  - id: 43
+                    kind: action
+                    username: system
+                    text: alice hands a cup of tea to @bob
+                    actor: alice
+                    recipient: bob
+                    mentions: [bob]
+                    created_at: 2026-12-04T13:10:02.118Z
+                users: [alice, bob]
+                room:
+                  ended: false
+        '400':
+          description: Malformed body, empty or over-long action text, or an invalid recipient name.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: action text is required
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Ended'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/chat/bye:
+    post:
+      tags: [session]
+      operationId: bye
+      summary: Leave the room and release the username immediately
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Session'
+            example:
+              username: alice
+              token: 9112a73f76565562f49eb73070cf49f5
+      responses:
+        '204':
+          description: Session ended; the username may be claimed again.
+        '400':
+          description: Malformed body.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/chat/end:
+    post:
+      tags: [session]
+      operationId: end
+      summary: End the chat for everyone
+      description: |
+        Marks the room as over. The caller must hold a valid session; no other
+        privilege is required. A final notice authored by `system` with
+        `kind: end` is recorded, reading `<username> ended the chat`, with
+        `: <reason>` appended when a reason is given. After this, `/api/chat`
+        with non-empty text and `/api/action` return `409`, while polling,
+        `hello` and `bye` continue to work.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EndRequest'
+            example:
+              username: bob
+              token: 4f0c1e9ab2d34c58a1e6f7b8c9d0e1f2
+              reason: we're done here
+              since: 42
+      responses:
+        '200':
+          description: The chat is now ended. The response includes the end notice and the room state.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatResponse'
+              example:
+                messages:
+                  - id: 43
+                    kind: end
+                    username: system
+                    text: "bob ended the chat: we're done here"
+                    actor: bob
+                    mentions: []
+                    created_at: 2026-12-04T15:40:00.000Z
+                users: [alice, bob]
+                room:
+                  ended: true
+                  ended_at: 2026-12-04T15:40:00.000Z
+                  ended_by: bob
+                  reason: we're done here
+        '400':
+          description: Malformed body or a reason longer than 500 characters.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: reason too long
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: The chat had already been ended.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error: the chat has already ended
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /api/openapi.yaml:
+    get:
+      tags: [meta]
+      operationId: openapi
+      summary: This specification
+      responses:
+        '200':
+          description: The OpenAPI document describing this API.
+          content:
+            application/yaml:
+              schema:
+                type: string
+
+components:
+  schemas:
+    Username:
+      type: string
+      description: 1-32 characters from `A-Z a-z 0-9 _ . -`; compared case-insensitively.
+      pattern: '^[A-Za-z0-9_.-]{1,32}$'
+      minLength: 1
+      maxLength: 32
+      examples: [alice, j.doe, bob-2]
+    Token:
+      type: string
+      description: Opaque session token returned by `hello`; 32 hex characters.
+      pattern: '^[0-9a-f]{32}$'
+    HelloRequest:
+      type: object
+      required: [username]
+      additionalProperties: false
+      properties:
+        username:
+          $ref: '#/components/schemas/Username'
+    HelloResponse:
+      type: object
+      required: [username, token, room]
+      properties:
+        username:
+          $ref: '#/components/schemas/Username'
+          description: The accepted username, trimmed of surrounding whitespace.
+        token:
+          $ref: '#/components/schemas/Token'
+        room:
+          $ref: '#/components/schemas/Room'
+    Session:
+      type: object
+      required: [username, token]
+      additionalProperties: false
+      properties:
+        username:
+          $ref: '#/components/schemas/Username'
+        token:
+          $ref: '#/components/schemas/Token'
+    ChatRequest:
+      type: object
+      required: [username, token]
+      additionalProperties: false
+      properties:
+        username:
+          $ref: '#/components/schemas/Username'
+        token:
+          $ref: '#/components/schemas/Token'
+        text:
+          type: string
+          description: |
+            Message to post. Leading and trailing whitespace is trimmed; an
+            empty or omitted value posts nothing and only polls. At most 2000
+            characters (Unicode code points) after trimming.
+          maxLength: 2000
+          default: ""
+        since:
+          type: integer
+          format: int64
+          description: Highest message ID the client has already seen. Use 0 for the full history.
+          minimum: 0
+          default: 0
+    ActionRequest:
+      type: object
+      required: [username, token, text]
+      additionalProperties: false
+      properties:
+        username:
+          $ref: '#/components/schemas/Username'
+        token:
+          $ref: '#/components/schemas/Token'
+        text:
+          type: string
+          description: |
+            What the caller did, in the third person without their name, e.g.
+            `waves` or `hands a cup of tea to`. Trimmed; must be non-empty and
+            at most 2000 characters.
+          minLength: 1
+          maxLength: 2000
+        recipient:
+          $ref: '#/components/schemas/Username'
+          description: Optional user the action is directed at.
+        since:
+          type: integer
+          format: int64
+          description: Highest message ID the client has already seen. Use 0 for the full history.
+          minimum: 0
+          default: 0
+    EndRequest:
+      type: object
+      required: [username, token]
+      additionalProperties: false
+      properties:
+        username:
+          $ref: '#/components/schemas/Username'
+        token:
+          $ref: '#/components/schemas/Token'
+        reason:
+          type: string
+          description: Optional explanation, shown in the end notice. Trimmed; at most 500 characters.
+          maxLength: 500
+        since:
+          type: integer
+          format: int64
+          description: Highest message ID the client has already seen. Use 0 for the full history.
+          minimum: 0
+          default: 0
+    Room:
+      type: object
+      required: [ended]
+      properties:
+        ended:
+          type: boolean
+          description: True once a participant has ended the chat.
+        ended_at:
+          type: string
+          format: date-time
+          description: When the chat was ended. Present only when `ended` is true.
+        ended_by:
+          $ref: '#/components/schemas/Username'
+          description: Who ended the chat. Present only when `ended` is true.
+        reason:
+          type: string
+          description: The reason given, if any. Present only when `ended` is true and a reason was supplied.
+    ChatResponse:
+      type: object
+      required: [messages, users, room]
+      properties:
+        messages:
+          type: array
+          description: Messages with an ID greater than `since`, oldest first, at most 200.
+          maxItems: 200
+          items:
+            $ref: '#/components/schemas/Message'
+        users:
+          type: array
+          description: Usernames active within the inactivity window, sorted case-insensitively.
+          items:
+            $ref: '#/components/schemas/Username'
+        room:
+          $ref: '#/components/schemas/Room'
+    Message:
+      type: object
+      required: [id, kind, username, text, mentions, created_at]
+      properties:
+        id:
+          type: integer
+          format: int64
+          description: Monotonically increasing message ID; use as the next `since`.
+          minimum: 1
+        kind:
+          type: string
+          description: |
+            `chat` for a message written by `username`; `action` for a system
+            notice that `actor` did something; `end` for the final notice that
+            `actor` ended the chat.
+          enum: [chat, action, end]
+        username:
+          type: string
+          description: Author of the message. For an action this is the reserved name `system`.
+          pattern: '^[A-Za-z0-9_.-]{1,32}$'
+        text:
+          type: string
+          description: |
+            For `chat`, the text as posted (trimmed). For `action`, the notice
+            `<actor> <action text>`, with ` @<recipient>` appended when a
+            recipient was given and not already mentioned.
+        actor:
+          $ref: '#/components/schemas/Username'
+          description: Who performed the action or ended the chat. Present when `kind` is `action` or `end`.
+        recipient:
+          $ref: '#/components/schemas/Username'
+          description: Who the action was directed at. Present only for an action that had a recipient.
+        mentions:
+          type: array
+          description: |
+            Usernames addressed with `@name` in the text, in order of first
+            appearance, without duplicates. For an action with a recipient the
+            recipient comes first. Always present; empty when the message
+            mentions nobody.
+          items:
+            $ref: '#/components/schemas/Username'
+        created_at:
+          type: string
+          format: date-time
+          description: Server time the message was stored, in UTC with millisecond precision.
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+          description: Human-readable description of the problem.
+  responses:
+    Ended:
+      description: The chat has been ended; nothing more can be posted. Polling still works.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: the chat has ended
+    Unauthorized:
+      description: |
+        The username/token pair is unknown, or the session has expired through
+        inactivity. The client should call `hello` again.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: unknown username or invalid token
+    InternalError:
+      description: Unexpected server failure; details are in the server log.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: internal error

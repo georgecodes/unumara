@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Chatroom</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="app" v-cloak>
+    <!-- Join screen -->
+    <main v-if="!joined" class="join">
+      <form class="card" @submit.prevent="join">
+        <h1>Chatroom</h1>
+        <p class="muted">Pick a username to join. Names are released after a couple of minutes of inactivity.</p>
+        <label for="username">Username</label>
+        <input id="username" v-model.trim="username" autocomplete="off" autofocus
+               maxlength="32" placeholder="e.g. alice" :disabled="busy">
+        <button type="submit" :disabled="busy || !username">{{ busy ? 'Joining…' : 'Join' }}</button>
+        <p v-if="error" class="error" role="alert">{{ error }}</p>
+        <p class="muted small">Building your own client? See the <a href="/api/openapi.yaml">OpenAPI spec</a>.</p>
+      </form>
+    </main>
+
+    <!-- Chat screen -->
+    <main v-else class="chat">
+      <header>
+        <h1>Chatroom</h1>
+        <span class="me">Signed in as <strong>{{ username }}</strong></span>
+        <button v-if="!room.ended && !confirmingEnd" class="ghost danger" @click="confirmingEnd = true">End chat</button>
+        <button class="ghost" @click="leave">Leave</button>
+      </header>
+
+      <form v-if="confirmingEnd" class="end-confirm" @submit.prevent="endChat">
+        <span>End the chat for everyone? Nobody will be able to post afterwards.</span>
+        <input v-model.trim="endReason" maxlength="500" placeholder="Reason (optional)" :disabled="busy">
+        <button type="submit" class="danger" :disabled="busy">End chat</button>
+        <button type="button" class="ghost" @click="confirmingEnd = false; endReason = ''" :disabled="busy">Cancel</button>
+      </form>
+
+      <div v-if="room.ended" class="ended-banner" role="status">
+        This chat was ended by <strong>{{ room.ended_by }}</strong> at {{ formatTime(room.ended_at) }}<template v-if="room.reason">: {{ room.reason }}</template>.
+        You can still read the history.
+      </div>
+
+      <section class="body">
+        <aside class="users">
+          <h2>Online <span class="count">{{ users.length }}</span></h2>
+          <ul>
+            <li v-for="u in users" :key="u" :class="{ self: isMe(u) }">
+              <button type="button" class="link" :title="isMe(u) ? 'This is you' : 'Mention @' + u"
+                      :disabled="isMe(u)" @click="insertMention(u)">{{ u }}</button>
+            </li>
+          </ul>
+        </aside>
+
+        <section class="messages" ref="logEl">
+          <p v-if="messages.length === 0" class="muted empty">No messages yet. Say hello!</p>
+          <article v-for="m in messages" :key="m.id"
+                   :class="[m.kind === 'chat' ? 'msg' : 'action', m.kind, { mine: isMe(m.kind === 'chat' ? m.username : m.actor), 'to-me': mentionsMe(m) }]">
+            <div v-if="m.kind !== 'chat'" class="text">
+              <span class="star" aria-hidden="true">{{ m.kind === 'end' ? '■' : '✦' }}</span>
+              <template v-for="(seg, i) in segments(m)" :key="i"><span
+                v-if="seg.mention" :class="['mention', { me: isMe(seg.name) }]">{{ seg.text }}</span><button
+                v-else-if="seg.actor" type="button" class="actor link" :disabled="isMe(seg.name)"
+                :title="isMe(seg.name) ? '' : 'Mention @' + seg.name"
+                @click="insertMention(seg.name)">{{ seg.text }}</button><template
+                v-else>{{ seg.text }}</template></template>
+              <time :datetime="m.created_at" :title="m.created_at">{{ formatTime(m.created_at) }}</time>
+            </div>
+            <div v-if="m.kind === 'chat'" class="meta">
+              <button type="button" class="author link" :disabled="isMe(m.username)"
+                      :title="isMe(m.username) ? '' : 'Mention @' + m.username"
+                      @click="insertMention(m.username)">{{ m.username }}</button>
+              <span v-if="mentionsMe(m)" class="badge">mentions you</span>
+              <time :datetime="m.created_at" :title="m.created_at">{{ formatTime(m.created_at) }}</time>
+            </div>
+            <div v-if="m.kind === 'chat'" class="text"><template v-for="(seg, i) in segments(m)" :key="i"><span
+              v-if="seg.mention" :class="['mention', { me: isMe(seg.name) }]">{{ seg.text }}</span><template
+              v-else>{{ seg.text }}</template></template></div>
+          </article>
+        </section>
+      </section>
+
+      <form class="composer" @submit.prevent="send">
+        <div class="composer-field">
+          <ul v-if="suggestions.length" class="suggest" role="listbox">
+            <li v-for="(u, i) in suggestions" :key="u" role="option"
+                :class="{ active: i === suggestIndex }" :aria-selected="i === suggestIndex"
+                @mousedown.prevent="pickSuggestion(u)">@{{ u }}</li>
+          </ul>
+          <input v-model="draft" :placeholder="room.ended ? 'The chat has ended.' : 'Type a message. @name addresses someone; /me <action> performs an action.'" maxlength="2000"
+                 autocomplete="off" ref="draftEl" :disabled="busy || room.ended"
+                 @keydown="onDraftKey" @input="updateSuggestions" @click="updateSuggestions"
+                 @keyup.left="updateSuggestions" @keyup.right="updateSuggestions">
+        </div>
+        <button type="submit" :disabled="busy || room.ended || !draft.trim()">Send</button>
+      </form>
+      <p v-if="error" class="error bar" role="alert">{{ error }}</p>
+    </main>
+  </div>
+
+  <script src="vue.global.prod.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
