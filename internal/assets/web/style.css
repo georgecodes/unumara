@@ -530,3 +530,6 @@ textarea { resize: vertical; }
   font-variant: small-caps;
   letter-spacing: 0.04em;
 }
+
+.agent-waiting { margin: 0.3rem 0 0; font-style: italic; }
+.agent-idle .dot { background: var(--ok); }

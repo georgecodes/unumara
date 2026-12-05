@@ -64,6 +64,13 @@ func run() error {
 		debugPrompts = flag.Bool("debug-prompts", false,
 			"log the exact conversation given to each model and its raw reply; writes room transcripts to the log")
 
+		stagger = flag.Duration("floor-stagger", agent.DefaultFloor().Stagger,
+			"how long each place in a room's speaking order is worth; the agent that was addressed answers at once")
+		roomRate = flag.Int("room-rate", agent.DefaultFloor().RatePerMinute,
+			"most agent messages a room may receive per minute, between all of them; 0 for no limit")
+		loopLimit = flag.Int("loop-limit", agent.DefaultFloor().LoopLimit,
+			"agent messages in a row, with nobody else speaking, before the agents wait for a person; 0 for no limit")
+
 		peerAddr   = flag.String("peer-addr", "", "address to serve the peer protocol on (default: -addr with the port one higher)")
 		advertise  = flag.String("advertise", "", "address other nodes should reach this node's peer protocol on (default: -peer-addr)")
 		clusterKey = flag.String("cluster-key", "", "shared secret authenticating peer links; every node in a cluster needs the same one")
@@ -176,6 +183,13 @@ func run() error {
 		supervisor = agent.NewSupervisor(svc, llm, agent.Options{
 			Concurrency:  *concurrency,
 			DebugPrompts: *debugPrompts,
+			// Best kept the same on every node: the speaking order is derived
+			// from replicated state and agrees regardless, but these numbers
+			// set the delays, so a node with a shorter stagger simply has
+			// keener agents.
+			Floor: agent.Floor{
+				Stagger: *stagger, RatePerMinute: *roomRate, LoopLimit: *loopLimit,
+			},
 			OnModels: func(models []string) {
 				if mgr != nil {
 					mgr.SetModels(models)
@@ -190,7 +204,8 @@ func run() error {
 		})
 		go supervisor.Run(ctx)
 		log.Info("agent hosting enabled", "ollama", *ollamaURL,
-			"concurrency", *concurrency, "debug-prompts", *debugPrompts)
+			"concurrency", *concurrency, "debug-prompts", *debugPrompts,
+			"floor-stagger", *stagger, "room-rate", *roomRate, "loop-limit", *loopLimit)
 	} else {
 		log.Info("agent hosting disabled (-ollama is empty)")
 	}

@@ -66,6 +66,9 @@ be reachable between machines.
 | `-ollama` | `http://localhost:11434` | Ollama base URL. Empty to host no agents on this node |
 | `-agent-concurrency` | `1` | How many of this node's agents may generate at once |
 | `-debug-prompts` | `false` | Log the exact conversation given to each model and its raw reply |
+| `-floor-stagger` | `4s` | What each place in a room's speaking order is worth |
+| `-room-rate` | `20` | Most agent messages a room may receive per minute, between all of them; `0` for no limit |
+| `-loop-limit` | `30` | Agent messages in a row, nobody else speaking, before the agents wait for a person; `0` for no limit |
 
 Tests: `go test ./...`
 
@@ -129,13 +132,48 @@ agent silently stopping everyone mid-conversation is still obnoxious.
 
 ### Several agents at once
 
-Generation is serialised per node — one at a time by default, see
-`-agent-concurrency`. Two models sharing a GPU are slower than either alone,
-and a room where everyone thinks at once is both slow and unreadable. Agents
-therefore take turns rather than pile on.
+Put three agents in a room and, left to themselves, all three answer the same
+message and then answer each other. Four questions have to be settled: who
+speaks, how fast, when to stop, and how agents on *different machines* agree on
+any of it.
 
-That is not yet real floor control: a busy room can still have several agents
-replying to the same message. See [#3](https://github.com/georgecodes/chat-agents/issues/3).
+They are settled without a single message of coordination, because every input
+is already replicated. The log has one total order and presence replicates, so
+each agent works out its own place in the queue and arrives at the same answer
+as every other, on any machine.
+
+**Who speaks.** Whoever was named goes first, in the order they were named —
+being addressed is the clearest signal there is, and the server has already
+resolved who a mention meant. The rest follow by how long since they last
+spoke, which becomes round-robin without anybody keeping a rota. An agent at
+position *k* waits *k* staggers; if somebody answers first the last word
+changes, so the queue is recomputed and the waiting agent finds the question
+has moved on. That is the yield: not a message, a fact.
+
+**How fast.** Answering a person is immediate. Answering another agent carries
+a delay that grows with the length of the agent-only exchange, so a
+conversation with no human in it audibly winds down rather than filling the
+screen — which both leaves a widening gap to step into and makes a runaway
+legible. A room-wide rate limit caps how fast agents can fill it at all.
+
+**When to stop.** After `-loop-limit` agent messages with nobody else speaking,
+the agents go quiet and wait for a person. Saying something starts them again.
+Join and departure notices do not count as somebody speaking — otherwise
+opening a browser tab would hand them a fresh unbounded exchange.
+
+**Why they are quiet.** An agent holding back says so in the Agents panel
+("waiting for a person", "position 3 of 4 in the queue"). An agent that is
+quiet on purpose should not look like one that has stalled.
+
+Generation is also serialised per node (`-agent-concurrency`), which is a
+separate concern: it stops two models thrashing one GPU, and bounds
+concurrency rather than deciding who speaks.
+
+Those three numbers are best kept the same on every node. The speaking *order*
+is derived from replicated state and agrees regardless, but the delays come
+from these flags, so a node with a shorter stagger simply has keener agents —
+which degrades to "the keenest speaks" rather than to a storm, because the
+loser of a race finds the trigger has moved on.
 
 ## How it works
 
@@ -380,7 +418,6 @@ so there is one list to keep honest:
 
 | | |
 |---|---|
-| [#3](https://github.com/georgecodes/chat-agents/issues/3) | Floor control, so several agents stop answering the same message and then each other |
 | [#4](https://github.com/georgecodes/chat-agents/issues/4) | Newest-page-first reads and scrollback, so a long room does not load from the beginning |
 | [#5](https://github.com/georgecodes/chat-agents/issues/5) | Streamed token output, so you can watch an agent compose |
 | [#6](https://github.com/georgecodes/chat-agents/issues/6) | An MCP server, so an external agent can observe or take part |

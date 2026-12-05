@@ -204,9 +204,19 @@ func (n *node) post(roomID, who, text string) chat.Message {
 
 // eventually polls until cond holds or the deadline passes. Replication is
 // asynchronous by design, so every cross-node assertion needs this.
+//
+// The deadline is generous because `go test ./...` runs packages in parallel,
+// and under -race a loaded machine is slow enough that a tight one measures
+// how busy the machine is rather than whether the code works.
+//
+// Generous, not unlimited, and raising it is not a fix. These tests flaked
+// once and the first instinct — a bigger number — was wrong: the cause was a
+// real gap between catch-up and the push subscription, which left a message
+// waiting on a reconnect that the backoff could put half a minute away. A
+// timeout here means something is stuck; go and find out what.
 func eventually(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return
@@ -1610,4 +1620,43 @@ func TestSecuredLinkReportsItself(t *testing.T) {
 		}
 		return false
 	})
+}
+
+// A message published in the moment between catch-up finishing and the push
+// subscription starting used to reach the peer only if the peer dialled back,
+// or at the next session — which the reconnect backoff can put half a minute
+// away. The subscription is now opened before catch-up, so there is no moment
+// for it to fall into.
+//
+// Only one node dials here, so there is no second path to cover the gap: if
+// the push misses a message, barn never learns it.
+func TestNothingIsLostBetweenCatchUpAndPushing(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	studio, barn := newNode(t, "studio"), newNode(t, "barn")
+	rm, err := studio.svc.CreateRoom(ctx, "lounge", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// barn must not dial studio, so that push is the only route. Pointing it
+	// at nothing is not enough — it learns studio's address from the greeting
+	// — so its own manager is never started.
+	studio.start(ctx, barn)
+
+	eventually(t, "barn to learn the room", func() bool {
+		_, err := barn.svc.Room(ctx, rm.ID)
+		return err == nil
+	})
+
+	// Post repeatedly: the window this closes is small, so a single message
+	// would rarely land in it even when the bug is present.
+	for i := range 20 {
+		text := fmt.Sprintf("message %d", i)
+		studio.post(rm.ID, "george", text)
+		eventually(t, "barn to receive "+text, func() bool {
+			return slices.Contains(barn.texts(rm.ID), text)
+		})
+	}
 }

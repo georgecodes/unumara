@@ -276,6 +276,10 @@ type AgentStatus struct {
 	LastSpoke *time.Time `json:"last_spoke,omitempty"`
 	// Turns counts how many times the agent has spoken since it started.
 	Turns int `json:"turns"`
+	// Waiting is why the agent is holding back, when it is — waiting its turn,
+	// or for a person to break up an exchange that has gone on too long. An
+	// agent being quiet on purpose should not look like one that has stalled.
+	Waiting string `json:"waiting,omitempty"`
 }
 
 // Version reports this build, taken from the version control stamp the Go

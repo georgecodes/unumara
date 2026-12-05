@@ -150,6 +150,32 @@ store produces a message no subscriber ever hears about.
   first attempt becomes a warning the agent must say out loud, and an attempt
   with no reason is refused. Small models ignore the instruction.
 
+### Floor control is a pure function of the log
+
+`internal/agent/floor.go`. Who speaks next, how long they wait, whether the
+room is over its rate limit, and whether an agent-only exchange has run too
+long are all computed from the room's replicated log and participant list —
+both of which every node already agrees on. So agents on different machines
+arbitrate without exchanging anything about it: each works out its own queue
+position and gets the same answer.
+
+Consequences worth knowing before changing it:
+
+- **`Floor.Next` must stay pure and deterministic.** Two nodes that order the
+  same room differently would both let their own agent answer first. There is
+  a test for order-independence of the participant list.
+- **Timing uses locally observed arrival, ordering uses stamps.** The order
+  must be identical everywhere so it comes from the replicated stamps; the
+  delays only need to feel right locally, and a peer's clock being minutes out
+  must not make an agent eager or catatonic.
+- **Notices are not somebody speaking.** `AgentRun` skips them rather than
+  letting one reset the count, or opening a browser tab would hand the agents a
+  fresh unbounded exchange.
+- The per-agent `cooldown`, `passive`/`assertive` and `PASS` are *eagerness*,
+  which stays in the runner. The floor is only arbitration between agents. An
+  assertive agent's unprompted turns still go through the rate and loop limits,
+  or it would be the one thing able to talk all night.
+
 ### Peer links are mutually authenticated TLS
 
 `internal/peer/tls.go`. Both ends present a certificate issued by a CA derived
