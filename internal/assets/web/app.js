@@ -6,6 +6,7 @@ import { MessageLog, segments, formatTime, stampToCursor } from './log.js';
 import { openStream } from './stream.js';
 import {
   MODES, blankAgent, formFor, specFrom, stateLabel, modelsByNode,
+  fillFromTemplate, templateSpecFrom,
 } from './agents.js';
 
 const { createApp, ref, computed, nextTick, onBeforeUnmount } = Vue;
@@ -61,6 +62,7 @@ createApp({
     const agentForm = ref(null);
     const agentError = ref('');
     const hostsAgents = ref(false);
+    const templates = ref([]);
 
     const showNewRoom = ref(false);
     const newRoomName = ref('');
@@ -540,8 +542,81 @@ createApp({
       try {
         const res = await api.agents();
         agents.value = res.agents || [];
+        // Templates ride the same timer: they are few, and one saved on
+        // another node should turn up here without a reload.
+        const saved = await api.templates();
+        templates.value = saved.templates || [];
       } catch (err) {
         handle(err);
+      }
+    }
+
+    // --- templates ----------------------------------------------------------
+    //
+    // A template is an agent's description with no room and no home node, so
+    // an agent can be deleted and rebuilt, or the same character started on
+    // another machine, without retyping it.
+
+    // The template the open form was filled from names a model this node
+    // lacks; say so rather than leave a blank model picker to be puzzled over.
+    const templateModelMissing = computed(() => {
+      const form = agentForm.value;
+      if (!form || !form.template) return '';
+      const tpl = templates.value.find((t) => t.id === form.template);
+      if (!tpl || !tpl.model || modelsForHome.value.includes(tpl.model)) return '';
+      return tpl.model;
+    });
+
+    function applyTemplate() {
+      const form = agentForm.value;
+      if (!form) return;
+      const tpl = templates.value.find((t) => t.id === form.template);
+      if (tpl) fillFromTemplate(form, tpl, modelsForHome.value);
+    }
+
+    // useTemplate starts a new agent from a saved description.
+    function useTemplate(tpl) {
+      if (!canWrite.value) return;
+      newAgent();
+      agentForm.value.template = tpl.id;
+      applyTemplate();
+    }
+
+    // saveTemplate keeps a description of the agent being edited, or of one in
+    // the list. A template of the same name is replaced, with a confirmation,
+    // since "save marina again" almost always means "update marina".
+    async function saveTemplate(source) {
+      if (!canWrite.value || busy.value) return;
+      const name = window.prompt('Save this agent as a template called:', source.name || '');
+      if (name === null) return;
+      const spec = templateSpecFrom(source, name);
+      if (!spec.name) return;
+      const existing = templates.value.find((t) => t.name.toLowerCase() === spec.name.toLowerCase());
+      if (existing && !window.confirm(`Replace the template "${existing.name}"?`)) return;
+      agentError.value = '';
+      try {
+        const saved = existing
+          ? await api.patchTemplate(existing.id, spec)
+          : await api.createTemplate(spec);
+        if (agentForm.value && !agentForm.value.id) agentForm.value.template = saved.id;
+        await loadAgents();
+        notice.value = `Saved template "${saved.name}".`;
+      } catch (err) {
+        if (err instanceof ApiError && err.expired) handle(err);
+        else agentError.value = err.message || String(err);
+      }
+    }
+
+    async function removeTemplate(tpl) {
+      if (!canWrite.value) return;
+      if (!window.confirm(`Delete the template "${tpl.name}"? Agents made from it are not affected.`)) return;
+      try {
+        await api.deleteTemplate(tpl.id);
+        if (agentForm.value && agentForm.value.template === tpl.id) agentForm.value.template = '';
+        await loadAgents();
+      } catch (err) {
+        if (err instanceof ApiError && err.expired) handle(err);
+        else agentError.value = err.message || String(err);
       }
     }
 
@@ -667,6 +742,7 @@ createApp({
       nodeSkewed, anySkew, ourSchema, anyPlaintextLink,
       toggleAgents, newAgent, editAgent, cancelAgentForm, saveAgent,
       setAgentEnabled, removeAgent, loadAgents,
+      templates, templateModelMissing, applyTemplate, useTemplate, saveTemplate, removeTemplate,
     };
   },
 }).mount('#app');

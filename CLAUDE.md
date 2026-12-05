@@ -139,6 +139,11 @@ store produces a message no subscriber ever hears about.
   elsewhere is proxied there (`internal/peer/proxy.go`) and fails loudly if that
   machine is unreachable, because you cannot start a model on a box you cannot
   reach. Deletion is a tombstone or the next peer resurrects it.
+- **Agent templates are the exception to that rule.** A template describes no
+  hardware, so any node writes one and copies settle last-writer-wins on the
+  stamp, like rooms. A `POST /api/agents` naming a template is expanded on the
+  node that took the request, before any proxying, because that node is the
+  one certain to hold what the operator just saved (`Service.FromTemplate`).
 - **A room's id is a hash of its name** (`store.RoomID`). Two nodes that each
   seed a `lounge` get one room. Names are otherwise labels: duplicates are
   refused locally, never when a peer sends one.

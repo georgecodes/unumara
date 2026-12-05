@@ -487,7 +487,18 @@ button.ghost.on { border-color: var(--accent); color: var(--accent); }
 .agent-form label { display: grid; gap: 0.2rem; font-size: 0.85rem; color: var(--ink-soft); }
 .agent-form label.check { display: flex; align-items: center; gap: 0.4rem; }
 .agent-form label.check input { width: auto; }
-.agent-form .row { display: flex; gap: 0.5rem; }
+.agent-form .row { display: flex; gap: 0.5rem; flex-wrap: wrap; }
+
+.templates { margin-top: 0.75rem; }
+.templates summary { cursor: pointer; font-size: 0.85rem; color: var(--ink-soft); }
+.templates > p { margin: 0.4rem 0 0.5rem; }
+.template-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.5rem; }
+.template-list > li {
+  padding: 0.5rem 0.7rem;
+  background: var(--panel);
+  border: 1px dashed var(--line);
+  border-radius: var(--radius);
+}
 
 select, textarea {
   font: inherit;

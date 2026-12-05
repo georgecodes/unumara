@@ -38,6 +38,10 @@ type AgentSpec struct {
 	Mode    chat.AgentMode    `json:"mode"`
 	Enabled *bool             `json:"enabled"`
 	Params  *chat.AgentParams `json:"params"`
+	// Template names a saved description to start from. Fields the spec sets
+	// win; the rest come from the template. Create only, and resolved by
+	// Service.FromTemplate before the record is written.
+	Template string `json:"template,omitempty"`
 }
 
 // Agents lists the cluster's agents.
@@ -79,6 +83,12 @@ func (s *Service) CreateAgent(ctx context.Context, spec AgentSpec) (chat.Agent, 
 	}
 	if spec.Home != s.id.NodeID {
 		return chat.Agent{}, fmt.Errorf("%w: it is homed at %q", ErrNotHome, spec.Home)
+	}
+	// Normally already expanded by the node that took the request; a no-op
+	// then, and the right thing when a caller comes straight here.
+	spec, err := s.FromTemplate(ctx, spec)
+	if err != nil {
+		return chat.Agent{}, err
 	}
 	if _, err := s.store.Room(ctx, spec.Room); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -260,23 +270,31 @@ func applySpec(a *chat.Agent, spec AgentSpec) error {
 		a.Enabled = *spec.Enabled
 	}
 	if spec.Params != nil {
-		p := *spec.Params
-		if p.Temperature < 0 || p.Temperature > 2 {
-			return fmt.Errorf("%w: temperature must be between 0 and 2", ErrInvalid)
+		if err := validateParams(*spec.Params); err != nil {
+			return err
 		}
-		if p.History < 1 || p.History > 500 {
-			return fmt.Errorf("%w: history must be between 1 and 500 messages", ErrInvalid)
-		}
-		if p.CooldownSeconds < 0 || p.CooldownSeconds > 3600 {
-			return fmt.Errorf("%w: cooldown must be between 0 and 3600 seconds", ErrInvalid)
-		}
-		if p.SilenceSeconds < 1 || p.SilenceSeconds > 86400 {
-			return fmt.Errorf("%w: silence must be between 1 and 86400 seconds", ErrInvalid)
-		}
-		if p.MaxFollowups < 0 || p.MaxFollowups > 100 {
-			return fmt.Errorf("%w: max followups must be between 0 and 100", ErrInvalid)
-		}
-		a.Params = p
+		a.Params = *spec.Params
+	}
+	return nil
+}
+
+// validateParams bounds the behaviour knobs. Shared with templates, so a saved
+// description is one an agent can always be built from.
+func validateParams(p chat.AgentParams) error {
+	if p.Temperature < 0 || p.Temperature > 2 {
+		return fmt.Errorf("%w: temperature must be between 0 and 2", ErrInvalid)
+	}
+	if p.History < 1 || p.History > 500 {
+		return fmt.Errorf("%w: history must be between 1 and 500 messages", ErrInvalid)
+	}
+	if p.CooldownSeconds < 0 || p.CooldownSeconds > 3600 {
+		return fmt.Errorf("%w: cooldown must be between 0 and 3600 seconds", ErrInvalid)
+	}
+	if p.SilenceSeconds < 1 || p.SilenceSeconds > 86400 {
+		return fmt.Errorf("%w: silence must be between 1 and 86400 seconds", ErrInvalid)
+	}
+	if p.MaxFollowups < 0 || p.MaxFollowups > 100 {
+		return fmt.Errorf("%w: max followups must be between 0 and 100", ErrInvalid)
 	}
 	return nil
 }

@@ -167,4 +167,29 @@ CREATE INDEX rooms_by_name ON rooms (name COLLATE NOCASE);
 ALTER TABLE nodes ADD COLUMN schema_version INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE nodes ADD COLUMN build_version TEXT NOT NULL DEFAULT '';
 `,
+	// 6 — saved agent descriptions
+	//
+	// A template is an agent without a room or a home: a name, a model, a
+	// persona and the behaviour knobs, kept so an agent can be deleted and
+	// rebuilt, or the same character started elsewhere, without retyping it.
+	//
+	// Unlike an agent it is bound to no hardware, so any node may write one
+	// and copies settle last-writer-wins on the stamp, exactly as rooms do.
+	// Deletion is a tombstone for the same reason an agent's is: a removed row
+	// would be handed straight back by the next peer that still held it.
+	`
+CREATE TABLE agent_templates (
+	template_id TEXT PRIMARY KEY,
+	name        TEXT NOT NULL,
+	model       TEXT NOT NULL DEFAULT '',
+	persona     TEXT NOT NULL DEFAULT '',
+	mode        TEXT NOT NULL DEFAULT 'passive',
+	params      TEXT NOT NULL DEFAULT '{}',
+	deleted     INTEGER NOT NULL DEFAULT 0,
+	created_by  TEXT NOT NULL DEFAULT '',
+	created_at  INTEGER NOT NULL,
+	updated     TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX agent_templates_by_name ON agent_templates (name COLLATE NOCASE);
+`,
 }

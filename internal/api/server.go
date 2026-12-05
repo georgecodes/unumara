@@ -90,6 +90,11 @@ func New(svc *room.Service, opts Options) *Server {
 	s.mux.HandleFunc("PATCH /api/agents/{id}", s.handlePatchAgent)
 	s.mux.HandleFunc("DELETE /api/agents/{id}", s.handleDeleteAgent)
 
+	s.mux.HandleFunc("GET /api/templates", s.handleListTemplates)
+	s.mux.HandleFunc("POST /api/templates", s.handleCreateTemplate)
+	s.mux.HandleFunc("PATCH /api/templates/{id}", s.handlePatchTemplate)
+	s.mux.HandleFunc("DELETE /api/templates/{id}", s.handleDeleteTemplate)
+
 	s.mux.HandleFunc("GET /api/openapi.yaml", s.handleSpec)
 	s.mux.HandleFunc("/api/", s.handleAPIFallback)
 
@@ -456,6 +461,7 @@ var apiRoutes = map[string]string{
 	"/api/cluster":      "GET",
 	"/api/rooms":        "GET, POST",
 	"/api/agents":       "GET, POST",
+	"/api/templates":    "GET, POST",
 	"/api/openapi.yaml": "GET",
 }
 
@@ -473,6 +479,9 @@ func (s *Server) handleAPIFallback(w http.ResponseWriter, r *http.Request) {
 			return
 		case "agents":
 			fail(w, http.StatusMethodNotAllowed, "method not allowed on this agent endpoint")
+			return
+		case "templates":
+			fail(w, http.StatusMethodNotAllowed, "method not allowed on this template endpoint")
 			return
 		}
 	}

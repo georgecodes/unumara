@@ -1660,3 +1660,69 @@ func TestNothingIsLostBetweenCatchUpAndPushing(t *testing.T) {
 		})
 	}
 }
+
+// A template saved on one node is usable from every other, survives a
+// catch-up, and stays deleted once deleted. Unlike an agent it has no home,
+// so either node may edit it and the later edit wins everywhere.
+func TestTemplatesReplicateAndSettle(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	studio, barn := newNode(t, "studio"), newNode(t, "barn")
+	rm, _ := studio.svc.CreateRoom(ctx, "lounge", "")
+	// Saved before the link is up, so it must travel by catch-up rather than
+	// by the live stream.
+	persona := "A grumpy lighthouse keeper."
+	tpl, err := studio.svc.CreateTemplate(ctx, room.TemplateSpec{
+		Name: "marina", Model: "qwen3.5:4b", Persona: &persona,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	studio.start(ctx, barn)
+	barn.start(ctx, studio)
+
+	eventually(t, "barn to learn the template", func() bool {
+		got, err := barn.svc.Template(ctx, tpl.ID)
+		return err == nil && got.Persona == persona
+	})
+
+	// barn builds an agent of its own from studio's description.
+	a, err := barn.svc.CreateAgent(ctx, room.AgentSpec{Room: rm.ID, Template: tpl.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.Home != barn.nodeID() || a.Name != "marina" || a.Persona != persona {
+		t.Errorf("agent from a replicated template = %+v", a)
+	}
+
+	// barn edits the template; studio, which wrote it, takes the edit.
+	if _, err := barn.svc.UpdateTemplate(ctx, tpl.ID, room.TemplateSpec{Model: "gemma4:latest"}); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "studio to take barn's edit", func() bool {
+		got, err := studio.svc.Template(ctx, tpl.ID)
+		return err == nil && got.Model == "gemma4:latest"
+	})
+
+	// Deleted on one node, gone on both, and a fresh catch-up in each
+	// direction does not bring it back.
+	if err := studio.svc.DeleteTemplate(ctx, tpl.ID); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "barn to see the deletion", func() bool {
+		_, err := barn.svc.Template(ctx, tpl.ID)
+		return errors.Is(err, room.ErrTemplateDeleted)
+	})
+	studio.sever()
+	barn.sever()
+	time.Sleep(150 * time.Millisecond)
+	studio.heal()
+	barn.heal()
+	time.Sleep(900 * time.Millisecond)
+	for _, n := range []*node{studio, barn} {
+		if _, err := n.svc.Template(ctx, tpl.ID); !errors.Is(err, room.ErrTemplateDeleted) {
+			t.Errorf("%s resurrected a deleted template: err = %v", n.name, err)
+		}
+	}
+}

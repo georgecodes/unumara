@@ -103,6 +103,14 @@ export const api = {
   patchAgent: (id, spec) => request('PATCH', `/api/agents/${encodeURIComponent(id)}`, spec),
   deleteAgent: (id) => request('DELETE', `/api/agents/${encodeURIComponent(id)}`),
 
+  // Templates are saved agent descriptions. They belong to no node, so they
+  // are read and written wherever this page is served and replicate from
+  // there.
+  templates: () => request('GET', '/api/templates'),
+  createTemplate: (spec) => request('POST', '/api/templates', spec),
+  patchTemplate: (id, spec) => request('PATCH', `/api/templates/${encodeURIComponent(id)}`, spec),
+  deleteTemplate: (id) => request('DELETE', `/api/templates/${encodeURIComponent(id)}`),
+
   // eventsURL is handed to EventSource, which cannot set an Authorization
   // header, so the token travels as a parameter instead. `after` is an
   // arrival number, not a message cursor — see log.js.

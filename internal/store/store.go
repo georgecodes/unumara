@@ -162,6 +162,12 @@ func newID() (string, error) {
 // NewAgentID returns an id for a new agent.
 func NewAgentID() (string, error) { return newID() }
 
+// NewTemplateID returns an id for a new agent template. Random rather than
+// derived from the name, as a room's is: two operators who each save a
+// "marina" on different machines have described two agents, not one, and
+// merging them would silently lose one of the descriptions.
+func NewTemplateID() (string, error) { return newID() }
+
 // RoomID derives a room's id from its name, so two nodes that independently
 // create a room of the same name create the *same* room and their histories
 // merge.
