@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -499,7 +500,7 @@ func TestConversationRendersOwnActions(t *testing.T) {
 func startRunner(t *testing.T, svc *room.Service, llm *ollama.Client, cfg chat.Agent) *Runner {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	r := NewRunner(svc, llm, make(chan struct{}, 1), cfg, quietLog())
+	r := NewRunner(svc, llm, make(chan struct{}, 1), cfg, false, quietLog())
 	r.Start(ctx)
 	t.Cleanup(func() { cancel(); r.Stop() })
 	return r
@@ -1046,7 +1047,7 @@ func TestGenerationIsSerialisedPerNode(t *testing.T) {
 			a.Name = name
 			a.Params.Greet = true
 		})
-		r := NewRunner(svc, llm, gate, cfg, quietLog())
+		r := NewRunner(svc, llm, gate, cfg, false, quietLog())
 		r.Start(runCtx)
 		runners = append(runners, r)
 	}
@@ -1174,4 +1175,133 @@ func TestAnObserverIsNotInTheSystemPrompt(t *testing.T) {
 		return
 	}
 	t.Error("the prompt does not say who is present at all")
+}
+
+// --- prompt logging ---------------------------------------------------------
+
+// startRunnerWith is startRunner with the debug flag and a log to inspect.
+func startRunnerWith(t *testing.T, svc *room.Service, llm *ollama.Client, cfg chat.Agent, debug bool) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	var mu sync.Mutex
+	// slog handlers are used from several goroutines; serialise the writes so
+	// the test can read the buffer safely.
+	logger := slog.New(slog.NewTextHandler(&lockedWriter{w: &buf, mu: &mu}, nil))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	r := NewRunner(svc, llm, make(chan struct{}, 1), cfg, debug, logger)
+	r.Start(ctx)
+	t.Cleanup(func() { cancel(); r.Stop() })
+	return &buf
+}
+
+type lockedWriter struct {
+	w  *bytes.Buffer
+	mu *sync.Mutex
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
+func TestDebugPromptsLogsTheConversationAndReply(t *testing.T) {
+	svc, rm, ctx := newRoomService(t)
+	_, llm := newFakeLLM(t, nil, reply{text: "Evening."})
+	cfg := testAgent(rm, func(a *chat.Agent) {
+		a.Persona = "A grumpy lighthouse keeper."
+	})
+	buf := startRunnerWith(t, svc, llm, cfg, true)
+	waitForAgent(t, svc, rm.ID, "marina")
+
+	if _, err := svc.Post(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}, "hello?"); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the reply", func() bool {
+		return slices.Contains(texts(t, svc, rm.ID), "Evening.")
+	})
+	eventually(t, "the prompt to be logged", func() bool {
+		return strings.Contains(buf.String(), "prompt turn")
+	})
+
+	out := buf.String()
+	// The system prompt, with the personality in it, so an operator can see
+	// exactly what the model was told.
+	if !strings.Contains(out, "A grumpy lighthouse keeper.") {
+		t.Error("the logged prompt does not include the agent's personality")
+	}
+	if !strings.Contains(out, "role=system") {
+		t.Error("the system turn was not logged")
+	}
+	if !strings.Contains(out, "george: hello?") {
+		t.Error("the room's history was not logged")
+	}
+	// And the raw reply, before tidying, so a stripped reply can be told from
+	// one that was never made.
+	if !strings.Contains(out, "model reply") || !strings.Contains(out, "Evening.") {
+		t.Error("the model's raw reply was not logged")
+	}
+	if !strings.Contains(out, "agent="+cfg.ID) {
+		t.Error("log lines are not attributed to the agent, so output from several cannot be told apart")
+	}
+}
+
+func TestWithoutTheFlagNoPromptsAreLogged(t *testing.T) {
+	svc, rm, ctx := newRoomService(t)
+	_, llm := newFakeLLM(t, nil, reply{text: "Evening."})
+	cfg := testAgent(rm, func(a *chat.Agent) {
+		a.Persona = "A grumpy lighthouse keeper."
+	})
+	buf := startRunnerWith(t, svc, llm, cfg, false)
+	waitForAgent(t, svc, rm.ID, "marina")
+
+	if _, err := svc.Post(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}, "hello?"); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the reply", func() bool {
+		return slices.Contains(texts(t, svc, rm.ID), "Evening.")
+	})
+	time.Sleep(200 * time.Millisecond)
+
+	out := buf.String()
+	for _, unwanted := range []string{"prompt turn", "model reply", "A grumpy lighthouse keeper."} {
+		if strings.Contains(out, unwanted) {
+			t.Errorf("found %q in the log without the flag set", unwanted)
+		}
+	}
+	// The ordinary lifecycle logging is still there.
+	if !strings.Contains(out, "agent started") {
+		t.Error("normal logging was suppressed too")
+	}
+}
+
+// A tool call and the follow-up round it triggers must both be visible, since
+// that is where a reply gets silently replaced.
+func TestDebugPromptsLogsToolCallsAndFollowUps(t *testing.T) {
+	svc, rm, ctx := newRoomService(t)
+	_, llm := newFakeLLM(t, []string{"tools"},
+		reply{text: "", tool: "wave", param: "recipient", arg: "george"},
+		reply{text: "Good to see you."},
+	)
+	buf := startRunnerWith(t, svc, llm, testAgent(rm, nil), true)
+	waitForAgent(t, svc, rm.ID, "marina")
+
+	if err := svc.Join(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Post(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}, "@marina hello"); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the follow-up to be logged", func() bool {
+		return strings.Contains(buf.String(), `phase=follow-up`)
+	})
+
+	out := buf.String()
+	if !strings.Contains(out, "model tool call") || !strings.Contains(out, "tool=wave") {
+		t.Error("the tool call was not logged")
+	}
+	if !strings.Contains(out, "phase=turn") {
+		t.Error("the first round was not labelled")
+	}
 }

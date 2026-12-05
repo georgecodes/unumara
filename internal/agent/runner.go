@@ -31,6 +31,11 @@ type Runner struct {
 	llm  *ollama.Client
 	gate chan struct{} // the node's generation slots
 	log  *slog.Logger
+	// debug logs the exact conversation handed to the model and what came
+	// back. Off by default: a prompt is the system prompt plus the room's
+	// recent history, so this is both bulky and a copy of the transcript in
+	// the log.
+	debug bool
 
 	cfg  chat.Agent
 	caps ollama.Capabilities
@@ -63,12 +68,41 @@ type Runner struct {
 }
 
 // NewRunner prepares a runner. Call Start to set it going.
-func NewRunner(svc *room.Service, llm *ollama.Client, gate chan struct{}, cfg chat.Agent, log *slog.Logger) *Runner {
+func NewRunner(svc *room.Service, llm *ollama.Client, gate chan struct{}, cfg chat.Agent, debug bool, log *slog.Logger) *Runner {
 	return &Runner{
-		svc: svc, llm: llm, gate: gate, cfg: cfg,
+		svc: svc, llm: llm, gate: gate, cfg: cfg, debug: debug,
 		log:   log.With("agent", cfg.ID, "name", cfg.Name),
 		done:  make(chan struct{}),
 		state: chat.RunStopped,
+	}
+}
+
+// logPrompt writes out the exact conversation the model is given.
+//
+// At info rather than debug on purpose: this is switched on by its own flag,
+// and routing it through the debug level would mean also turning on every HTTP
+// request on the node to see it. Each turn is a line of its own so the output
+// can be grepped by agent, by phase or by role.
+func (r *Runner) logPrompt(phase string, msgs []ollama.Message) {
+	if !r.debug {
+		return
+	}
+	r.log.Info("prompt", "phase", phase, "turns", len(msgs), "model", r.cfg.Model)
+	for i, m := range msgs {
+		r.log.Info("prompt turn", "phase", phase, "n", i, "role", m.Role, "content", m.Content)
+	}
+}
+
+// logReply writes out what the model answered, before any tidying, so a reply
+// that was stripped or refused can be told apart from one never made.
+func (r *Runner) logReply(phase string, res *ollama.Result) {
+	if !r.debug || res == nil {
+		return
+	}
+	r.log.Info("model reply", "phase", phase, "raw", res.Content, "tool_calls", len(res.ToolCalls))
+	for _, tc := range res.ToolCalls {
+		r.log.Info("model tool call", "phase", phase,
+			"tool", tc.Function.Name, "args", fmt.Sprint(tc.Function.Arguments))
 	}
 }
 
@@ -384,10 +418,12 @@ func (r *Runner) think(ctx context.Context, msgs []ollama.Message) (*Call, strin
 	if r.caps.Tools {
 		req.Tools = Tools()
 	}
+	r.logPrompt("turn", msgs)
 	res, err := r.llm.Chat(ctx, req)
 	if err != nil {
 		return nil, "", err
 	}
+	r.logReply("turn", res)
 
 	var act *Call
 	var text string
@@ -461,6 +497,7 @@ func (r *Runner) followUp(ctx context.Context, msgs []ollama.Message, res *ollam
 			ollama.Message{Role: "user", Content: "[" + note + "]"},
 		)
 	}
+	r.logPrompt("follow-up", msgs)
 	again, err := r.llm.Chat(ctx, ollama.Request{
 		Model: r.cfg.Model, Messages: msgs,
 		Temperature: r.cfg.Params.Temperature, NoThinking: r.caps.Thinking,
@@ -469,6 +506,7 @@ func (r *Runner) followUp(ctx context.Context, msgs []ollama.Message, res *ollam
 		r.log.Warn("follow-up after an action", "err", err)
 		return ""
 	}
+	r.logReply("follow-up", again)
 	_, text, _ := ParseReply(again.Content, r.cfg.Name)
 	return text
 }

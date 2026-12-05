@@ -58,6 +58,7 @@ Both now serve the same rooms, and either one's web UI shows the whole cluster.
 | `-cluster-key-file` | | Read the key from a file instead — better, since a key on the command line shows up in the process list |
 | `-ollama` | `http://localhost:11434` | Ollama base URL. Empty to host no agents on this node |
 | `-agent-concurrency` | `1` | How many of this node's agents may generate at once |
+| `-debug-prompts` | `false` | Log the exact conversation given to each model and its raw reply |
 
 Tests: `go test ./...`
 
@@ -324,6 +325,29 @@ WARN msg="peer is running a different build; update both machines" peer=barn
 
 If you see that, update both and restart. Where a schema change affects
 existing data the README says so; otherwise the replica upgrades in place.
+
+### Seeing what a model was actually told
+
+When a personality is not behaving as written, the question is almost always
+what the model was given rather than what you meant to give it. `-debug-prompts`
+logs the whole conversation, turn by turn, and the raw reply before any tidying:
+
+```
+msg=prompt       agent=351a6f12 name=marina phase=turn turns=2 model=nous-hermes2:10.7b
+msg="prompt turn" agent=351a6f12 name=marina phase=turn n=0 role=system content="You are marina, …"
+msg="prompt turn" agent=351a6f12 name=marina phase=turn n=1 role=user   content="* george joined\ngeorge: @marina who is here with us?"
+msg="model reply" agent=351a6f12 name=marina phase=turn raw="/wave george\nI'm here." tool_calls=0
+```
+
+Each line names the agent, so output from several at once can be told apart,
+and `phase` distinguishes a first attempt from the follow-up round an action
+triggers — which is where a reply can get replaced rather than refused. Seeing
+the raw reply matters: a reply that was stripped by the tidying rules looks
+identical to one never made, from the room's point of view.
+
+It logs at `info`, so you do not have to turn on `-log debug` and get every
+HTTP request alongside it. It does put the room's recent history in the log,
+which is worth knowing before using it somewhere the log is shared.
 
 ### Diagnosing a link
 

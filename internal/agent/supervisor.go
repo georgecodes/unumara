@@ -39,6 +39,8 @@ type Supervisor struct {
 	// default: two models sharing a GPU are slower than either alone, and a
 	// room full of agents all thinking at once is both slow and unreadable.
 	gate chan struct{}
+	// debug is Options.DebugPrompts, handed to each runner as it starts.
+	debug bool
 
 	mu      sync.Mutex
 	runners map[string]*Runner
@@ -50,6 +52,8 @@ type Supervisor struct {
 type Options struct {
 	// Concurrency is how many agents may generate at once. Defaults to 1.
 	Concurrency int
+	// DebugPrompts logs every conversation handed to a model and every reply.
+	DebugPrompts bool
 	// OnModels is called with the local model inventory whenever it changes,
 	// so the peer layer can publish it to the cluster.
 	OnModels func([]string)
@@ -69,6 +73,7 @@ func NewSupervisor(svc *room.Service, llm *ollama.Client, opts Options) *Supervi
 	return &Supervisor{
 		svc: svc, llm: llm, log: log,
 		gate:    make(chan struct{}, n),
+		debug:   opts.DebugPrompts,
 		runners: map[string]*Runner{},
 		modeler: opts.OnModels,
 	}
@@ -162,7 +167,7 @@ func (s *Supervisor) reconcile(ctx context.Context) {
 		if _, live := running[id]; live {
 			continue
 		}
-		r := NewRunner(s.svc, s.llm, s.gate, cfg, s.log)
+		r := NewRunner(s.svc, s.llm, s.gate, cfg, s.debug, s.log)
 		s.mu.Lock()
 		s.runners[id] = r
 		s.mu.Unlock()

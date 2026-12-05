@@ -58,8 +58,10 @@ func run() error {
 		logLevel = flag.String("log", "info", "log level: debug, info, warn or error")
 		room0    = flag.String("initial-room", "lounge", "room to create on first run; empty to create none")
 
-		ollamaURL   = flag.String("ollama", "http://localhost:11434", "Ollama base URL; empty to host no agents on this node")
-		concurrency = flag.Int("agent-concurrency", 1, "how many of this node's agents may generate at once")
+		ollamaURL    = flag.String("ollama", "http://localhost:11434", "Ollama base URL; empty to host no agents on this node")
+		concurrency  = flag.Int("agent-concurrency", 1, "how many of this node's agents may generate at once")
+		debugPrompts = flag.Bool("debug-prompts", false,
+			"log the exact conversation given to each model and its raw reply; writes room transcripts to the log")
 
 		advertise  = flag.String("advertise", "", "address other nodes should reach this one on (default: -addr)")
 		clusterKey = flag.String("cluster-key", "", "shared secret authenticating peer links; every node in a cluster needs the same one")
@@ -132,7 +134,8 @@ func run() error {
 	if *ollamaURL != "" {
 		llm := ollama.New(*ollamaURL)
 		supervisor = agent.NewSupervisor(svc, llm, agent.Options{
-			Concurrency: *concurrency,
+			Concurrency:  *concurrency,
+			DebugPrompts: *debugPrompts,
 			OnModels: func(models []string) {
 				if mgr != nil {
 					mgr.SetModels(models)
@@ -146,7 +149,8 @@ func run() error {
 			Log: log,
 		})
 		go supervisor.Run(ctx)
-		log.Info("agent hosting enabled", "ollama", *ollamaURL, "concurrency", *concurrency)
+		log.Info("agent hosting enabled", "ollama", *ollamaURL,
+			"concurrency", *concurrency, "debug-prompts", *debugPrompts)
 	} else {
 		log.Info("agent hosting disabled (-ollama is empty)")
 	}
