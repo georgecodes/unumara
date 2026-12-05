@@ -971,3 +971,59 @@ func TestClusterSaysWhetherItHostsAgents(t *testing.T) {
 		t.Error("a node with no supervisor reports that it hosts agents")
 	}
 }
+
+// Observing a room leaves no trace: no session is needed, no presence is
+// recorded, and nothing is announced. The agents' prompt is built from the
+// participant list, so this is what keeps an observer invisible to them.
+func TestObservingARoomRegistersNothing(t *testing.T) {
+	h := newHarness(t)
+	h.join("george")
+	rm := h.room("lounge")
+	h.expect(http.MethodPost, "/api/rooms/"+rm.ID+"/join", nil, http.StatusOK, nil)
+	h.expect(http.MethodPost, "/api/rooms/"+rm.ID+"/messages",
+		map[string]string{"text": "anyone there?"}, http.StatusCreated, nil)
+
+	// An observer with no session at all.
+	saved := h.token
+	h.token = ""
+	t.Cleanup(func() { h.token = saved })
+
+	var snap room.Snapshot
+	h.expect(http.MethodGet, "/api/rooms/"+rm.ID, nil, http.StatusOK, &snap)
+	if len(snap.Messages) == 0 {
+		t.Fatal("an observer could not read the transcript")
+	}
+
+	// Reading the live stream is equally unauthenticated and equally silent.
+	body, done := h.openStream("/api/rooms/"+rm.ID+"/events", nil)
+	frames := readFrames(t, body, 2)
+	if len(frames) == 0 {
+		t.Fatal("an observer received no events")
+	}
+	var sawMessage bool
+	for _, f := range frames {
+		if f.event == "message" && strings.Contains(f.data, "anyone there?") {
+			sawMessage = true
+		}
+	}
+	if !sawMessage {
+		t.Error("an observer did not receive the room's messages")
+	}
+
+	// Nobody new is present, and nothing was announced, while the stream is
+	// still open.
+	h.expect(http.MethodGet, "/api/rooms/"+rm.ID, nil, http.StatusOK, &snap)
+	if len(snap.Participants) != 1 || snap.Participants[0].Name != "george" {
+		t.Errorf("observing added a participant: %+v", snap.Participants)
+	}
+	notices := 0
+	for _, m := range snap.Messages {
+		if m.Kind == chat.KindNotice {
+			notices++
+		}
+	}
+	if notices != 1 { // george joining, and nothing else
+		t.Errorf("%d notices in the room, want only george's arrival", notices)
+	}
+	done()
+}

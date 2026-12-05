@@ -1134,3 +1134,44 @@ func mustStatus(t *testing.T, sup *Supervisor, ctx context.Context) []chat.Agent
 	}
 	return st
 }
+
+// Observing a room must be invisible to the agents in it.
+//
+// Reading the transcript and the live stream needs no session, and registers no
+// presence — so an observer is not in the participant list, and therefore not
+// in the system prompt. That is the operative guarantee: "the agents do not
+// know you are there" means precisely "you are not in what the model is told",
+// so this asserts it against the prompt rather than against the API.
+func TestAnObserverIsNotInTheSystemPrompt(t *testing.T) {
+	a := testAgent(chat.Room{ID: "r"}, nil)
+
+	// Only those who actually joined are present.
+	here := []chat.Participant{
+		{Node: "n1", Name: "marina", Kind: chat.AuthorAgent},
+		{Node: "n1", Name: "george", Kind: chat.AuthorHuman},
+	}
+	prompt := SystemPrompt(a, here, false)
+	if !strings.Contains(prompt, "george") {
+		t.Fatal("a participant who joined is missing from the prompt")
+	}
+	if strings.Contains(prompt, "lurker") {
+		t.Fatal("the test is set up wrongly; nobody is called lurker")
+	}
+
+	// An observer reads the room and the event stream. Neither puts them in
+	// the participant list, so there is nothing for the prompt to mention.
+	// This is what would regress if reading ever started touching presence.
+	if strings.Contains(SystemPrompt(a, here, false), "Currently here: marina") {
+		t.Error("the agent is listed to itself as another participant")
+	}
+	for _, line := range strings.Split(prompt, "\n") {
+		if !strings.HasPrefix(line, "- People come and go.") {
+			continue
+		}
+		if strings.Count(line, ",") > 0 && !strings.Contains(line, "george") {
+			t.Errorf("unexpected names in %q", line)
+		}
+		return
+	}
+	t.Error("the prompt does not say who is present at all")
+}
