@@ -36,9 +36,11 @@ func (s *Store) AppendLocal(ctx context.Context, m chat.Message) (chat.Message, 
 		Scan(&m.Seq); err != nil {
 		return chat.Message{}, err
 	}
-	if err := insertMessage(ctx, tx, m); err != nil {
+	arrived, err := insertMessage(ctx, tx, m)
+	if err != nil {
 		return chat.Message{}, err
 	}
+	m.Arrived = arrived
 	if err := advanceStream(ctx, tx, m.Node, m.Seq); err != nil {
 		return chat.Message{}, err
 	}
@@ -51,58 +53,72 @@ func (s *Store) AppendLocal(ctx context.Context, m chat.Message) (chat.Message, 
 // InsertRemote stores a message replicated from another node. It reports
 // whether the message was new; re-delivery of one already held is not an error,
 // which is what lets peers forward each other's traffic freely.
-func (s *Store) InsertRemote(ctx context.Context, m chat.Message) (bool, error) {
+func (s *Store) InsertRemote(ctx context.Context, m chat.Message) (bool, int64, error) {
 	if m.Node == "" || m.Seq <= 0 {
-		return false, fmt.Errorf("store: insert: message has no identity (node %q seq %d)", m.Node, m.Seq)
+		return false, 0, fmt.Errorf("store: insert: message has no identity (node %q seq %d)", m.Node, m.Seq)
 	}
 	if m.Stamp.Node != m.Node {
-		return false, fmt.Errorf("store: insert: stamp is from node %q, message from %q",
+		return false, 0, fmt.Errorf("store: insert: stamp is from node %q, message from %q",
 			m.Stamp.Node, m.Node)
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
 	defer tx.Rollback()
 
+	arrived, err := insertMessageMaybe(ctx, tx, m, true)
+	if err != nil {
+		return false, 0, err
+	}
+	if arrived == 0 {
+		return false, 0, tx.Commit() // already held
+	}
+	if err := advanceStream(ctx, tx, m.Node, m.Seq); err != nil {
+		return false, 0, err
+	}
+	return true, arrived, tx.Commit()
+}
+
+// insertMessage writes a message and returns the arrival number it was given.
+// Passing ignoreDuplicate makes re-delivery a no-op rather than an error, which
+// is what replication needs; it returns 0 when nothing was written.
+func insertMessage(ctx context.Context, tx *sql.Tx, m chat.Message) (int64, error) {
+	return insertMessageMaybe(ctx, tx, m, false)
+}
+
+func insertMessageMaybe(ctx context.Context, tx *sql.Tx, m chat.Message, ignoreDuplicate bool) (int64, error) {
 	mentions, err := json.Marshal(nonNil(m.Mentions))
 	if err != nil {
-		return false, err
+		return 0, err
 	}
-	res, err := tx.ExecContext(ctx, `
-		INSERT OR IGNORE INTO messages
-			(node_id, seq, room_id, wall, logical, kind, author, author_kind, agent_id, text, mentions, recipient)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	// The arrival counter is read and written inside the caller's transaction,
+	// so concurrent inserts cannot be handed the same number.
+	var arrived int64
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COALESCE(MAX(arrived), 0) + 1 FROM messages`).Scan(&arrived); err != nil {
+		return 0, err
+	}
+	verb := "INSERT INTO"
+	if ignoreDuplicate {
+		verb = "INSERT OR IGNORE INTO"
+	}
+	res, err := tx.ExecContext(ctx, verb+` messages
+			(node_id, seq, room_id, wall, logical, kind, author, author_kind, agent_id, text, mentions, recipient, arrived)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		m.Node, m.Seq, m.Room, m.Stamp.Wall, m.Stamp.Logical, string(m.Kind),
-		m.Author, string(m.AuthorKind), m.AgentID, m.Text, string(mentions), m.Recipient)
+		m.Author, string(m.AuthorKind), m.AgentID, m.Text, string(mentions), m.Recipient, arrived)
 	if err != nil {
-		return false, err
+		return 0, err
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
-		return false, err
+		return 0, err
 	}
 	if n == 0 {
-		return false, tx.Commit()
+		return 0, nil
 	}
-	if err := advanceStream(ctx, tx, m.Node, m.Seq); err != nil {
-		return false, err
-	}
-	return true, tx.Commit()
-}
-
-func insertMessage(ctx context.Context, tx *sql.Tx, m chat.Message) error {
-	mentions, err := json.Marshal(nonNil(m.Mentions))
-	if err != nil {
-		return err
-	}
-	_, err = tx.ExecContext(ctx, `
-		INSERT INTO messages
-			(node_id, seq, room_id, wall, logical, kind, author, author_kind, agent_id, text, mentions, recipient)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		m.Node, m.Seq, m.Room, m.Stamp.Wall, m.Stamp.Logical, string(m.Kind),
-		m.Author, string(m.AuthorKind), m.AgentID, m.Text, string(mentions), m.Recipient)
-	return err
+	return arrived, nil
 }
 
 // Stream is a node's replication progress as held by this replica.
@@ -180,7 +196,7 @@ func (s *Store) Messages(ctx context.Context, roomID string, after hlc.Stamp, li
 		limit = chat.PageSize
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT node_id, seq, room_id, wall, logical, kind, author, author_kind, agent_id, text, mentions, recipient
+		SELECT node_id, seq, room_id, wall, logical, kind, author, author_kind, agent_id, text, mentions, recipient, arrived
 		FROM messages
 		WHERE room_id = ?
 		  AND (wall > ?
@@ -204,7 +220,7 @@ func (s *Store) Range(ctx context.Context, node string, after int64, limit int) 
 		limit = chat.PageSize
 	}
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT node_id, seq, room_id, wall, logical, kind, author, author_kind, agent_id, text, mentions, recipient
+		SELECT node_id, seq, room_id, wall, logical, kind, author, author_kind, agent_id, text, mentions, recipient, arrived
 		FROM messages
 		WHERE node_id = ? AND seq > ?
 		ORDER BY seq
@@ -245,7 +261,8 @@ func scanMessages(rows *sql.Rows) ([]chat.Message, error) {
 		var m chat.Message
 		var kind, authorKind, mentions string
 		if err := rows.Scan(&m.Node, &m.Seq, &m.Room, &m.Stamp.Wall, &m.Stamp.Logical,
-			&kind, &m.Author, &authorKind, &m.AgentID, &m.Text, &mentions, &m.Recipient); err != nil {
+			&kind, &m.Author, &authorKind, &m.AgentID, &m.Text, &mentions, &m.Recipient,
+			&m.Arrived); err != nil {
 			return nil, err
 		}
 		m.Stamp.Node = m.Node
@@ -265,4 +282,41 @@ func nonNil[T any](s []T) []T {
 		return []T{}
 	}
 	return s
+}
+
+// MessagesByArrival returns messages in the order this replica received them,
+// after the given arrival number.
+//
+// This is the live stream's read, and it differs from Messages in exactly the
+// case that matters: a message replicated late carries an old stamp but a fresh
+// arrival number, so it appears here for a reader that has already passed its
+// stamp. Readers sort by stamp themselves, so the message still lands in the
+// right place in the transcript.
+func (s *Store) MessagesByArrival(ctx context.Context, roomID string, after int64, limit int) ([]chat.Message, error) {
+	if limit <= 0 || limit > chat.PageSize {
+		limit = chat.PageSize
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT node_id, seq, room_id, wall, logical, kind, author, author_kind, agent_id, text, mentions, recipient, arrived
+		FROM messages
+		WHERE room_id = ? AND arrived > ?
+		ORDER BY arrived
+		LIMIT ?`, roomID, after, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanMessages(rows)
+}
+
+// LatestArrival returns the highest arrival number in a room, which is where a
+// reader that wants only what happens next should resume from.
+func (s *Store) LatestArrival(ctx context.Context, roomID string) (int64, error) {
+	var n sql.NullInt64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT MAX(arrived) FROM messages WHERE room_id = ?`, roomID).Scan(&n)
+	if err != nil {
+		return 0, err
+	}
+	return n.Int64, nil
 }

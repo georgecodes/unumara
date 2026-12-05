@@ -85,7 +85,8 @@ export const api = {
   leave: (id) => request('POST', `/api/rooms/${encodeURIComponent(id)}/leave`),
 
   // eventsURL is handed to EventSource, which cannot set an Authorization
-  // header, so the token travels as a parameter instead.
+  // header, so the token travels as a parameter instead. `after` is an
+  // arrival number, not a message cursor — see log.js.
   eventsURL: (id, after) =>
     `/api/rooms/${encodeURIComponent(id)}/events${query({ after, token: session.token })}`,
 };

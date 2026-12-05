@@ -143,6 +143,14 @@ paths:
                     type: array
                     items:
                       $ref: '#/components/schemas/Node'
+                  links:
+                    type: array
+                    description: |
+                      This node's outbound peer links. Absent on a standalone
+                      node, which is how a client distinguishes "nobody is
+                      talking" from "the cluster has come apart".
+                    items:
+                      $ref: '#/components/schemas/Link'
 
   /api/rooms:
     get:
@@ -425,8 +433,20 @@ paths:
         keep it current.
 
         Resume from `Last-Event-ID` — which browsers replay automatically on
-        reconnect — or from the `after` parameter. Each message event carries
-        its cursor as the SSE `id`.
+        reconnect — or from the `after` parameter. Both are an **arrival
+        number**, not a message cursor, and each message event carries its
+        arrival number as the SSE `id`.
+
+        The distinction matters. A `cursor` orders the transcript; an arrival
+        number orders this node's deliveries. A message replicated from a node
+        that was briefly unreachable has a stamp older than messages already
+        delivered, so a reader resuming from a cursor would step over it and
+        never see it. Arrival numbers only grow, so resuming from one cannot
+        skip anything. Read history by `cursor`, resume the stream by arrival,
+        and sort by `stamp` for display.
+
+        Arrival numbers are local to the node serving the stream and mean
+        nothing to any other node.
 
         Event types are `message`, `room`, `presence` and `resync`. A `resync`
         event means this reader fell too far behind to be sent the events it
@@ -435,7 +455,14 @@ paths:
         ignored.
       security: []
       parameters:
-        - $ref: '#/components/parameters/After'
+        - name: after
+          in: query
+          required: false
+          description: Resume after this arrival number. Omit for the whole history.
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
         - name: token
           in: query
           required: false
@@ -455,7 +482,7 @@ paths:
                   value: |
                     retry: 2000
 
-                    id: 1764939199345.0.a1b2c3d4
+                    id: 42
                     event: message
                     data: {"kind":"message","room":"7f3a","cursor":"1764939199345.0.a1b2c3d4","message":{"node":"a1b2c3d4","seq":12,"room":"7f3a","stamp":{"wall":1764939199345,"logical":0,"node":"a1b2c3d4"},"kind":"chat","author":"alice","author_kind":"human","text":"@bob hello","mentions":["bob"]}}
         '400':
@@ -710,9 +737,25 @@ components:
           type: string
           format: date-time
 
+    Link:
+      type: object
+      required: [addr, connected]
+      properties:
+        addr:
+          type: string
+          description: The peer's address as this node dials it.
+        node:
+          type: string
+          description: The peer's node id, once a greeting has identified it.
+        connected:
+          type: boolean
+        last_error:
+          type: string
+          description: Why the link last failed, if it has.
+
     Snapshot:
       type: object
-      required: [room, messages, participants, cursor, more]
+      required: [room, messages, participants, cursor, arrived, more]
       properties:
         room:
           $ref: '#/components/schemas/Room'
@@ -726,6 +769,13 @@ components:
             $ref: '#/components/schemas/Participant'
         cursor:
           $ref: '#/components/schemas/Cursor'
+        arrived:
+          type: integer
+          format: int64
+          description: |
+            Where to resume the event stream, as an arrival number. A client
+            that reads this snapshot and then streams from here sees
+            everything exactly once.
         more:
           type: boolean
 

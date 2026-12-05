@@ -46,11 +46,10 @@ func drain(sub *Subscriber) []Event {
 	var out []Event
 	for {
 		select {
-		case ev, ok := <-sub.Events():
-			if !ok {
-				return out
-			}
+		case ev := <-sub.Events():
 			out = append(out, ev)
+		case <-sub.Done():
+			return out
 		default:
 			return out
 		}
@@ -87,8 +86,8 @@ func TestPostStoresStampsAndPublishes(t *testing.T) {
 	if events[0].Kind != EventMessage || events[0].Message.Text != "hello room" {
 		t.Errorf("event = %+v", events[0])
 	}
-	if events[0].Cursor != m.Cursor() {
-		t.Errorf("event cursor = %q, want %q", events[0].Cursor, m.Cursor())
+	if events[0].Arrived != m.Arrived || m.Arrived == 0 {
+		t.Errorf("event arrival = %d, want the message's %d", events[0].Arrived, m.Arrived)
 	}
 
 	// And it is readable back.
@@ -389,14 +388,11 @@ func TestLaggingSubscriberIsCutOffNotBlocking(t *testing.T) {
 		t.Fatal("publishing blocked on a subscriber that stopped reading")
 	}
 
-	// Its channel is closed and it knows it missed events.
-	for range subBuffer * 2 {
-		if _, ok := <-slow.Events(); !ok {
-			break
-		}
-	}
-	if _, ok := <-slow.Events(); ok {
-		t.Error("lagging subscriber's channel is still open")
+	// Its subscription has ended and it knows it missed events.
+	select {
+	case <-slow.Done():
+	case <-time.After(time.Second):
+		t.Error("lagging subscriber was never disconnected")
 	}
 	if !slow.Lagged() {
 		t.Error("lagging subscriber does not report that it fell behind")
@@ -433,7 +429,7 @@ func TestApplyRemoteIsIdempotentAndAdvancesTheClock(t *testing.T) {
 		Text: "from the barn", Mentions: []string{},
 	}
 
-	isNew, err := s.ApplyRemote(ctx, remote)
+	isNew, err := s.ApplyRemote(ctx, remote, "node2")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -441,7 +437,7 @@ func TestApplyRemoteIsIdempotentAndAdvancesTheClock(t *testing.T) {
 		t.Error("first delivery should be new")
 	}
 	for i := range 3 {
-		isNew, err := s.ApplyRemote(ctx, remote)
+		isNew, err := s.ApplyRemote(ctx, remote, "node2")
 		if err != nil {
 			t.Fatalf("re-delivery %d: %v", i, err)
 		}
@@ -585,5 +581,123 @@ func TestPostToMissingRoom(t *testing.T) {
 	}
 	if err := s.Join(ctx, "nope", human("alice")); !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("join err = %v, want ErrNotFound", err)
+	}
+}
+
+// A peer must not be able to write into a stream this node is the sole author
+// of; accepting that would let it forge history under our name.
+func TestApplyRemoteRefusesOurOwnStream(t *testing.T) {
+	s, ctx := newTest(t)
+	r := mustRoom(t, s, ctx, "lounge")
+
+	forged := chat.Message{
+		Node: "node1", Seq: 99, Room: r.ID,
+		Stamp: hlc.Stamp{Wall: time.Now().UnixMilli(), Node: "node1"},
+		Kind:  chat.KindChat, Author: "alice", AuthorKind: chat.AuthorHuman,
+		Text: "I never said this", Mentions: []string{},
+	}
+	if _, err := s.ApplyRemote(ctx, forged, "node2"); err == nil {
+		t.Fatal("a message attributed to this node was accepted from a peer")
+	}
+	msgs, err := s.Messages(ctx, r.ID, hlc.Stamp{}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range msgs {
+		if m.Text == "I never said this" {
+			t.Error("the forged message was stored")
+		}
+	}
+}
+
+func TestApplyNodeIgnoresOurOwnRecord(t *testing.T) {
+	s, ctx := newTest(t)
+	if _, err := s.Store().UpsertNode(ctx, s.SelfNode(ctx, "127.0.0.1:8080", []string{"local-model"})); err != nil {
+		t.Fatal(err)
+	}
+	// A peer's idea of us, with a newer stamp and wrong contents.
+	stale := chat.Node{
+		ID: "node1", Name: "wrong", Addr: "nowhere:1",
+		Models: []string{}, LastSeen: time.Now(),
+		Updated: hlc.Stamp{Wall: time.Now().Add(time.Hour).UnixMilli(), Node: "node2"},
+	}
+	if changed, err := s.ApplyNode(ctx, stale, "node2"); err != nil || changed {
+		t.Fatalf("changed=%v err=%v, want our own record left alone", changed, err)
+	}
+	nodes, err := s.Store().Nodes(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes) != 1 || nodes[0].Name != "studio" || len(nodes[0].Models) != 1 {
+		t.Errorf("our record was overwritten by a peer: %+v", nodes)
+	}
+}
+
+func TestApplyPresenceReplacesAPeersParticipants(t *testing.T) {
+	s, ctx := newTest(t)
+	r := mustRoom(t, s, ctx, "lounge")
+	if err := s.Join(ctx, r.ID, human("alice")); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	peers := []chat.Participant{
+		{Name: "bob", Kind: chat.AuthorHuman, LastSeen: now},
+		{Name: "marina", Kind: chat.AuthorAgent, LastSeen: now},
+	}
+	if err := s.ApplyPresence(ctx, r.ID, "node2", peers); err != nil {
+		t.Fatal(err)
+	}
+	people, err := s.Participants(ctx, r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(people) != 3 {
+		t.Fatalf("participants = %+v, want ours plus the peer's two", people)
+	}
+
+	// The peer says bob has gone. Its word about its own room is complete, so
+	// bob must disappear rather than linger until his presence lapses.
+	if err := s.ApplyPresence(ctx, r.ID, "node2", peers[1:]); err != nil {
+		t.Fatal(err)
+	}
+	people, err = s.Participants(ctx, r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, p := range people {
+		names = append(names, p.Name)
+	}
+	if !slices.Equal(names, []string{"alice", "marina"}) {
+		t.Errorf("participants = %v, want [alice marina]", names)
+	}
+
+	// And it cannot speak for ours.
+	if err := s.ApplyPresence(ctx, r.ID, "node1", nil); err != nil {
+		t.Fatal(err)
+	}
+	if people, _ := s.Participants(ctx, r.ID); len(people) != 2 {
+		t.Errorf("a peer evicted our own participant: %+v", people)
+	}
+}
+
+func TestLocalPresenceIsOnlyOurs(t *testing.T) {
+	s, ctx := newTest(t)
+	r := mustRoom(t, s, ctx, "lounge")
+	if err := s.Join(ctx, r.ID, human("alice")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ApplyPresence(ctx, r.ID, "node2", []chat.Participant{
+		{Name: "bob", Kind: chat.AuthorHuman, LastSeen: time.Now()},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ours, err := s.LocalPresence(ctx, r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ours) != 1 || ours[0].Name != "alice" {
+		t.Errorf("local presence = %+v, want just alice", ours)
 	}
 }

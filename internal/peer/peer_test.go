@@ -1,0 +1,673 @@
+package peer
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"chatagents/internal/chat"
+	"chatagents/internal/hlc"
+	"chatagents/internal/room"
+	"chatagents/internal/store"
+)
+
+const key = "test-cluster-key"
+
+// node is one in-process node: a replica, a room service, a peer handler and
+// an HTTP server, so a test can build a real cluster without real machines.
+type node struct {
+	t       *testing.T
+	name    string
+	svc     *room.Service
+	mgr     *Manager
+	handler *Handler
+	server  *httptest.Server
+	// reachable gates the peer handler, simulating a netsplit without taking
+	// the listener down, so the address stays valid and peers reconnect to
+	// the same place once it heals.
+	reachable bool
+}
+
+// sever makes a node unreachable to peers and drops the connections it is
+// already serving. Gating new requests alone is not a netsplit: an event
+// stream opened beforehand would keep delivering, which is exactly the
+// mistake that made the first version of this test pass for the wrong reason.
+func (n *node) sever() {
+	n.reachable = false
+	n.server.CloseClientConnections()
+}
+
+func (n *node) heal() { n.reachable = true }
+
+func newNode(t *testing.T, name string) *node {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), name+".db"))
+	if err != nil {
+		t.Fatalf("open store for %s: %v", name, err)
+	}
+	t.Cleanup(func() { st.Close() })
+
+	id, err := st.Identity(context.Background(), name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	quiet := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
+	svc := room.New(st, id, time.Minute, quiet)
+
+	n := &node{t: t, name: name, svc: svc, reachable: true}
+	n.mgr = NewManager(svc, key, "", quiet)
+
+	// The gate sits in front of the peer handler so a test can sever the link
+	// while leaving the address intact.
+	mux := http.NewServeMux()
+	mux.Handle("/peer/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !n.reachable {
+			http.Error(w, "unreachable", http.StatusServiceUnavailable)
+			return
+		}
+		n.handler.ServeHTTP(w, r)
+	}))
+	n.server = httptest.NewServer(mux)
+	t.Cleanup(n.server.Close)
+
+	// The advertised address is only known once the test server is listening.
+	n.mgr.addr = n.server.URL
+	n.handler = NewHandler(svc, n.mgr, key, n.server.URL, quiet)
+	return n
+}
+
+// start begins dialling the given peers.
+func (n *node) start(ctx context.Context, peers ...*node) {
+	addrs := make([]string, 0, len(peers))
+	for _, p := range peers {
+		addrs = append(addrs, p.server.URL)
+	}
+	n.mgr.Start(ctx, addrs)
+	n.t.Cleanup(n.mgr.Stop)
+}
+
+func (n *node) nodeID() string { return n.svc.Identity().NodeID }
+
+// texts returns the chat messages a node holds for a room, in transcript order.
+func (n *node) texts(roomID string) []string {
+	n.t.Helper()
+	msgs, err := n.svc.Messages(context.Background(), roomID, hlc.Stamp{}, 0)
+	if err != nil {
+		n.t.Fatal(err)
+	}
+	var out []string
+	for _, m := range msgs {
+		if m.Kind == chat.KindChat {
+			out = append(out, m.Text)
+		}
+	}
+	return out
+}
+
+func (n *node) post(roomID, who, text string) chat.Message {
+	n.t.Helper()
+	m, err := n.svc.Post(context.Background(), roomID,
+		room.Author{Name: who, Kind: chat.AuthorHuman}, text)
+	if err != nil {
+		n.t.Fatalf("%s posting %q: %v", n.name, text, err)
+	}
+	return m
+}
+
+// eventually polls until cond holds or the deadline passes. Replication is
+// asynchronous by design, so every cross-node assertion needs this.
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+func TestTwoNodesConverge(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	studio, barn := newNode(t, "studio"), newNode(t, "barn")
+	rm, err := studio.svc.CreateRoom(ctx, "lounge", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Only studio is told about barn. The link is full duplex, so barn's
+	// messages must reach studio even though barn was never configured.
+	studio.start(ctx, barn)
+	barn.start(ctx)
+
+	eventually(t, "barn to learn the room", func() bool {
+		_, err := barn.svc.Room(ctx, rm.ID)
+		return err == nil
+	})
+
+	studio.post(rm.ID, "george", "from the studio")
+	eventually(t, "barn to receive studio's message", func() bool {
+		return slices.Contains(barn.texts(rm.ID), "from the studio")
+	})
+
+	barn.post(rm.ID, "marina", "from the barn")
+	eventually(t, "studio to receive barn's message", func() bool {
+		return slices.Contains(studio.texts(rm.ID), "from the barn")
+	})
+
+	// Both now agree on the transcript, in the same order.
+	eventually(t, "both nodes to agree", func() bool {
+		return slices.Equal(studio.texts(rm.ID), barn.texts(rm.ID)) &&
+			len(studio.texts(rm.ID)) == 2
+	})
+	if got := studio.texts(rm.ID); !slices.Equal(got, []string{"from the studio", "from the barn"}) {
+		t.Errorf("transcript = %v", got)
+	}
+}
+
+// A reply must sort after the message it answers on every node, which is the
+// clock's whole job.
+func TestCausalityHoldsAcrossNodes(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	studio, barn := newNode(t, "studio"), newNode(t, "barn")
+	rm, _ := studio.svc.CreateRoom(ctx, "lounge", "")
+	studio.start(ctx, barn)
+	barn.start(ctx)
+	eventually(t, "barn to learn the room", func() bool {
+		_, err := barn.svc.Room(ctx, rm.ID)
+		return err == nil
+	})
+
+	for i := range 5 {
+		q := fmt.Sprintf("question %d", i)
+		studio.post(rm.ID, "george", q)
+		eventually(t, "barn to see "+q, func() bool {
+			return slices.Contains(barn.texts(rm.ID), q)
+		})
+		a := fmt.Sprintf("answer %d", i)
+		barn.post(rm.ID, "marina", a)
+		eventually(t, "studio to see "+a, func() bool {
+			return slices.Contains(studio.texts(rm.ID), a)
+		})
+	}
+
+	want := []string{}
+	for i := range 5 {
+		want = append(want, fmt.Sprintf("question %d", i), fmt.Sprintf("answer %d", i))
+	}
+	for _, n := range []*node{studio, barn} {
+		if got := n.texts(rm.ID); !slices.Equal(got, want) {
+			t.Errorf("%s transcript = %v, want questions and answers interleaved in order", n.name, got)
+		}
+	}
+}
+
+// The case the watermarks exist for: a node goes away, both sides keep
+// talking, and the histories merge when it returns.
+func TestNetsplitHealsWithoutLosingMessages(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	studio, barn := newNode(t, "studio"), newNode(t, "barn")
+	rm, _ := studio.svc.CreateRoom(ctx, "lounge", "")
+	studio.start(ctx, barn)
+	barn.start(ctx, studio)
+
+	eventually(t, "the cluster to form", func() bool {
+		_, err := barn.svc.Room(ctx, rm.ID)
+		return err == nil
+	})
+	studio.post(rm.ID, "george", "before the split")
+	eventually(t, "barn to see the first message", func() bool {
+		return slices.Contains(barn.texts(rm.ID), "before the split")
+	})
+
+	// Sever it. Each side carries on alone.
+	studio.sever()
+	barn.sever()
+	time.Sleep(150 * time.Millisecond) // let the dropped streams be noticed
+
+	for i := range 3 {
+		studio.post(rm.ID, "george", fmt.Sprintf("studio alone %d", i))
+		barn.post(rm.ID, "marina", fmt.Sprintf("barn alone %d", i))
+	}
+	if got := len(studio.texts(rm.ID)); got != 4 {
+		t.Fatalf("studio holds %d messages during the split, want its own 4", got)
+	}
+	if got := len(barn.texts(rm.ID)); got != 4 {
+		t.Fatalf("barn holds %d messages during the split, want its own 4", got)
+	}
+
+	// Heal. Catch-up is watermark-driven, so each side asks for exactly what
+	// it is missing rather than replaying the room.
+	studio.heal()
+	barn.heal()
+
+	eventually(t, "both nodes to hold all seven messages", func() bool {
+		return len(studio.texts(rm.ID)) == 7 && len(barn.texts(rm.ID)) == 7
+	})
+	if a, b := studio.texts(rm.ID), barn.texts(rm.ID); !slices.Equal(a, b) {
+		t.Errorf("nodes disagree after healing:\n studio %v\n barn   %v", a, b)
+	}
+	// Nothing duplicated, despite both directions carrying every message.
+	seen := map[string]int{}
+	for _, text := range studio.texts(rm.ID) {
+		seen[text]++
+	}
+	for text, n := range seen {
+		if n != 1 {
+			t.Errorf("message %q stored %d times", text, n)
+		}
+	}
+}
+
+// C is told only about A, and must end up linked to B as well.
+func TestGossipSpreadsPeers(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	a, b, c := newNode(t, "alpha"), newNode(t, "bravo"), newNode(t, "charlie")
+	rm, _ := a.svc.CreateRoom(ctx, "lounge", "")
+
+	a.start(ctx, b) // alpha knows bravo
+	b.start(ctx)
+	c.start(ctx, a) // charlie knows only alpha
+
+	eventually(t, "charlie to learn about bravo", func() bool {
+		for _, st := range c.mgr.Status() {
+			if st.Node == b.nodeID() && st.Connected {
+				return true
+			}
+		}
+		return false
+	})
+
+	// And a message from bravo reaches charlie, which was never told it existed.
+	eventually(t, "charlie to learn the room", func() bool {
+		_, err := c.svc.Room(ctx, rm.ID)
+		return err == nil
+	})
+	b.post(rm.ID, "marina", "hello from bravo")
+	eventually(t, "charlie to receive bravo's message", func() bool {
+		return slices.Contains(c.texts(rm.ID), "hello from bravo")
+	})
+}
+
+func TestPresenceCrossesNodesAndDeparturesSettle(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	studio, barn := newNode(t, "studio"), newNode(t, "barn")
+	rm, _ := studio.svc.CreateRoom(ctx, "lounge", "")
+	studio.start(ctx, barn)
+	barn.start(ctx, studio)
+	eventually(t, "the cluster to form", func() bool {
+		_, err := barn.svc.Room(ctx, rm.ID)
+		return err == nil
+	})
+
+	if err := studio.svc.Join(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}); err != nil {
+		t.Fatal(err)
+	}
+	if err := barn.svc.Join(ctx, rm.ID, room.Author{Name: "marina", Kind: chat.AuthorAgent}); err != nil {
+		t.Fatal(err)
+	}
+
+	names := func(n *node) []string {
+		people, err := n.svc.Participants(ctx, rm.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, p := range people {
+			out = append(out, p.Name)
+		}
+		return out
+	}
+
+	eventually(t, "each node to see both participants", func() bool {
+		return slices.Equal(names(studio), []string{"george", "marina"}) &&
+			slices.Equal(names(barn), []string{"george", "marina"})
+	})
+
+	// An agent on the far node is still recognisable as an agent.
+	people, _ := studio.svc.Participants(ctx, rm.ID)
+	for _, p := range people {
+		if p.Name == "marina" {
+			if p.Kind != chat.AuthorAgent {
+				t.Errorf("marina's kind = %q across the link, want agent", p.Kind)
+			}
+			if p.Node != barn.nodeID() {
+				t.Errorf("marina's node = %q, want barn's id", p.Node)
+			}
+		}
+	}
+
+	// A departure must settle promptly rather than wait out the TTL.
+	if err := barn.svc.Leave(ctx, rm.ID, room.Author{Name: "marina", Kind: chat.AuthorAgent}); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "studio to see marina leave", func() bool {
+		return slices.Equal(names(studio), []string{"george"})
+	})
+}
+
+func TestRoomClosureReplicates(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	studio, barn := newNode(t, "studio"), newNode(t, "barn")
+	rm, _ := studio.svc.CreateRoom(ctx, "lounge", "")
+	studio.start(ctx, barn)
+	barn.start(ctx, studio)
+	eventually(t, "barn to learn the room", func() bool {
+		_, err := barn.svc.Room(ctx, rm.ID)
+		return err == nil
+	})
+
+	if _, err := studio.svc.SetRoomMeta(ctx, rm.ID, "", "winding down", chat.RoomClosed); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "barn to see the room closed", func() bool {
+		got, err := barn.svc.Room(ctx, rm.ID)
+		return err == nil && got.State == chat.RoomClosed && got.Topic == "winding down"
+	})
+
+	// And barn refuses posts to it, without having been told directly.
+	if _, err := barn.svc.Post(ctx, rm.ID, room.Author{Name: "marina", Kind: chat.AuthorHuman}, "hello?"); err == nil {
+		t.Error("barn accepted a post to a room closed elsewhere")
+	}
+
+	// Reopening replicates too.
+	if _, err := studio.svc.SetRoomMeta(ctx, rm.ID, "", "", chat.RoomOpen); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "barn to see the room reopened", func() bool {
+		got, err := barn.svc.Room(ctx, rm.ID)
+		return err == nil && got.State == chat.RoomOpen
+	})
+}
+
+func TestModelInventoryReachesOtherNodes(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	studio, barn := newNode(t, "studio"), newNode(t, "barn")
+	barn.mgr.SetModels([]string{"qwen3.5:4b", "llama3.3:70b"})
+	studio.start(ctx, barn)
+	barn.start(ctx, studio)
+
+	eventually(t, "studio to learn barn's models", func() bool {
+		nodes, err := studio.svc.Store().Nodes(ctx)
+		if err != nil {
+			return false
+		}
+		for _, n := range nodes {
+			if n.ID == barn.nodeID() {
+				return slices.Equal(n.Models, []string{"qwen3.5:4b", "llama3.3:70b"})
+			}
+		}
+		return false
+	})
+}
+
+func TestWrongClusterKeyIsRefused(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	studio, barn := newNode(t, "studio"), newNode(t, "barn")
+	rm, _ := studio.svc.CreateRoom(ctx, "lounge", "")
+	studio.mgr.key = "the-wrong-key"
+	studio.start(ctx, barn)
+
+	studio.post(rm.ID, "george", "should not travel")
+
+	// Give it long enough that a working link would certainly have delivered.
+	time.Sleep(600 * time.Millisecond)
+	if _, err := barn.svc.Room(ctx, rm.ID); err == nil {
+		t.Error("barn learned a room across a link with the wrong key")
+	}
+	for _, st := range studio.mgr.Status() {
+		if st.Connected {
+			t.Errorf("link reports connected despite a bad key: %+v", st)
+		}
+	}
+}
+
+func TestPeerEndpointsRequireTheKey(t *testing.T) {
+	n := newNode(t, "studio")
+	client := n.server.Client()
+
+	for _, path := range []string{"/peer/hello", "/peer/sync", "/peer/push"} {
+		req, err := http.NewRequest(http.MethodPost, n.server.URL+path, http.NoBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Errorf("POST %s without a key: status %d, want 403", path, resp.StatusCode)
+		}
+
+		req.Header.Set("Authorization", "Bearer nonsense")
+		resp, err = client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Errorf("POST %s with a wrong key: status %d, want 403", path, resp.StatusCode)
+		}
+	}
+}
+
+// A node must not accept messages attributed to itself from a peer.
+func TestPeerCannotForgeOurStream(t *testing.T) {
+	ctx := context.Background()
+	n := newNode(t, "studio")
+	rm, _ := n.svc.CreateRoom(ctx, "lounge", "")
+
+	forged := chat.Message{
+		Node: n.nodeID(), Seq: 1, Room: rm.ID,
+		Stamp: hlc.Stamp{Wall: time.Now().UnixMilli(), Node: n.nodeID()},
+		Kind:  chat.KindChat, Author: "george", AuthorKind: chat.AuthorHuman,
+		Text: "I never said this", Mentions: []string{},
+	}
+	ok, err := applyEnvelope(ctx, n.mgr, Envelope{Kind: KindMessage, Message: &forged}, "someone-else")
+	if err == nil || ok {
+		t.Fatalf("a forged message was accepted: ok=%v err=%v", ok, err)
+	}
+	if slices.Contains(n.texts(rm.ID), "I never said this") {
+		t.Error("the forged message was stored")
+	}
+}
+
+func TestApplyEnvelopeRejectsMalformedItems(t *testing.T) {
+	ctx := context.Background()
+	n := newNode(t, "studio")
+
+	for _, env := range []Envelope{
+		{Kind: KindMessage},
+		{Kind: KindRoom},
+		{Kind: KindNode},
+		{Kind: KindPresence},
+		{Kind: "nonsense"},
+		{},
+	} {
+		if ok, err := applyEnvelope(ctx, n.mgr, env, "peer"); err == nil || ok {
+			t.Errorf("envelope %+v: ok=%v err=%v, want an error", env, ok, err)
+		}
+	}
+}
+
+func TestNormaliseAddresses(t *testing.T) {
+	for _, tc := range []struct {
+		in, want string
+		ok       bool
+	}{
+		{"barn:8080", "http://barn:8080", true},
+		{"http://barn:8080", "http://barn:8080", true},
+		{"//barn:8080", "http://barn:8080", true},
+		{"barn", "http://barn:8080", true},
+		{"localhost:8081", "http://127.0.0.1:8081", true},
+		{"http://localhost:8081", "http://127.0.0.1:8081", true},
+		{"https://barn:8443", "https://barn:8443", true},
+		// Not somewhere a peer can dial.
+		{"0.0.0.0:8080", "", false},
+		{"", "", false},
+		{"   ", "", false},
+		{"://nonsense", "", false},
+	} {
+		got, ok := normalise(tc.in)
+		if ok != tc.ok || got != tc.want {
+			t.Errorf("normalise(%q) = %q,%v want %q,%v", tc.in, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+// Two spellings of one peer must not produce two links, or everything would
+// replicate twice.
+func TestDuplicateAddressesForOneNodeYieldOneLink(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	studio, barn := newNode(t, "studio"), newNode(t, "barn")
+	// httptest serves on 127.0.0.1; the same node named another way.
+	alias := "localhost" + barn.server.URL[len("http://127.0.0.1"):]
+
+	studio.mgr.Start(ctx, []string{barn.server.URL, alias})
+	t.Cleanup(studio.mgr.Stop)
+
+	eventually(t, "a link to barn", func() bool {
+		for _, st := range studio.mgr.Status() {
+			if st.Node == barn.nodeID() && st.Connected {
+				return true
+			}
+		}
+		return false
+	})
+	// Both spellings normalise to the same address, so there is one link.
+	if got := len(studio.mgr.Status()); got != 1 {
+		t.Errorf("%d links for one peer: %+v", got, studio.mgr.Status())
+	}
+}
+
+// Gossip inevitably points a node at itself; that must be quietly ignored
+// rather than producing a link or an error loop.
+func TestNodeIgnoresItself(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	n := newNode(t, "studio")
+	n.mgr.Start(ctx, []string{n.server.URL})
+	t.Cleanup(n.mgr.Stop)
+
+	time.Sleep(200 * time.Millisecond)
+	for _, st := range n.mgr.Status() {
+		if st.Connected {
+			t.Errorf("node linked to itself: %+v", st)
+		}
+	}
+}
+
+// Presence must settle. Applying a peer's presence publishes an event, and a
+// link turns every event into a push, so an unchanged update echoed back would
+// have two nodes trading presence forever. This caught exactly that: nearly
+// two thousand presence events in six idle seconds.
+func TestPresenceSettlesWhenIdle(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	studio, barn := newNode(t, "studio"), newNode(t, "barn")
+	rm, _ := studio.svc.CreateRoom(ctx, "lounge", "")
+	studio.start(ctx, barn)
+	barn.start(ctx, studio)
+	eventually(t, "the cluster to form", func() bool {
+		_, err := barn.svc.Room(ctx, rm.ID)
+		return err == nil
+	})
+
+	if err := studio.svc.Join(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}); err != nil {
+		t.Fatal(err)
+	}
+	if err := barn.svc.Join(ctx, rm.ID, room.Author{Name: "marina", Kind: chat.AuthorAgent}); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "both nodes to see both participants", func() bool {
+		a, _ := studio.svc.Participants(ctx, rm.ID)
+		b, _ := barn.svc.Participants(ctx, rm.ID)
+		return len(a) == 2 && len(b) == 2
+	})
+
+	// Let whatever is in flight drain, then count what arrives while nothing
+	// at all is happening.
+	time.Sleep(500 * time.Millisecond)
+	watcher := studio.svc.Subscribe(rm.ID)
+	defer watcher.Close()
+
+	deadline := time.After(2 * time.Second)
+	events := 0
+	for {
+		select {
+		case <-deadline:
+			// A handful would be in-flight stragglers; hundreds is a loop.
+			if events > 10 {
+				t.Fatalf("%d events in two idle seconds: presence is echoing between nodes", events)
+			}
+			return
+		case <-watcher.Events():
+			events++
+		case <-watcher.Done():
+			t.Fatal("watcher was disconnected, which means it could not keep up with an idle room")
+		}
+	}
+}
+
+// Refreshing presence is how a client stays listed; it must not announce
+// anything, or every client would spam the room on a timer.
+func TestPresenceRefreshIsSilent(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	studio := newNode(t, "studio")
+	rm, _ := studio.svc.CreateRoom(ctx, "lounge", "")
+	if err := studio.svc.Join(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}); err != nil {
+		t.Fatal(err)
+	}
+
+	sub := studio.svc.Subscribe(rm.ID)
+	defer sub.Close()
+	for range 5 {
+		if err := studio.svc.Join(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	select {
+	case ev := <-sub.Events():
+		t.Errorf("refreshing presence published %+v", ev)
+	case <-time.After(200 * time.Millisecond):
+	}
+	// But the participant is still listed.
+	people, err := studio.svc.Participants(ctx, rm.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(people) != 1 {
+		t.Errorf("participants = %+v, want george still listed", people)
+	}
+}

@@ -1,0 +1,220 @@
+package peer
+
+import (
+	"context"
+	"log/slog"
+	"net/url"
+	"sort"
+	"strings"
+	"sync"
+
+	"chatagents/internal/room"
+)
+
+// Manager keeps one link open to every peer it knows about.
+//
+// Peers come from two places and are treated identically: the addresses this
+// node was started with, and addresses learned from other nodes' greetings.
+// That is the whole of discovery — point one node at another and the rest of
+// the cluster propagates, because every greeting carries the greeter's own list.
+type Manager struct {
+	svc  *room.Service
+	key  string
+	addr string
+	log  *slog.Logger
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+
+	mu sync.Mutex
+	// links is keyed by normalised address.
+	links map[string]*Link
+	// owner maps a peer's node id to the address of the link serving it, so
+	// two addresses for the same machine do not produce two links.
+	owner map[string]string
+	// models is this node's local model inventory, published to peers. The
+	// agent layer sets it; until then it is empty.
+	models  []string
+	stopped bool
+}
+
+// NewManager returns a manager. addr is how this node advertises itself.
+func NewManager(svc *room.Service, key, addr string, log *slog.Logger) *Manager {
+	if log == nil {
+		log = slog.Default()
+	}
+	return &Manager{
+		svc: svc, key: key, addr: addr, log: log,
+		links: map[string]*Link{},
+		owner: map[string]string{},
+	}
+}
+
+// Start begins dialling the given addresses and keeps dialling until Stop.
+func (m *Manager) Start(ctx context.Context, addrs []string) {
+	m.ctx, m.cancel = context.WithCancel(ctx)
+	for _, addr := range addrs {
+		m.Learn(addr)
+	}
+}
+
+// Stop closes every link and waits for them to finish.
+func (m *Manager) Stop() {
+	m.mu.Lock()
+	m.stopped = true
+	m.mu.Unlock()
+	if m.cancel != nil {
+		m.cancel()
+	}
+	m.wg.Wait()
+}
+
+// Learn adds a peer address, starting a link if it is new. Addresses that are
+// malformed, or that point back at this node, are ignored — a node learning
+// about itself through gossip is normal, not an error.
+func (m *Manager) Learn(addr string) {
+	base, ok := normalise(addr)
+	if !ok || m.isSelfAddr(base) {
+		return
+	}
+
+	m.mu.Lock()
+	if m.stopped || m.ctx == nil {
+		m.mu.Unlock()
+		return
+	}
+	if _, exists := m.links[base]; exists {
+		m.mu.Unlock()
+		return
+	}
+	link := newLink(m, base)
+	m.links[base] = link
+	m.mu.Unlock()
+
+	m.log.Info("peer added", "addr", base)
+	m.wg.Add(1)
+	go func() {
+		defer m.wg.Done()
+		link.run(m.ctx)
+	}()
+}
+
+// Known returns the peer addresses this node knows of, including its own, so a
+// greeting tells the other end everywhere it might look.
+func (m *Manager) Known() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]string, 0, len(m.links)+1)
+	if m.addr != "" {
+		if base, ok := normalise(m.addr); ok {
+			out = append(out, base)
+		}
+	}
+	for addr := range m.links {
+		out = append(out, addr)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// Models returns this node's published model inventory.
+func (m *Manager) Models() []string {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]string(nil), m.models...)
+}
+
+// SetModels publishes the local model inventory to peers.
+func (m *Manager) SetModels(models []string) {
+	m.mu.Lock()
+	m.models = append([]string(nil), models...)
+	m.mu.Unlock()
+}
+
+// Status describes one link, for the cluster view.
+type Status struct {
+	Addr      string `json:"addr"`
+	Node      string `json:"node,omitempty"`
+	Connected bool   `json:"connected"`
+	LastError string `json:"last_error,omitempty"`
+}
+
+// Status reports every link's state, sorted by address.
+func (m *Manager) Status() []Status {
+	m.mu.Lock()
+	links := make([]*Link, 0, len(m.links))
+	for _, l := range m.links {
+		links = append(links, l)
+	}
+	m.mu.Unlock()
+
+	out := make([]Status, 0, len(links))
+	for _, l := range links {
+		out = append(out, l.status())
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Addr < out[j].Addr })
+	return out
+}
+
+// claimNode records that addr is the link serving the given peer node,
+// reporting false if another address already is. Two addresses for one machine
+// — "localhost:8081" and "127.0.0.1:8081", say — would otherwise each open a
+// link and replicate everything twice.
+func (m *Manager) claimNode(nodeID, addr string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if owner, taken := m.owner[nodeID]; taken && owner != addr {
+		return false
+	}
+	m.owner[nodeID] = addr
+	return true
+}
+
+func (m *Manager) releaseNode(nodeID, addr string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.owner[nodeID] == addr {
+		delete(m.owner, nodeID)
+	}
+}
+
+// isSelfAddr reports whether an address is this node's own.
+func (m *Manager) isSelfAddr(base string) bool {
+	own, ok := normalise(m.addr)
+	return ok && own == base
+}
+
+// normalise turns "host:port", "//host:port" or a full URL into a consistent
+// base URL, so the same peer named two ways is recognised as one.
+func normalise(addr string) (string, bool) {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return "", false
+	}
+	if !strings.Contains(addr, "://") {
+		addr = "http://" + strings.TrimPrefix(addr, "//")
+	}
+	u, err := url.Parse(addr)
+	if err != nil || u.Host == "" {
+		return "", false
+	}
+	host := u.Hostname()
+	// A node listening on every interface advertises 0.0.0.0, which is not
+	// somewhere a peer can dial; assume it means the machine we heard it from.
+	if host == "0.0.0.0" || host == "::" {
+		return "", false
+	}
+	port := u.Port()
+	if port == "" {
+		port = "8080"
+	}
+	// Collapse the loopback spellings so one machine is not two peers.
+	if host == "localhost" {
+		host = "127.0.0.1"
+	}
+	return (&url.URL{Scheme: u.Scheme, Host: host + ":" + port}).String(), true
+}

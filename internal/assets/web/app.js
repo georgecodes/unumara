@@ -10,6 +10,9 @@ const { createApp, ref, computed, nextTick, onBeforeUnmount } = Vue;
 // How often to refresh presence. Comfortably inside the server's TTL so an
 // idle tab does not drop out of the room.
 const PRESENCE_MS = 30_000;
+// How often to re-read the cluster view. Node records and link health arrive
+// by replication, not through the room's event stream, so this is a poll.
+const CLUSTER_MS = 15_000;
 const BASE_TITLE = document.title;
 
 createApp({
@@ -22,6 +25,7 @@ createApp({
 
     const node = ref({ node_id: '', name: '' });
     const nodes = ref([]);
+    const links = ref([]);
     const rooms = ref([]);
     const roomID = ref('');
     const room = ref(null);
@@ -30,6 +34,10 @@ createApp({
 
     const log = new MessageLog();
     const messages = ref(log.items);
+    // Where the event stream should resume from: this node's arrival number,
+    // not a message stamp. A message replicated late has an old stamp but a
+    // fresh arrival, so resuming by stamp would skip it entirely.
+    let streamFrom = 0;
     const draft = ref('');
     const logEl = ref(null);
     const draftEl = ref(null);
@@ -44,6 +52,7 @@ createApp({
 
     let stream = null;
     let presenceTimer = null;
+    let clusterTimer = null;
     let unread = 0;
 
     // --- identity helpers ---------------------------------------------------
@@ -59,6 +68,17 @@ createApp({
     const mentionsMe = (m) => (m.mentions || []).some(isMe);
     const isAgent = (m) => m.author_kind === 'agent';
     const nodeName = (id) => (nodes.value.find((n) => n.id === id) || {}).name || id;
+
+    // A node is reachable if it is us, or if some link to it is connected.
+    // Showing this matters: without it a quiet room looks the same whether
+    // nobody is talking or the cluster has come apart.
+    const nodeLink = (id) => links.value.find((l) => l.node === id);
+    const nodeState = (n) => {
+      if (n.self) return 'self';
+      const link = nodeLink(n.id);
+      if (!link) return 'unknown';
+      return link.connected ? 'linked' : 'offline';
+    };
 
     const canPost = computed(() => joined.value && room.value && room.value.state === 'open');
     const roomList = computed(() =>
@@ -107,6 +127,7 @@ createApp({
         rooms.value = res.rooms || [];
         joined.value = true;
         await loadCluster();
+        clusterTimer = setInterval(loadCluster, CLUSTER_MS);
         // openRoom starts the presence timer; nothing to do here.
         await openRoom(rooms.value[0] ? rooms.value[0].id : '');
       } catch (err) {
@@ -117,6 +138,8 @@ createApp({
     }
 
     async function leave() {
+      if (clusterTimer) clearInterval(clusterTimer);
+      clusterTimer = null;
       teardown();
       try {
         await api.closeSession();
@@ -154,6 +177,11 @@ createApp({
         const res = await api.cluster();
         node.value = res.node;
         nodes.value = res.nodes || [];
+        links.value = res.links || [];
+        // A room created on another node reaches us by replication rather than
+        // through this room's event stream, so the list is refreshed here too.
+        const list = await api.rooms();
+        rooms.value = list.rooms || [];
       } catch (err) {
         handle(err);
       }
@@ -170,6 +198,7 @@ createApp({
       teardown();
       roomID.value = id;
       log.clear();
+      streamFrom = 0;
       messages.value = log.items;
       error.value = '';
 
@@ -192,6 +221,7 @@ createApp({
       participants.value = snap.participants || [];
       log.addAll(snap.messages);
       messages.value = log.items;
+      streamFrom = snap.arrived || 0;
       // Keep the room list in step: its state may have changed since we last
       // listed, and the room may be one we had not seen at all.
       const i = rooms.value.findIndex((r) => r.id === snap.room.id);
@@ -200,8 +230,11 @@ createApp({
     }
 
     function connect() {
-      stream = openStream(roomID.value, log.cursor, {
-        onMessage(message) {
+      stream = openStream(roomID.value, streamFrom, {
+        onMessage(message, arrived) {
+          // Track the position even for a message already held: the point of
+          // resuming is not to re-read what we have.
+          if (arrived) streamFrom = Math.max(streamFrom, arrived);
           if (!log.add(message)) return;
           messages.value = log.items;
           bumpUnread(message);
@@ -235,6 +268,7 @@ createApp({
       if (!id) return;
       teardown();
       log.clear();
+      streamFrom = 0;
       try {
         applySnapshot(await api.room(id));
         messages.value = log.items;
@@ -397,7 +431,10 @@ createApp({
 
     const focusDraft = () => nextTick(() => draftEl.value && draftEl.value.focus());
 
-    onBeforeUnmount(teardown);
+    onBeforeUnmount(() => {
+      if (clusterTimer) clearInterval(clusterTimer);
+      teardown();
+    });
     window.addEventListener('beforeunload', () => {
       if (joined.value && navigator.sendBeacon) {
         // A best-effort goodbye so the name is released at once rather than
@@ -410,12 +447,13 @@ createApp({
     if (session.token && session.name) join();
 
     return {
-      name, joined, busy, error, notice, node, nodes, rooms, roomList, roomID, room,
+      name, joined, busy, error, notice, node, nodes, links, rooms, roomList, roomID, room,
       participants, status, messages, draft, logEl, draftEl, suggestions, suggestIndex,
       showNewRoom, newRoomName, newRoomTopic, showRoomMenu, canPost,
       join, leave, openRoom, createRoom, setState, send, reload,
       updateSuggestions, pickSuggestion, onDraftKey, insertMention,
-      isMe, mentionsMe, isAgent, nodeName, segments, formatTime, stampToCursor,
+      isMe, mentionsMe, isAgent, nodeName, nodeState, nodeLink,
+      segments, formatTime, stampToCursor, loadCluster,
     };
   },
 }).mount('#app');

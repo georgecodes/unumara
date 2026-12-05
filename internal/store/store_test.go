@@ -148,20 +148,26 @@ func TestInsertRemoteIsIdempotent(t *testing.T) {
 	m := msg("n2", 0, 0, "r1", "from the barn")
 	m.Seq = 1
 
-	isNew, err := s.InsertRemote(ctx, m)
+	isNew, arrived, err := s.InsertRemote(ctx, m)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if arrived <= 0 {
+		t.Errorf("arrival number = %d, want a positive one", arrived)
 	}
 	if !isNew {
 		t.Error("first insert should report the message as new")
 	}
 	for i := range 3 {
-		isNew, err := s.InsertRemote(ctx, m)
+		isNew, arrived, err := s.InsertRemote(ctx, m)
 		if err != nil {
 			t.Fatalf("re-insert %d: %v", i, err)
 		}
 		if isNew {
 			t.Errorf("re-insert %d reported the message as new", i)
+		}
+		if arrived != 0 {
+			t.Errorf("re-insert %d handed out arrival %d; a duplicate must not consume one", i, arrived)
 		}
 	}
 	if n, err := s.CountMessages(ctx, "r1"); err != nil || n != 1 {
@@ -172,7 +178,7 @@ func TestInsertRemoteIsIdempotent(t *testing.T) {
 func TestInsertRemoteRejectsMessageWithoutIdentity(t *testing.T) {
 	s, ctx := openTest(t)
 	m := msg("n2", 0, 0, "r1", "x") // Seq left at 0
-	if _, err := s.InsertRemote(ctx, m); err == nil {
+	if _, _, err := s.InsertRemote(ctx, m); err == nil {
 		t.Fatal("inserting a replicated message with no seq should fail")
 	}
 }
@@ -184,7 +190,7 @@ func TestStreamWatermarksTrackGaps(t *testing.T) {
 		t.Helper()
 		m := msg("n2", seq, 0, "r1", "x")
 		m.Seq = seq
-		if _, err := s.InsertRemote(ctx, m); err != nil {
+		if _, _, err := s.InsertRemote(ctx, m); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -240,7 +246,7 @@ func TestMessagesPageInClusterOrder(t *testing.T) {
 	for _, sp := range specs {
 		m := msg(sp.node, sp.ms, sp.logical, "r1", sp.text)
 		m.Seq = sp.seq
-		if _, err := s.InsertRemote(ctx, m); err != nil {
+		if _, _, err := s.InsertRemote(ctx, m); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -297,7 +303,7 @@ func TestMessagesTieBreakOnNode(t *testing.T) {
 	for _, node := range []string{"nb", "na"} {
 		m := msg(node, 5, 2, "r1", node)
 		m.Seq = 1
-		if _, err := s.InsertRemote(ctx, m); err != nil {
+		if _, _, err := s.InsertRemote(ctx, m); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -323,7 +329,7 @@ func TestMessagesAreScopedToRoom(t *testing.T) {
 	for i, room := range []string{"r1", "r2", "r1"} {
 		m := msg("n1", int64(i), 0, room, room)
 		m.Seq = int64(i + 1)
-		if _, err := s.InsertRemote(ctx, m); err != nil {
+		if _, _, err := s.InsertRemote(ctx, m); err != nil {
 			t.Fatal(err)
 		}
 	}

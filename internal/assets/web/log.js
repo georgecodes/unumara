@@ -32,11 +32,6 @@ export class MessageLog {
     this.seen.clear();
   }
 
-  get cursor() {
-    const last = this.items[this.items.length - 1];
-    return last ? stampToCursor(last.stamp) : '';
-  }
-
   // add inserts a message in stamp order, ignoring one already held. It
   // returns true if the log changed. Insertion is a binary search from the end
   // because the overwhelmingly common case is a message that belongs last.

@@ -20,6 +20,7 @@ import (
 
 	"chatagents/internal/chat"
 	"chatagents/internal/hlc"
+	"chatagents/internal/peer"
 	"chatagents/internal/room"
 	"chatagents/internal/store"
 )
@@ -39,7 +40,8 @@ type Server struct {
 	spec  []byte
 	web   fs.FS
 	mux   *http.ServeMux
-	peers http.Handler // mounted at /peer/, nil until federation is wired
+	peers http.Handler  // mounted at /peer/, nil when running standalone
+	links *peer.Manager // link health, nil when running standalone
 }
 
 // Options configures a Server.
@@ -50,6 +52,9 @@ type Options struct {
 	Web fs.FS
 	// Peers handles the node-to-node protocol under /peer/.
 	Peers http.Handler
+	// Links reports peer link health for the cluster view. Optional: a
+	// standalone node has none.
+	Links *peer.Manager
 	Log   *slog.Logger
 }
 
@@ -59,7 +64,8 @@ func New(svc *room.Service, opts Options) *Server {
 	if log == nil {
 		log = slog.Default()
 	}
-	s := &Server{svc: svc, log: log, spec: opts.Spec, web: opts.Web, peers: opts.Peers}
+	s := &Server{svc: svc, log: log, spec: opts.Spec, web: opts.Web,
+		peers: opts.Peers, links: opts.Links}
 	s.mux = http.NewServeMux()
 
 	s.mux.HandleFunc("POST /api/session", s.handleCreateSession)
@@ -191,6 +197,9 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 type clusterResponse struct {
 	Node  chat.Identity `json:"node"`
 	Nodes []chat.Node   `json:"nodes"`
+	// Links is this node's view of its peer connections. Absent on a
+	// standalone node, which is how a client can tell the two apart.
+	Links []peer.Status `json:"links,omitempty"`
 }
 
 func (s *Server) handleCluster(w http.ResponseWriter, r *http.Request) {
@@ -203,7 +212,11 @@ func (s *Server) handleCluster(w http.ResponseWriter, r *http.Request) {
 	for i := range nodes {
 		nodes[i].Self = nodes[i].ID == self.NodeID
 	}
-	writeJSON(w, http.StatusOK, clusterResponse{Node: self, Nodes: nodes})
+	res := clusterResponse{Node: self, Nodes: nodes}
+	if s.links != nil {
+		res.Links = s.links.Status()
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 // --- rooms ------------------------------------------------------------------

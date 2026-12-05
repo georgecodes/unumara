@@ -65,13 +65,29 @@
         </section>
 
         <section class="rail-section">
-          <h2>Cluster</h2>
+          <h2>
+            Cluster
+            <button type="button" class="icon" title="Refresh" @click="loadCluster">&#8635;</button>
+          </h2>
           <ul class="nodes">
-            <li v-for="n in nodes" :key="n.id" :class="{ self: n.self }">
-              <span class="node-name">{{ n.name }}<span v-if="n.self" class="muted"> (this one)</span></span>
-              <span class="muted small">
-                {{ n.models && n.models.length ? n.models.length + ' model(s)' : 'no models listed' }}
+            <li v-for="n in nodes" :key="n.id" :class="['node-' + nodeState(n), { self: n.self }]">
+              <span class="node-row">
+                <span class="dot" aria-hidden="true"></span>
+                <span class="node-name">{{ n.name }}</span>
+                <span class="muted small node-state">{{ n.self ? 'this node' : nodeState(n) }}</span>
               </span>
+              <span class="muted small" :title="(n.models || []).join(', ')">
+                {{ n.models && n.models.length ? n.models.length + ' model(s)' : 'no models' }}
+              </span>
+            </li>
+          </ul>
+          <p v-if="links.length === 0 && nodes.length < 2" class="muted small">
+            Standalone. Start another node with the same cluster key and point them at each other.
+          </p>
+          <ul v-if="links.length" class="links">
+            <li v-for="l in links" :key="l.addr" :class="{ bad: !l.connected }">
+              <span class="addr">{{ l.addr.replace(/^https?:\/\//, '') }}</span>
+              <span v-if="!l.connected" class="muted small" :title="l.last_error">not linked</span>
             </li>
           </ul>
         </section>

@@ -92,4 +92,19 @@ CREATE TABLE sessions (
 );
 CREATE UNIQUE INDEX sessions_by_name ON sessions (name COLLATE NOCASE);
 `,
+	// 2 — local arrival order
+	//
+	// Ordering by stamp is right for reading history, but wrong for resuming a
+	// live stream: a message replicated from a node that was briefly
+	// unreachable carries an older stamp than messages already delivered, so a
+	// client resuming from a stamp cursor would step straight over it. Arrival
+	// is this replica's own insertion counter, which only ever grows, so
+	// "everything since you last looked" is expressible however late a message
+	// turns up. Clients still sort by stamp; they just resume by arrival.
+	`
+ALTER TABLE messages ADD COLUMN arrived INTEGER NOT NULL DEFAULT 0;
+UPDATE messages SET arrived = rowid;
+CREATE INDEX messages_by_arrival ON messages (room_id, arrived);
+CREATE INDEX messages_arrival ON messages (arrived);
+`,
 }

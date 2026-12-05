@@ -22,10 +22,13 @@ export function openStream(roomId, cursor, handlers) {
       } catch {
         return; // not ours to interpret; ignore rather than break the stream
       }
-      fn(payload);
+      // The frame id is the arrival position. EventSource replays it as
+      // Last-Event-ID on reconnect by itself, which is most of why this is
+      // SSE and not a hand-rolled poll.
+      fn(payload, Number(event.lastEventId) || 0);
     });
 
-  on('message', (ev) => handlers.onMessage?.(ev.message, ev.cursor));
+  on('message', (ev, arrived) => handlers.onMessage?.(ev.message, arrived));
   on('presence', (ev) => handlers.onPresence?.(ev.participants || []));
   on('room', (ev) => handlers.onRoom?.(ev.room_info));
   on('resync', () => {

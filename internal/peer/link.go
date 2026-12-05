@@ -1,0 +1,426 @@
+package peer
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"chatagents/internal/room"
+)
+
+const (
+	// minBackoff and maxBackoff bound the retry delay after a link fails. A
+	// node restarting should be picked up quickly; one that is switched off
+	// should not be hammered.
+	minBackoff = 500 * time.Millisecond
+	maxBackoff = 30 * time.Second
+	// pushCoalesce is how long a link waits to gather more changes before
+	// sending. A burst of agent chatter then travels as one request instead of
+	// one per message.
+	pushCoalesce = 50 * time.Millisecond
+	// pushBatch caps how many envelopes go in one push.
+	pushBatch = 100
+	// dialTimeout bounds the short request/response calls. The event stream
+	// deliberately has no timeout: it is meant to stay open.
+	dialTimeout = 15 * time.Second
+)
+
+// Link is one node's outbound connection to a peer: it greets, catches up,
+// then runs a pull and a push at once until something breaks.
+//
+// Both ends of a pair usually dial each other, so most changes cross twice and
+// are stored once. That redundancy is the point — a link that only one side can
+// establish still carries traffic in both directions — and the cost is bounded
+// by links declining to send a change back to the peer they learned it from.
+type Link struct {
+	mgr  *Manager
+	addr string
+	http *http.Client
+
+	mu        sync.Mutex
+	nodeID    string
+	connected bool
+	lastErr   string
+}
+
+func newLink(mgr *Manager, addr string) *Link {
+	return &Link{
+		mgr:  mgr,
+		addr: addr,
+		http: &http.Client{},
+	}
+}
+
+func (l *Link) status() Status {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return Status{Addr: l.addr, Node: l.nodeID, Connected: l.connected, LastError: l.lastErr}
+}
+
+func (l *Link) setErr(err error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.connected = false
+	if err != nil {
+		l.lastErr = err.Error()
+	}
+}
+
+// run keeps the link alive until the context is cancelled.
+func (l *Link) run(ctx context.Context) {
+	backoff := minBackoff
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		err := l.session(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			l.setErr(err)
+			l.mgr.log.Debug("peer link dropped", "addr", l.addr, "err", err)
+		}
+
+		// Jitter so that a cluster restarting does not have every node
+		// reconnecting to every other in lockstep.
+		wait := backoff + rand.N(backoff/2+time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+		backoff = min(backoff*2, maxBackoff)
+		if err == nil {
+			backoff = minBackoff // a clean end means the peer is reachable
+		}
+	}
+}
+
+// session runs one connection's worth of work: greet, catch up, then pull and
+// push concurrently until either direction fails.
+func (l *Link) session(ctx context.Context) error {
+	hello, err := l.hello(ctx)
+	if err != nil {
+		return fmt.Errorf("hello: %w", err)
+	}
+	peerID := hello.Node.ID
+	if peerID == "" {
+		return errors.New("peer did not identify itself")
+	}
+	if peerID == l.mgr.svc.Identity().NodeID {
+		// Gossip led us back to ourselves. Nothing to do, and retrying is
+		// pointless, so sit out until the manager is stopped.
+		l.mgr.log.Debug("peer address is this node; ignoring", "addr", l.addr)
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	if !l.mgr.claimNode(peerID, l.addr) {
+		// Another address is already serving this node. Wait rather than give
+		// up: if that link dies, this one takes over.
+		return fmt.Errorf("peer %s is already linked by another address", peerID)
+	}
+	defer l.mgr.releaseNode(peerID, l.addr)
+
+	l.mu.Lock()
+	l.nodeID = peerID
+	l.mu.Unlock()
+
+	if err := l.catchUp(ctx, peerID); err != nil {
+		return fmt.Errorf("catch up: %w", err)
+	}
+
+	l.mu.Lock()
+	l.connected = true
+	l.lastErr = ""
+	l.mu.Unlock()
+	l.mgr.log.Info("peer linked", "addr", l.addr, "node", hello.Node.Name, "id", peerID)
+
+	// Pull and push share a context so either failing ends the session and
+	// the next attempt starts again from a fresh greeting and catch-up.
+	sessionCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	errs := make(chan error, 2)
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		defer cancel()
+		errs <- l.pull(sessionCtx, peerID)
+	}()
+	go func() {
+		defer wg.Done()
+		defer cancel()
+		errs <- l.push(sessionCtx, peerID)
+	}()
+	wg.Wait()
+
+	l.mu.Lock()
+	l.connected = false
+	l.mu.Unlock()
+
+	close(errs)
+	for err := range errs {
+		if err != nil && !errors.Is(err, context.Canceled) {
+			return err
+		}
+	}
+	return nil
+}
+
+// hello exchanges greetings, applying what the peer tells us.
+func (l *Link) hello(ctx context.Context) (Hello, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, dialTimeout)
+	defer cancel()
+
+	rooms, err := l.mgr.svc.Rooms(reqCtx)
+	if err != nil {
+		return Hello{}, err
+	}
+	streams, err := l.mgr.svc.Store().Streams(reqCtx)
+	if err != nil {
+		return Hello{}, err
+	}
+	mine := Hello{
+		Node:    l.mgr.svc.SelfNode(reqCtx, l.mgr.addr, l.mgr.Models()),
+		Peers:   l.mgr.Known(),
+		Rooms:   rooms,
+		Streams: streams,
+	}
+
+	var theirs Hello
+	if err := l.call(reqCtx, "/peer/hello", mine, &theirs); err != nil {
+		return Hello{}, err
+	}
+
+	// Apply their side before returning, so the rest of the session already
+	// knows about their rooms and the peers they can see.
+	if theirs.Node.ID != "" {
+		if _, err := l.mgr.svc.ApplyNode(reqCtx, theirs.Node, theirs.Node.ID); err != nil {
+			l.mgr.log.Warn("applying peer node record", "addr", l.addr, "err", err)
+		}
+	}
+	for _, rm := range theirs.Rooms {
+		if _, err := l.mgr.svc.ApplyRoom(reqCtx, rm, theirs.Node.ID); err != nil {
+			l.mgr.log.Warn("applying peer room", "addr", l.addr, "room", rm.ID, "err", err)
+		}
+	}
+	l.mgr.Learn(theirs.Node.Addr)
+	for _, addr := range theirs.Peers {
+		l.mgr.Learn(addr)
+	}
+	return theirs, nil
+}
+
+// catchUp pulls batches until the peer has nothing more we lack.
+func (l *Link) catchUp(ctx context.Context, peerID string) error {
+	for round := 0; ; round++ {
+		reqCtx, cancel := context.WithTimeout(ctx, dialTimeout)
+		streams, err := l.mgr.svc.Store().Streams(reqCtx)
+		if err != nil {
+			cancel()
+			return err
+		}
+		have := make(map[string]int64, len(streams))
+		for node, st := range streams {
+			have[node] = st.Contiguous
+		}
+
+		var res SyncResponse
+		err = l.call(reqCtx, "/peer/sync", SyncRequest{Have: have, Limit: syncLimit}, &res)
+		cancel()
+		if err != nil {
+			return err
+		}
+
+		applied := l.applyBatch(ctx, res.Envelopes, peerID)
+		if applied > 0 {
+			l.mgr.log.Info("caught up from peer", "addr", l.addr, "new", applied, "round", round)
+		}
+		if !res.More {
+			return nil
+		}
+		// A peer that keeps saying "more" while giving us nothing new would
+		// otherwise spin here.
+		if applied == 0 {
+			l.mgr.log.Warn("peer reports more to send but nothing was new; stopping catch-up",
+				"addr", l.addr)
+			return nil
+		}
+	}
+}
+
+// pull reads the peer's event stream and applies what arrives.
+func (l *Link) pull(ctx context.Context, peerID string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
+		l.addr+"/peer/events?node="+l.mgr.svc.Identity().NodeID, nil)
+	if err != nil {
+		return err
+	}
+	l.authorise(req)
+	resp, err := l.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("peer events: %s", resp.Status)
+	}
+
+	// Frames are small; a generous but bounded buffer stops a malformed peer
+	// from growing this without limit.
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64<<10), 4<<20)
+	for scanner.Scan() {
+		line := scanner.Text()
+		data, ok := strings.CutPrefix(line, "data: ")
+		if !ok {
+			continue // comment, event name, or blank separator
+		}
+		var env Envelope
+		if err := json.Unmarshal([]byte(data), &env); err != nil {
+			l.mgr.log.Warn("undecodable peer envelope", "addr", l.addr, "err", err)
+			continue
+		}
+		l.applyBatch(ctx, []Envelope{env}, peerID)
+	}
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+	return errors.New("peer closed the event stream")
+}
+
+// push sends this node's changes to the peer as they happen.
+func (l *Link) push(ctx context.Context, peerID string) error {
+	sub := l.mgr.svc.SubscribeBuffered("", peerSubBuffer)
+	defer sub.Close()
+
+	for {
+		batch, ok := l.collect(ctx, sub, peerID)
+		if !ok {
+			if sub.Lagged() {
+				// We could not keep up with our own room while pushing;
+				// ending the session forces a fresh catch-up, which is
+				// watermark-driven and so cannot miss anything.
+				return errors.New("push fell behind; resyncing")
+			}
+			return ctx.Err()
+		}
+		if len(batch) == 0 {
+			continue
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, dialTimeout)
+		err := l.call(reqCtx, "/peer/push", batch, nil)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("push: %w", err)
+		}
+	}
+}
+
+// collect waits for one change then gathers any others that follow closely, so
+// a burst travels as a single request. It reports false when the subscription
+// or the context has ended.
+func (l *Link) collect(ctx context.Context, sub *room.Subscriber, peerID string) ([]Envelope, bool) {
+	var batch []Envelope
+	add := func(ev room.Event) {
+		if ev.From == peerID {
+			return // came from this peer; sending it back is pure waste
+		}
+		if env, ok := envelopeForEvent(l.mgr.svc, ev); ok {
+			batch = append(batch, env)
+		}
+	}
+
+	select {
+	case <-ctx.Done():
+		return nil, false
+	case <-sub.Done():
+		return nil, false
+	case ev := <-sub.Events():
+		add(ev)
+	}
+
+	timer := time.NewTimer(pushCoalesce)
+	defer timer.Stop()
+	for len(batch) < pushBatch {
+		select {
+		case <-ctx.Done():
+			return batch, len(batch) > 0
+		case <-timer.C:
+			return batch, true
+		case <-sub.Done():
+			return batch, len(batch) > 0
+		case ev := <-sub.Events():
+			add(ev)
+		}
+	}
+	return batch, true
+}
+
+func (l *Link) applyBatch(ctx context.Context, batch []Envelope, peerID string) int {
+	applied := 0
+	for _, env := range batch {
+		ok, err := applyEnvelope(ctx, l.mgr, env, peerID)
+		if err != nil {
+			l.mgr.log.Warn("applying peer envelope", "addr", l.addr, "kind", env.Kind, "err", err)
+			continue
+		}
+		if ok {
+			applied++
+		}
+	}
+	return applied
+}
+
+// call makes one JSON request to the peer.
+func (l *Link) call(ctx context.Context, path string, body, out any) error {
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, l.addr+path, bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	l.authorise(req)
+
+	resp, err := l.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxPeerBody))
+	if err != nil {
+		return err
+	}
+	if resp.StatusCode != http.StatusOK {
+		msg := strings.TrimSpace(string(data))
+		if resp.StatusCode == http.StatusForbidden {
+			// Worth saying plainly: a mismatched cluster key looks like a
+			// network fault otherwise, and the symptom is a silent cluster.
+			return fmt.Errorf("peer refused the cluster key (%s); check -cluster-key matches", resp.Status)
+		}
+		return fmt.Errorf("peer %s: %s: %s", path, resp.Status, msg)
+	}
+	if out != nil && len(data) > 0 {
+		return json.Unmarshal(data, out)
+	}
+	return nil
+}
+
+func (l *Link) authorise(req *http.Request) {
+	req.Header.Set("Authorization", "Bearer "+l.mgr.key)
+	req.Header.Set(HeaderNode, l.mgr.svc.Identity().NodeID)
+}

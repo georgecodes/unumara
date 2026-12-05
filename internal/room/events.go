@@ -24,13 +24,23 @@ const (
 type Event struct {
 	Kind EventKind `json:"kind"`
 	Room string    `json:"room,omitempty"`
-	// Cursor is the position a client that has processed this event should
-	// resume from. Set on message events only; it is what makes a dropped
-	// connection recoverable without re-reading the whole room.
-	Cursor       string             `json:"cursor,omitempty"`
+	// Arrived is the position a reader resumes from, set on message events.
+	//
+	// It is this replica's arrival number rather than the message's stamp,
+	// because a message replicated late carries an old stamp: a reader
+	// resuming from a stamp would step over it and never see it. Arrival only
+	// grows, so "everything since you last looked" always includes it. The
+	// number means nothing on another node, so it travels as the SSE id rather
+	// than in the event body.
+	Arrived      int64              `json:"-"`
 	Message      *chat.Message      `json:"message,omitempty"`
 	RoomInfo     *chat.Room         `json:"room_info,omitempty"`
 	Participants []chat.Participant `json:"participants,omitempty"`
+	// From is the id of the peer node this change was learned from, empty when
+	// it originated here. A peer link skips what it would be sending straight
+	// back to its source, which stops every message bouncing once off each
+	// peer before dedup quietly discards it.
+	From string `json:"-"`
 }
 
 // subBuffer is how many events a slow subscriber may fall behind by before it
@@ -39,10 +49,18 @@ type Event struct {
 const subBuffer = 64
 
 // Subscriber is a live feed of events. Close it when done.
+//
+// The event channel is deliberately never closed. Closing it would race with
+// delivery — publish copies the subscriber list, releases the lock and then
+// sends, so a subscriber closed in between would be sent on after the close
+// and panic, taking the whole node down because a browser tab shut at the
+// wrong moment. Instead, done is closed and the channel is simply abandoned;
+// sending to a buffered channel nobody will read is harmless.
 type Subscriber struct {
 	id   int64
 	room string // "" watches every room
 	ch   chan Event
+	done chan struct{}
 	svc  *Service
 
 	closeOnce sync.Once
@@ -55,22 +73,43 @@ type Subscriber struct {
 // Subscribe returns a feed of events. Pass a room id to watch one room, or ""
 // to watch them all.
 func (s *Service) Subscribe(roomID string) *Subscriber {
+	return s.SubscribeBuffered(roomID, subBuffer)
+}
+
+// SubscribeBuffered is Subscribe with an explicit buffer depth.
+//
+// A peer link wants a deeper buffer than a browser: being cut off costs it a
+// full catch-up, and a node working through a backlog after a netsplit
+// legitimately has a lot in flight. A browser, by contrast, is cheap to drop
+// and tell to reload.
+func (s *Service) SubscribeBuffered(roomID string, buffer int) *Subscriber {
+	if buffer <= 0 {
+		buffer = subBuffer
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	s.nextSub++
-	sub := &Subscriber{id: s.nextSub, room: roomID, ch: make(chan Event, subBuffer), svc: s}
+	sub := &Subscriber{
+		id: s.nextSub, room: roomID,
+		ch: make(chan Event, buffer), done: make(chan struct{}), svc: s,
+	}
 	s.subs[sub.id] = sub
 	return sub
 }
 
-// Events is the channel to read from. It is closed when the subscriber is
-// closed or cut off for lagging.
+// Events is the channel to read from. A reader must also watch Done: the
+// channel is never closed, so a read on it alone would block forever once the
+// subscription ends.
 func (sub *Subscriber) Events() <-chan Event { return sub.ch }
 
+// Done is closed when the subscription ends, whether because the reader closed
+// it or because it was cut off for lagging. Check Lagged to tell those apart.
+func (sub *Subscriber) Done() <-chan struct{} { return sub.done }
+
 // Lagged reports whether this subscriber was disconnected for falling behind.
-// A reader that sees a closed channel should check it: true means events were
-// missed and the cursor must be replayed, false means a clean shutdown.
+// A reader whose Done channel closes should check it: true means events were
+// missed and the position must be replayed, false means a clean shutdown.
 func (sub *Subscriber) Lagged() bool { return sub.lagged.Load() }
 
 // Close unsubscribes. It is safe to call more than once.
@@ -79,7 +118,7 @@ func (sub *Subscriber) Close() {
 		sub.svc.mu.Lock()
 		delete(sub.svc.subs, sub.id)
 		sub.svc.mu.Unlock()
-		close(sub.ch)
+		close(sub.done)
 	})
 }
 
@@ -97,6 +136,14 @@ func (s *Service) publish(ev Event) {
 	s.mu.Unlock()
 
 	for _, sub := range targets {
+		// Skip one that has already gone, so a dead subscriber's buffer is
+		// not filled pointlessly. Losing this race is harmless: the channel
+		// is never closed, so the send cannot fail.
+		select {
+		case <-sub.done:
+			continue
+		default:
+		}
 		select {
 		case sub.ch <- ev:
 		default:

@@ -399,3 +399,19 @@ input:focus-visible, button:focus-visible {
   .body { grid-template-columns: 1fr; }
   .people { border-left: none; border-top: 1px solid var(--line); }
 }
+
+/* --- cluster panel -------------------------------------------------------- */
+
+.nodes li { gap: 0.1rem; }
+.node-row { display: flex; align-items: center; gap: 0.35rem; }
+.node-row .dot { width: 0.45rem; height: 0.45rem; border-radius: 50%; background: var(--ink-soft); flex: none; }
+.node-linked .dot { background: var(--ok); }
+.node-offline .dot { background: var(--danger); }
+.node-unknown .dot { background: var(--warn); }
+.node-self .dot { background: var(--accent); }
+.node-state { margin-left: auto; }
+
+.links { list-style: none; margin: 0.4rem 0 0; padding: 0; }
+.links li { display: flex; gap: 0.4rem; align-items: baseline; font-size: 0.78rem; }
+.links li.bad .addr { color: var(--danger); }
+.links .addr { font-family: var(--mono); overflow-wrap: anywhere; }

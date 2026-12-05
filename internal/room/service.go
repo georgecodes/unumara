@@ -153,10 +153,13 @@ func (s *Service) Join(ctx context.Context, roomID string, a Author) error {
 	if err != nil {
 		return err
 	}
-	if arrived {
-		if _, err := s.notice(ctx, roomID, a.Name+" joined"); err != nil {
-			return err
-		}
+	if !arrived {
+		// A refresh, not an arrival. Announcing it would tell every browser
+		// and every peer something they already know, on a timer.
+		return nil
+	}
+	if _, err := s.notice(ctx, roomID, a.Name+" joined"); err != nil {
+		return err
 	}
 	s.publishPresence(ctx, roomID)
 	return nil
@@ -298,26 +301,107 @@ func (s *Service) append(ctx context.Context, m chat.Message) (chat.Message, err
 	if err != nil {
 		return chat.Message{}, err
 	}
-	s.publish(Event{Kind: EventMessage, Room: stored.Room, Message: &stored, Cursor: stored.Cursor()})
+	s.publish(Event{Kind: EventMessage, Room: stored.Room, Message: &stored, Arrived: stored.Arrived})
 	return stored, nil
 }
 
 // ApplyRemote folds a message replicated from a peer into this replica: it
 // advances the clock past the remote stamp, stores the message idempotently,
 // and publishes it only if it was new. Re-delivery is silent, which is what
-// lets peers forward each other's traffic without coordinating.
-func (s *Service) ApplyRemote(ctx context.Context, m chat.Message) (bool, error) {
+// lets peers forward each other's traffic without coordinating — and what
+// stops a message circulating forever around a mesh.
+//
+// from is the peer the message was learned from, recorded on the published
+// event so links do not send it straight back.
+func (s *Service) ApplyRemote(ctx context.Context, m chat.Message, from string) (bool, error) {
+	if m.Node == s.id.NodeID {
+		// Our own stream coming back to us. Accepting it would let a peer
+		// dictate the contents of a log we are the sole author of.
+		return false, fmt.Errorf("%w: refusing a message attributed to this node from peer %q",
+			ErrInvalid, from)
+	}
 	if _, err := s.clock.Observe(m.Stamp); err != nil {
 		// A peer with a wild clock is worth complaining about, but its
 		// messages are still the room's history.
 		s.log.Warn("peer clock drift", "peer", m.Stamp.Node, "err", err)
 	}
-	isNew, err := s.store.InsertRemote(ctx, m)
+	isNew, arrived, err := s.store.InsertRemote(ctx, m)
 	if err != nil || !isNew {
 		return false, err
 	}
-	s.publish(Event{Kind: EventMessage, Room: m.Room, Message: &m, Cursor: m.Cursor()})
+	m.Arrived = arrived
+	s.publish(Event{Kind: EventMessage, Room: m.Room, Message: &m, Arrived: arrived, From: from})
 	return true, nil
+}
+
+// ApplyRoom folds a room record replicated from a peer into this replica,
+// settling against what we hold by last-writer-wins on the record's stamp. It
+// reports whether anything changed.
+func (s *Service) ApplyRoom(ctx context.Context, r chat.Room, from string) (bool, error) {
+	if _, err := s.clock.Observe(r.Updated); err != nil {
+		s.log.Warn("peer clock drift", "peer", r.Updated.Node, "err", err)
+	}
+	changed, err := s.store.UpsertRoom(ctx, r)
+	if err != nil || !changed {
+		return false, err
+	}
+	s.log.Info("room learned from peer", "room", r.ID, "name", r.Name, "state", r.State, "peer", from)
+	s.publish(Event{Kind: EventRoom, Room: r.ID, RoomInfo: &r, From: from})
+	return true, nil
+}
+
+// ApplyNode folds a node record replicated from a peer into this replica.
+func (s *Service) ApplyNode(ctx context.Context, n chat.Node, from string) (bool, error) {
+	if n.ID == s.id.NodeID {
+		// Only this node writes its own record; a peer's copy is at best
+		// stale and would overwrite our address and model list.
+		return false, nil
+	}
+	if _, err := s.clock.Observe(n.Updated); err != nil {
+		s.log.Warn("peer clock drift", "peer", n.ID, "err", err)
+	}
+	return s.store.UpsertNode(ctx, n)
+}
+
+// ApplyPresence sets who a peer node has present in one room. The peer's word
+// about its own participants is complete, so this replaces rather than merges:
+// someone who left stops showing at once instead of lingering until their
+// presence lapses.
+//
+// It publishes only when the membership actually changed. Publishing
+// unconditionally is what a peer turns into a push, so an unchanged update
+// would be echoed back and forth between two nodes without end — the same
+// reason replicated messages are only published when they are new.
+func (s *Service) ApplyPresence(ctx context.Context, roomID, nodeID string, people []chat.Participant) error {
+	if nodeID == s.id.NodeID {
+		return nil // we are the authority on our own participants
+	}
+	for i := range people {
+		people[i].Node = nodeID
+	}
+	changed, err := s.store.ReplacePresence(ctx, roomID, nodeID, people)
+	if err != nil {
+		return err
+	}
+	if changed {
+		s.publishPresence(ctx, roomID)
+	}
+	return nil
+}
+
+// LocalPresence returns the participants this node has in a room, which is
+// what it replicates to its peers.
+func (s *Service) LocalPresence(ctx context.Context, roomID string) ([]chat.Participant, error) {
+	return s.store.PresenceByNode(ctx, roomID, s.id.NodeID, s.ttl)
+}
+
+// SelfNode returns this node's own record, for announcing to peers. models is
+// the local inventory, which the agent layer supplies.
+func (s *Service) SelfNode(ctx context.Context, addr string, models []string) chat.Node {
+	return chat.Node{
+		ID: s.id.NodeID, Name: s.id.Name, Addr: addr, Models: models,
+		LastSeen: time.Now(), Updated: s.clock.Now(), Self: true,
+	}
 }
 
 func (s *Service) requireOpen(ctx context.Context, roomID string) error {
@@ -333,9 +417,16 @@ func (s *Service) requireOpen(ctx context.Context, roomID string) error {
 
 // --- reading ----------------------------------------------------------------
 
-// Messages returns a page of a room's log after the given cursor.
+// Messages returns a page of a room's log after the given cursor, in
+// transcript order.
 func (s *Service) Messages(ctx context.Context, roomID string, after hlc.Stamp, limit int) ([]chat.Message, error) {
 	return s.store.Messages(ctx, roomID, after, limit)
+}
+
+// MessagesByArrival returns a page of a room's log in the order this replica
+// received it. This is what a live reader resumes with; see store.MessagesByArrival.
+func (s *Service) MessagesByArrival(ctx context.Context, roomID string, after int64, limit int) ([]chat.Message, error) {
+	return s.store.MessagesByArrival(ctx, roomID, after, limit)
 }
 
 // Snapshot is everything a client needs to render a room from cold.
@@ -343,9 +434,14 @@ type Snapshot struct {
 	Room         chat.Room          `json:"room"`
 	Messages     []chat.Message     `json:"messages"`
 	Participants []chat.Participant `json:"participants"`
-	// Cursor is where to resume the event stream from.
+	// Cursor is the stamp cursor for reading further history.
 	Cursor string `json:"cursor"`
-	// More is true when the page did not reach the start of the log.
+	// Arrived is where to resume the event stream from, which is a different
+	// kind of position entirely: Cursor orders the transcript, Arrived orders
+	// this replica's deliveries. A client that reads history by Cursor and
+	// then streams from Arrived sees everything exactly once.
+	Arrived int64 `json:"arrived"`
+	// More is true when the page did not reach the end of the log.
 	More bool `json:"more"`
 }
 
@@ -364,12 +460,14 @@ func (s *Service) Snapshot(ctx context.Context, roomID string, after hlc.Stamp, 
 		return Snapshot{}, err
 	}
 	cursor := after
-	if len(msgs) > 0 {
-		cursor = msgs[len(msgs)-1].Stamp
+	var arrived int64
+	for _, m := range msgs {
+		cursor = m.Stamp
+		arrived = max(arrived, m.Arrived)
 	}
 	return Snapshot{
 		Room: r, Messages: msgs, Participants: participants,
-		Cursor: cursor.String(), More: len(msgs) == chat.PageSize,
+		Cursor: cursor.String(), Arrived: arrived, More: len(msgs) == chat.PageSize,
 	}, nil
 }
 

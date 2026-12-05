@@ -1,0 +1,79 @@
+package peer
+
+import (
+	"context"
+	"fmt"
+
+	"chatagents/internal/chat"
+	"chatagents/internal/room"
+)
+
+// applyEnvelope folds one replicated item into the local replica, reporting
+// whether it was new. Both sides of a link use this: what arrives pushed and
+// what arrives pulled are the same thing and must be treated identically.
+func applyEnvelope(ctx context.Context, mgr *Manager, env Envelope, from string) (bool, error) {
+	svc := mgr.svc
+	switch env.Kind {
+	case KindMessage:
+		if env.Message == nil {
+			return false, fmt.Errorf("message envelope carries no message")
+		}
+		return svc.ApplyRemote(ctx, *env.Message, from)
+	case KindRoom:
+		if env.Room == nil {
+			return false, fmt.Errorf("room envelope carries no room")
+		}
+		return svc.ApplyRoom(ctx, *env.Room, from)
+	case KindNode:
+		if env.Node == nil {
+			return false, fmt.Errorf("node envelope carries no node")
+		}
+		// A node record is also a peer address we may not have tried yet.
+		mgr.Learn(env.Node.Addr)
+		return svc.ApplyNode(ctx, *env.Node, from)
+	case KindPresence:
+		if env.Presence == nil {
+			return false, fmt.Errorf("presence envelope carries no presence")
+		}
+		if err := svc.ApplyPresence(ctx, env.Presence.Room, env.Presence.Node, env.Presence.Participants); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	return false, fmt.Errorf("unknown envelope kind %q", env.Kind)
+}
+
+// envelopeForEvent turns a local change into something worth replicating,
+// reporting false for events that are purely local concerns.
+func envelopeForEvent(svc *room.Service, ev room.Event) (Envelope, bool) {
+	switch ev.Kind {
+	case room.EventMessage:
+		if ev.Message == nil {
+			return Envelope{}, false
+		}
+		return Envelope{Kind: KindMessage, Message: ev.Message}, true
+
+	case room.EventRoom:
+		if ev.RoomInfo == nil {
+			return Envelope{}, false
+		}
+		return Envelope{Kind: KindRoom, Room: ev.RoomInfo}, true
+
+	case room.EventPresence:
+		// A presence event carries the whole room, other nodes' participants
+		// included. A node may only speak for its own, so the list is narrowed
+		// before it goes out — otherwise two nodes would each assert the
+		// other's membership and a departure would never settle.
+		self := svc.Identity().NodeID
+		ours := []chat.Participant{}
+		for _, p := range ev.Participants {
+			if p.Node == self {
+				ours = append(ours, p)
+			}
+		}
+		return Envelope{Kind: KindPresence, Presence: &PresenceState{
+			Node: self, Room: ev.Room, Participants: ours,
+		}}, true
+	}
+	return Envelope{}, false
+}

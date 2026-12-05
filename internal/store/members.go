@@ -223,3 +223,99 @@ func (s *Store) DeleteSession(ctx context.Context, token string) error {
 	}
 	return nil
 }
+
+// ReplacePresence sets exactly who a given node has present in a room,
+// removing anyone it no longer lists. It reports whether the membership
+// changed.
+//
+// Presence lapses by TTL on its own, which covers a node vanishing without
+// warning. This is the other half: when a node is reachable and says who it
+// has, its word is complete, so someone who has left stops showing at once
+// instead of lingering for a TTL.
+//
+// "Changed" deliberately ignores last_seen. Presence is a set of who is here;
+// last_seen is only the bookkeeping that lets it lapse. Treating a refreshed
+// timestamp as a change would make every heartbeat a change worth announcing,
+// and since announcing is what makes a peer apply it in turn, two nodes would
+// trade presence updates forever.
+func (s *Store) ReplacePresence(ctx context.Context, roomID, nodeID string, people []chat.Participant) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	// What we hold for this node, by name.
+	type member struct{ kind, agentID string }
+	held := map[string]member{}
+	rows, err := tx.QueryContext(ctx,
+		`SELECT name, kind, agent_id FROM participants WHERE room_id = ? AND node_id = ?`,
+		roomID, nodeID)
+	if err != nil {
+		return false, err
+	}
+	for rows.Next() {
+		var name string
+		var m member
+		if err := rows.Scan(&name, &m.kind, &m.agentID); err != nil {
+			rows.Close()
+			return false, err
+		}
+		held[name] = m
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+
+	changed := false
+	keep := make(map[string]bool, len(people))
+	for _, p := range people {
+		keep[p.Name] = true
+		was, existed := held[p.Name]
+		if !existed || was.kind != string(p.Kind) || was.agentID != p.AgentID {
+			changed = true
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO participants (room_id, node_id, name, kind, agent_id, last_seen)
+			VALUES (?, ?, ?, ?, ?, ?)
+			ON CONFLICT(room_id, node_id, name) DO UPDATE SET
+				kind = excluded.kind,
+				agent_id = excluded.agent_id,
+				last_seen = max(participants.last_seen, excluded.last_seen)`,
+			roomID, nodeID, p.Name, string(p.Kind), p.AgentID, p.LastSeen.UnixMilli()); err != nil {
+			return false, err
+		}
+	}
+	for name := range held {
+		if keep[name] {
+			continue
+		}
+		changed = true
+		if _, err := tx.ExecContext(ctx,
+			`DELETE FROM participants WHERE room_id = ? AND node_id = ? AND name = ?`,
+			roomID, nodeID, name); err != nil {
+			return false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return changed, nil
+}
+
+// PresenceByNode returns the participants a single node has in a room, which
+// is what that node replicates to its peers.
+func (s *Store) PresenceByNode(ctx context.Context, roomID, nodeID string, ttl time.Duration) ([]chat.Participant, error) {
+	all, err := s.Participants(ctx, roomID, ttl)
+	if err != nil {
+		return nil, err
+	}
+	out := []chat.Participant{}
+	for _, p := range all {
+		if p.Node == nodeID {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}

@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"time"
 
 	"chatagents/internal/chat"
-	"chatagents/internal/hlc"
 	"chatagents/internal/room"
 )
 
@@ -27,12 +27,18 @@ const (
 // Last-Event-ID for us, which makes recovery from a dropped connection a
 // property of the transport rather than something to hand-roll.
 //
-// The subscription is opened before the backfill is read, so a message posted
-// midway through cannot fall into the gap between "history" and "live". That
-// makes some overlap possible instead, which is resolved by remembering the
-// furthest sequence number already sent for each origin node: a node's own
-// stamps increase monotonically, so within one node's stream sequence order and
-// stamp order are the same, and anything at or below that mark has been sent.
+// The resume position is this replica's arrival number, not the message stamp
+// the transcript is ordered by. The distinction is the whole point: a message
+// replicated from a node that was briefly unreachable carries a stamp older
+// than messages already delivered, so a reader resuming from a stamp would step
+// straight over it and never learn it existed. Arrival only ever grows, so
+// resuming from it cannot skip anything, and the reader sorts by stamp to put
+// the late message in its proper place.
+//
+// The subscription opens before the backfill is read, so a message posted
+// midway cannot fall into the gap between history and live. That makes overlap
+// possible instead, which the same arrival number resolves: anything at or
+// below what has already been sent is dropped.
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if _, err := s.svc.Room(r.Context(), id); err != nil {
@@ -40,16 +46,19 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// A reconnecting browser replays its last event id; a fresh one may ask
-	// for a position explicitly, and the default is the whole history.
+	// A reconnecting browser replays its last event id; a fresh one may name a
+	// position explicitly, and the default is the whole history.
 	resume := r.Header.Get("Last-Event-ID")
 	if resume == "" {
 		resume = r.URL.Query().Get("after")
 	}
-	after, err := hlc.ParseStamp(resume)
-	if err != nil {
-		fail(w, http.StatusBadRequest, "invalid resume position: "+err.Error())
-		return
+	var after int64
+	if resume != "" {
+		var err error
+		if after, err = strconv.ParseInt(resume, 10, 64); err != nil || after < 0 {
+			fail(w, http.StatusBadRequest, "invalid resume position: want a non-negative arrival number")
+			return
+		}
 	}
 
 	sub := s.svc.Subscribe(id)
@@ -69,22 +78,20 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	rc.Flush()
 	s.log.Debug("event stream opened", "room", id, "from", r.RemoteAddr, "after", after)
 
-	sentSeq := map[string]int64{}
-	cursor := after
+	sent := after
 	for {
-		msgs, err := s.svc.Messages(r.Context(), id, cursor, chat.PageSize)
+		msgs, err := s.svc.MessagesByArrival(r.Context(), id, sent, chat.PageSize)
 		if err != nil {
 			s.log.Error("backfilling event stream", "room", id, "err", err)
 			return
 		}
 		for _, m := range msgs {
 			if !writeEvent(w, rc, room.Event{
-				Kind: room.EventMessage, Room: id, Message: &m, Cursor: m.Cursor(),
+				Kind: room.EventMessage, Room: id, Message: &m, Arrived: m.Arrived,
 			}) {
 				return
 			}
-			sentSeq[m.Node] = max(sentSeq[m.Node], m.Seq)
-			cursor = m.Stamp
+			sent = m.Arrived
 		}
 		if len(msgs) < chat.PageSize {
 			break
@@ -110,20 +117,19 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			rc.Flush()
-		case ev, ok := <-sub.Events():
-			if !ok {
-				// Closed because this reader could not keep up: tell it to
-				// start again rather than let it believe it is current.
-				if sub.Lagged() {
-					writeRaw(w, rc, "resync", `{"kind":"resync"}`, "")
-				}
-				return
+		case <-sub.Done():
+			// Ended because this reader could not keep up: tell it to start
+			// again rather than let it believe it is current.
+			if sub.Lagged() {
+				writeRaw(w, rc, "resync", `{"kind":"resync"}`, "")
 			}
-			if m := ev.Message; m != nil {
-				if m.Seq <= sentSeq[m.Node] {
+			return
+		case ev := <-sub.Events():
+			if ev.Message != nil {
+				if ev.Arrived <= sent {
 					continue // already delivered during backfill
 				}
-				sentSeq[m.Node] = m.Seq
+				sent = ev.Arrived
 			}
 			if !writeEvent(w, rc, ev) {
 				return
@@ -138,7 +144,11 @@ func writeEvent(w io.Writer, rc *http.ResponseController, ev room.Event) bool {
 	if err != nil {
 		return false
 	}
-	return writeRaw(w, rc, string(ev.Kind), string(body), ev.Cursor)
+	var id string
+	if ev.Arrived > 0 {
+		id = strconv.FormatInt(ev.Arrived, 10)
+	}
+	return writeRaw(w, rc, string(ev.Kind), string(body), id)
 }
 
 // writeRaw emits one SSE frame. The id field is what the browser replays as

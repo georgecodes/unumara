@@ -16,15 +16,29 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"chatagents/internal/api"
 	"chatagents/internal/assets"
-	"chatagents/internal/chat"
+	"chatagents/internal/peer"
 	"chatagents/internal/room"
 	"chatagents/internal/store"
 )
+
+// peerList collects a repeatable -peer flag.
+type peerList []string
+
+func (p *peerList) String() string { return strings.Join(*p, ",") }
+func (p *peerList) Set(v string) error {
+	for _, part := range strings.Split(v, ",") {
+		if part = strings.TrimSpace(part); part != "" {
+			*p = append(*p, part)
+		}
+	}
+	return nil
+}
 
 func main() {
 	if err := run(); err != nil {
@@ -41,7 +55,13 @@ func run() error {
 		ttl      = flag.Duration("presence-ttl", 90*time.Second, "how long a participant stays listed without contact")
 		logLevel = flag.String("log", "info", "log level: debug, info, warn or error")
 		room0    = flag.String("initial-room", "lounge", "room to create on first run; empty to create none")
+
+		advertise  = flag.String("advertise", "", "address other nodes should reach this one on (default: -addr)")
+		clusterKey = flag.String("cluster-key", "", "shared secret authenticating peer links; every node in a cluster needs the same one")
+		keyFile    = flag.String("cluster-key-file", "", "read the cluster key from this file instead")
 	)
+	var peers peerList
+	flag.Var(&peers, "peer", "address of a peer node, e.g. barn:8080 (repeatable, or comma-separated)")
 	flag.Parse()
 
 	level, err := parseLevel(*logLevel)
@@ -66,12 +86,22 @@ func run() error {
 	}
 	svc := room.New(st, id, *ttl, log)
 
+	key, err := clusterSecret(*clusterKey, *keyFile)
+	if err != nil {
+		return err
+	}
+	if len(peers) > 0 && key == "" {
+		return errors.New("-peer needs a -cluster-key (or -cluster-key-file): " +
+			"the key is all that stops anyone who can reach the port from joining the cluster")
+	}
+	self := *advertise
+	if self == "" {
+		self = *addr
+	}
+
 	// Publish our own node record so that other nodes — and our own cluster
 	// view — know this machine exists and what it is called.
-	if _, err := st.UpsertNode(ctx, chat.Node{
-		ID: id.NodeID, Name: id.Name, Addr: *addr,
-		Models: nil, LastSeen: time.Now(), Updated: svc.Clock().Now(),
-	}); err != nil {
+	if _, err := st.UpsertNode(ctx, svc.SelfNode(ctx, self, nil)); err != nil {
 		return fmt.Errorf("publish node record: %w", err)
 	}
 
@@ -79,9 +109,24 @@ func run() error {
 		return err
 	}
 
+	var peerHandler http.Handler
+	var mgr *peer.Manager
+	if key != "" {
+		mgr = peer.NewManager(svc, key, self, log)
+		peerHandler = peer.NewHandler(svc, mgr, key, self, log)
+		mgr.Start(ctx, peers)
+		defer mgr.Stop()
+		log.Info("federation enabled", "advertise", self, "peers", len(peers))
+	} else {
+		log.Info("running standalone (no -cluster-key, so no peer links)")
+	}
+
 	srv := &http.Server{
-		Addr:    *addr,
-		Handler: api.New(svc, api.Options{Spec: assets.Spec(), Web: assets.Web(), Log: log}),
+		Addr: *addr,
+		Handler: api.New(svc, api.Options{
+			Spec: assets.Spec(), Web: assets.Web(), Peers: peerHandler,
+			Links: mgr, Log: log,
+		}),
 		// No write timeout: event streams are long-lived by design and a
 		// deadline would sever them mid-conversation.
 		ReadHeaderTimeout: 10 * time.Second,
@@ -160,6 +205,26 @@ func housekeeping(ctx context.Context, svc *room.Service, log *slog.Logger) {
 			}
 		}
 	}
+}
+
+// clusterSecret reads the cluster key from a flag or a file. A file is the
+// better habit: a key on the command line is visible in the process list.
+func clusterSecret(inline, path string) (string, error) {
+	if inline != "" && path != "" {
+		return "", errors.New("give -cluster-key or -cluster-key-file, not both")
+	}
+	if path != "" {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return "", fmt.Errorf("cluster key file: %w", err)
+		}
+		key := strings.TrimSpace(string(raw))
+		if key == "" {
+			return "", fmt.Errorf("cluster key file %s is empty", path)
+		}
+		return key, nil
+	}
+	return strings.TrimSpace(inline), nil
 }
 
 func defaultNodeName() string {

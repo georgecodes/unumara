@@ -17,6 +17,7 @@ import (
 
 	"chatagents/internal/assets"
 	"chatagents/internal/chat"
+	"chatagents/internal/hlc"
 	"chatagents/internal/room"
 	"chatagents/internal/store"
 )
@@ -593,20 +594,27 @@ func TestEventStreamResumesFromLastEventID(t *testing.T) {
 	h.join("alice")
 	rm := h.room("lounge")
 
-	var first chat.Message
 	h.expect(http.MethodPost, "/api/rooms/"+rm.ID+"/messages",
-		map[string]string{"text": "one"}, http.StatusCreated, &first)
+		map[string]string{"text": "one"}, http.StatusCreated, nil)
 	h.expect(http.MethodPost, "/api/rooms/"+rm.ID+"/messages",
 		map[string]string{"text": "two"}, http.StatusCreated, nil)
 
-	// Resuming from the first message's cursor must not replay it.
-	header := http.Header{"Last-Event-ID": []string{first.Cursor()}}
-	body, done := h.openStream("/api/rooms/"+rm.ID+"/events", header)
+	// Read the stream once to learn the id the browser would replay.
+	body, done := h.openStream("/api/rooms/"+rm.ID+"/events", nil)
+	first := readFrames(t, body, 1)
+	done()
+	if len(first) == 0 || first[0].id == "" {
+		t.Fatalf("no resumable frame: %+v", first)
+	}
+
+	// Resuming from it must not replay it, but must deliver what followed.
+	header := http.Header{"Last-Event-ID": []string{first[0].id}}
+	body, done = h.openStream("/api/rooms/"+rm.ID+"/events", header)
 	defer done()
 
 	frames := readFrames(t, body, 2)
 	for _, f := range frames {
-		if f.event == "message" && strings.Contains(f.data, `"text":"one"`) {
+		if f.event == "message" && f.data == first[0].data {
 			t.Errorf("resuming replayed an already-seen message: %s", f.data)
 		}
 	}
@@ -621,30 +629,93 @@ func TestEventStreamResumesFromLastEventID(t *testing.T) {
 	}
 }
 
+// The reason the stream resumes by arrival rather than by stamp: a message
+// replicated from a node that was briefly unreachable has an older stamp than
+// messages already delivered, and must still reach a resuming reader.
+func TestEventStreamDeliversLateMessageAfterResume(t *testing.T) {
+	h := newHarness(t)
+	h.join("alice")
+	rm := h.room("lounge")
+
+	h.expect(http.MethodPost, "/api/rooms/"+rm.ID+"/messages",
+		map[string]string{"text": "ours"}, http.StatusCreated, nil)
+
+	// Read up to the current end of the stream.
+	body, done := h.openStream("/api/rooms/"+rm.ID+"/events", nil)
+	seen := readFrames(t, body, 2)
+	done()
+	var resumeFrom string
+	for _, f := range seen {
+		if f.id != "" {
+			resumeFrom = f.id
+		}
+	}
+	if resumeFrom == "" {
+		t.Fatal("no id to resume from")
+	}
+
+	// A peer reappears with a message stamped well before anything we hold.
+	late := chat.Message{
+		Node: "node2", Seq: 1, Room: rm.ID,
+		Stamp: hlc.Stamp{Wall: time.Now().Add(-time.Hour).UnixMilli(), Node: "node2"},
+		Kind:  chat.KindChat, Author: "bob", AuthorKind: chat.AuthorHuman,
+		Text: "sent before the netsplit healed", Mentions: []string{},
+	}
+	if _, err := h.svc.ApplyRemote(context.Background(), late, "node2"); err != nil {
+		t.Fatal(err)
+	}
+
+	body, done = h.openStream(
+		"/api/rooms/"+rm.ID+"/events?after="+resumeFrom, nil)
+	defer done()
+	frames := readFrames(t, body, 1)
+
+	var delivered bool
+	for _, f := range frames {
+		if strings.Contains(f.data, "sent before the netsplit healed") {
+			delivered = true
+		}
+	}
+	if !delivered {
+		t.Fatalf("a late message was skipped by a resuming reader: %+v", frames)
+	}
+
+	// And it sits in its proper place in the transcript, not at the end.
+	var page struct {
+		Messages []chat.Message `json:"messages"`
+	}
+	h.expect(http.MethodGet, "/api/rooms/"+rm.ID+"/messages", nil, http.StatusOK, &page)
+	if page.Messages[0].Text != "sent before the netsplit healed" {
+		t.Errorf("transcript starts with %q, want the late message sorted first by stamp",
+			page.Messages[0].Text)
+	}
+}
+
 func TestEventStreamQueryCursorAndBadCursor(t *testing.T) {
 	h := newHarness(t)
 	h.join("alice")
 	rm := h.room("lounge")
-	var m chat.Message
 	h.expect(http.MethodPost, "/api/rooms/"+rm.ID+"/messages",
-		map[string]string{"text": "one"}, http.StatusCreated, &m)
+		map[string]string{"text": "one"}, http.StatusCreated, nil)
 
-	// The after parameter is the explicit form of the same resume.
+	// A position past everything held delivers no backfill.
 	body, done := h.openStream(
-		fmt.Sprintf("/api/rooms/%s/events?after=%s", rm.ID, m.Cursor()), nil)
+		fmt.Sprintf("/api/rooms/%s/events?after=%d", rm.ID, 9999), nil)
 	frames := readFrames(t, body, 1)
 	done()
 	for _, f := range frames {
 		if f.event == "message" {
-			t.Errorf("after= replayed a seen message: %s", f.data)
+			t.Errorf("after= past the end replayed a message: %s", f.data)
 		}
 	}
 
-	resp, _ := h.do(http.MethodGet, "/api/rooms/"+rm.ID+"/events?after=garbage", nil)
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Errorf("bad cursor: status %d, want 400", resp.StatusCode)
+	for _, bad := range []string{"garbage", "-1", "1.0.abc"} {
+		resp, _ := h.do(http.MethodGet, "/api/rooms/"+rm.ID+"/events?after="+bad, nil)
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("after=%q: status %d, want 400", bad, resp.StatusCode)
+		}
 	}
-	resp, _ = h.do(http.MethodGet, "/api/rooms/nope/events", nil)
+	resp, _ := h.do(http.MethodGet, "/api/rooms/nope/events", nil)
 	if resp.StatusCode != http.StatusNotFound {
 		t.Errorf("stream for a missing room: status %d, want 404", resp.StatusCode)
 	}

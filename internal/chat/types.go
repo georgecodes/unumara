@@ -99,6 +99,11 @@ type Message struct {
 	Text       string     `json:"text"`
 	Mentions   []string   `json:"mentions"`
 	Recipient  string     `json:"recipient,omitempty"`
+	// Arrived is this replica's own insertion counter for the message. It is
+	// how a live reader resumes — a stamp cursor would skip a message that
+	// reached us late — and it is meaningless on any other node, so it is
+	// never serialised.
+	Arrived int64 `json:"-"`
 }
 
 // At is the message's wall-clock time, for display only.
