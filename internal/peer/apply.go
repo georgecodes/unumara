@@ -49,6 +49,11 @@ func applyEnvelope(ctx context.Context, mgr *Manager, env Envelope, from string)
 			return false, fmt.Errorf("template envelope carries no template")
 		}
 		return svc.ApplyTemplate(ctx, *env.Template, from)
+	case KindPrompt:
+		if env.Prompt == nil {
+			return false, fmt.Errorf("prompt envelope carries no prompt")
+		}
+		return svc.ApplyPrompt(ctx, *env.Prompt, from)
 	}
 	return false, fmt.Errorf("unknown envelope kind %q", env.Kind)
 }
@@ -80,6 +85,12 @@ func envelopeForEvent(svc *room.Service, ev room.Event) (Envelope, bool) {
 			return Envelope{}, false
 		}
 		return Envelope{Kind: KindTemplate, Template: ev.TemplateInfo}, true
+
+	case room.EventPrompt:
+		if ev.PromptInfo == nil {
+			return Envelope{}, false
+		}
+		return Envelope{Kind: KindPrompt, Prompt: ev.PromptInfo}, true
 
 	case room.EventNode:
 		if ev.NodeInfo == nil {

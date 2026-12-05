@@ -5,6 +5,12 @@ package store
 // puzzling.
 func SchemaVersion() int { return len(migrations) }
 
+// PromptsSchema is the first schema version with saved system prompts. A node
+// publishing an older one has no prompts table and silently drops the field
+// from an agent record it is asked to write, so a write that names a prompt is
+// refused for such a node rather than quietly honoured without it.
+const PromptsSchema = 8
+
 // migrations are applied in order, once each, tracked by user_version. Append
 // to this list; never edit or reorder an entry that has shipped.
 //
@@ -199,5 +205,32 @@ CREATE INDEX agent_templates_by_name ON agent_templates (name COLLATE NOCASE);
 	// to get the memory back, and wants to see from any node that it took.
 	`
 ALTER TABLE nodes ADD COLUMN loaded TEXT NOT NULL DEFAULT '[]';
+`,
+	// 8 — saved system prompts
+	//
+	// The text that tells a model how the room works was built into the
+	// binary. Wording that suits one model family confuses another, so an
+	// operator may now save their own and point agents at it by id. A prompt
+	// is a reference, not a copy: editing it changes every agent using it on
+	// their next turn, which is the point of keeping it in one place.
+	//
+	// Any node writes one and copies settle last-writer-wins on the stamp,
+	// as templates do; deletion is a tombstone for the same reason. Agents
+	// and templates gain a column naming the prompt they use, empty for the
+	// built-in, so an older build that lacks the column still takes the
+	// record and simply runs the agent on the built-in text.
+	`
+CREATE TABLE prompts (
+	prompt_id  TEXT PRIMARY KEY,
+	name       TEXT NOT NULL,
+	text       TEXT NOT NULL DEFAULT '',
+	deleted    INTEGER NOT NULL DEFAULT 0,
+	created_by TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL,
+	updated    TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX prompts_by_name ON prompts (name COLLATE NOCASE);
+ALTER TABLE agents ADD COLUMN prompt TEXT NOT NULL DEFAULT '';
+ALTER TABLE agent_templates ADD COLUMN prompt TEXT NOT NULL DEFAULT '';
 `,
 }

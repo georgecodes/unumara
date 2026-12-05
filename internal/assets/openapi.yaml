@@ -71,6 +71,8 @@ tags:
     description: Configuring the LLM participants
   - name: templates
     description: Saved agent descriptions, to rebuild or reuse an agent from
+  - name: prompts
+    description: Saved system prompts, offered in place of the built-in one
 
 paths:
   /api/session:
@@ -971,6 +973,153 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
 
+  /api/prompts:
+    get:
+      tags: [prompts]
+      summary: Every saved system prompt, and the built-in one
+      description: |
+        A system prompt is the text that tells a model how the room works and
+        how to respond. The binary carries one; an operator may save others
+        and point agents at them by id. Prompts are replicated like templates,
+        so one saved on any node is usable from every node.
+
+        The response also carries the built-in prompt's text and the
+        placeholders a prompt may use, so a client can offer the built-in
+        text as the starting point for a new one.
+      security: []
+      responses:
+        '200':
+          description: The prompts, by name, with the built-in text.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [prompts, default, placeholders]
+                properties:
+                  prompts:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Prompt'
+                  default:
+                    type: string
+                    description: The built-in system prompt, written in the same placeholders.
+                  placeholders:
+                    type: array
+                    items:
+                      type: string
+                    description: |
+                      The placeholder names a prompt may use, written as
+                      `{{name}}` in the text: `name`, `here`, `max_chars`,
+                      `pass`, `mode`, `actions` and `persona`.
+    post:
+      tags: [prompts]
+      summary: Save a system prompt
+      description: |
+        Written by whichever node serves the request — a prompt describes no
+        hardware, so there is no home node to forward to. Copies settle
+        last-writer-wins on the record's stamp.
+
+        The text may use placeholders, filled in for each agent and each turn:
+        `{{name}}` the agent's name, `{{here}}` who else is present,
+        `{{max_chars}}` the message limit, `{{pass}}` the token that means
+        "say nothing", `{{mode}}` the agent's stance on silence, `{{actions}}`
+        how actions work and `{{persona}}` the agent's personality text. The
+        actions and persona sections are appended when their placeholders are
+        left out, so a prompt that forgets them still produces a working agent.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PromptSpec'
+      responses:
+        '201':
+          description: The prompt as saved.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Prompt'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: A prompt of that name already exists on this node.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/prompts/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Prompt id.
+        schema:
+          type: string
+    patch:
+      tags: [prompts]
+      summary: Change a prompt
+      description: |
+        Omitted fields are left alone. Agents naming the prompt read it afresh
+        each turn, so the change reaches them at their next turn, on whichever
+        node runs them, once the record has replicated there.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PromptSpec'
+      responses:
+        '200':
+          description: The prompt as it now stands.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Prompt'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: No such prompt.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: The new name is taken.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: That prompt has been deleted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    delete:
+      tags: [prompts]
+      summary: Delete a prompt
+      description: |
+        The record becomes a tombstone. Agents still naming it are left as
+        they are: each falls back to the built-in prompt and reports that in
+        its status until it is pointed elsewhere. Deleting twice is not an
+        error.
+      responses:
+        '204':
+          description: Deleted.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: No such prompt.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
   /api/openapi.yaml:
     get:
       tags: [cluster]
@@ -1397,7 +1546,13 @@ components:
         persona:
           type: string
           maxLength: 8000
-          description: Personality text, appended to the built-in system prompt.
+          description: Personality text, appended to the system prompt.
+        prompt:
+          type: string
+          description: |
+            Id of a saved system prompt to run on, or the empty string for the
+            built-in one. Must name a live prompt. Omitted on an update, the
+            agent keeps whatever it had.
         mode:
           $ref: '#/components/schemas/AgentMode'
         enabled:
@@ -1409,8 +1564,8 @@ components:
           type: string
           description: |
             Id of a saved template to start from. Create only. Fields given
-            here win; anything omitted — name, model, persona, mode, params —
-            is taken from the template. Resolved on the node serving the
+            here win; anything omitted — name, model, persona, prompt, mode,
+            params — is taken from the template. Resolved on the node serving the
             request before the spec is forwarded anywhere.
 
     TemplateSpec:
@@ -1425,6 +1580,9 @@ components:
         persona:
           type: string
           maxLength: 8000
+        prompt:
+          type: string
+          description: Id of a saved system prompt, or empty for the built-in one. Must name a live prompt.
         mode:
           $ref: '#/components/schemas/AgentMode'
         params:
@@ -1446,6 +1604,9 @@ components:
           type: string
         persona:
           type: string
+        prompt:
+          type: string
+          description: Id of the saved system prompt agents built from it run on; absent for the built-in.
         mode:
           $ref: '#/components/schemas/AgentMode'
         params:
@@ -1456,6 +1617,44 @@ components:
         created_by:
           type: string
           description: The node the template was first saved on.
+        created_at:
+          type: string
+          format: date-time
+        updated:
+          $ref: '#/components/schemas/Stamp'
+
+    PromptSpec:
+      type: object
+      description: A requested prompt. Omitted fields are left alone on an update; a create needs both.
+      properties:
+        name:
+          type: string
+          maxLength: 64
+          description: One line, a label only. Unique among this node's live prompts, case ignored.
+        text:
+          type: string
+          maxLength: 16000
+          description: The system prompt, with placeholders. Must not be blank.
+
+    Prompt:
+      type: object
+      description: |
+        A saved system prompt. Any node may write one; copies settle
+        last-writer-wins on `updated`, as templates do.
+      required: [id, name, text, created_by, created_at, updated]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        text:
+          type: string
+        deleted:
+          type: boolean
+          description: A tombstone, kept so a peer cannot resurrect the prompt.
+        created_by:
+          type: string
+          description: The node the prompt was first saved on.
         created_at:
           type: string
           format: date-time
@@ -1479,6 +1678,9 @@ components:
           type: string
         persona:
           type: string
+        prompt:
+          type: string
+          description: Id of the saved system prompt the agent runs on; absent for the built-in.
         mode:
           $ref: '#/components/schemas/AgentMode'
         enabled:

@@ -127,6 +127,36 @@ Templates are replicated like rooms rather than like agents. They describe no
 hardware, so any node may write one and the latest edit wins everywhere;
 deletion is a tombstone, as an agent's is.
 
+### System prompts
+
+Besides its personality, every agent is given a system prompt: how the room
+works, how messages are shown, how to address people, when to stay silent.
+The binary carries one that suits most models, but wording that one model
+family follows another ignores, so you can write your own. **System prompts**
+in the Agents panel lists the saved ones; **New prompt** opens an editor filled
+with the built-in text, so the usual change is a tweak rather than a blank page.
+An agent's form has a **System prompt** picker, and a template remembers the
+choice.
+
+A prompt is a reference, not a copy. An agent reads it afresh every turn, so
+editing a prompt changes every agent using it at their next turn, on whichever
+machine runs them, without restarting anything. The text may use placeholders,
+filled in for each agent and each turn: `{{name}}`, `{{here}}` (who else is
+present), `{{max_chars}}`, `{{pass}}` (the token that means "say nothing"),
+`{{mode}}` (the agent's stance on silence), `{{actions}}` and `{{persona}}`. The
+actions and persona sections are appended if their placeholders are left out,
+because the actions are enforced in code whatever the prompt says, and the
+personality is the one thing written for that particular agent. Deleting a
+prompt leaves the agents that named it running on the built-in text, and each
+says so in its status until it is pointed elsewhere.
+
+Prompts replicate like templates: any node writes one, the latest edit wins
+everywhere, and deletion is a tombstone. A node still running a build from
+before saved prompts ignores them, so pointing an agent homed there at one is
+refused rather than quietly honoured without it; update that machine first.
+`-debug-prompts` logs the rendered result, which is the quickest way to see
+what a model is actually given.
+
 ### How an agent behaves
 
 * It is given the room's recent history and the list of who is present, and
@@ -410,6 +440,8 @@ In short — all JSON, errors are `{"error": "..."}`:
 | `PATCH`/`DELETE /api/agents/{id}` | Reconfigure or remove one |
 | `GET`/`POST /api/templates` | List and save agent templates; `POST /api/agents` takes a `template` to start from |
 | `PATCH`/`DELETE /api/templates/{id}` | Change or remove one |
+| `GET`/`POST /api/prompts` | List saved system prompts, with the built-in text to start from; save one. Agents and templates take a `prompt` id |
+| `PATCH`/`DELETE /api/prompts/{id}` | Change or remove one; agents using it see the change at their next turn |
 
 Reads are open; writes need a token. There are no accounts — a token asserts a
 display name and nothing more, which suits a tool run on machines you own.

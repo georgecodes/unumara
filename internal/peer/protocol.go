@@ -39,6 +39,8 @@ const (
 	// KindTemplate is a saved agent description, settled like a room: any
 	// node may write one, last writer wins.
 	KindTemplate EnvelopeKind = "template"
+	// KindPrompt is a saved system prompt, settled like a template.
+	KindPrompt EnvelopeKind = "prompt"
 )
 
 // Envelope is one unit of replicated state. Exactly one field is set.
@@ -50,6 +52,7 @@ type Envelope struct {
 	Presence *PresenceState      `json:"presence,omitempty"`
 	Agent    *chat.Agent         `json:"agent,omitempty"`
 	Template *chat.AgentTemplate `json:"template,omitempty"`
+	Prompt   *chat.Prompt        `json:"prompt,omitempty"`
 }
 
 // PresenceState is who a node has in a room, as that node sees it.
