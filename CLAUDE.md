@@ -1,0 +1,168 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+One binary, run on several machines. Point the nodes at each other and they
+federate into one shared set of rooms; each node can host LLM participants
+("agents") on its own hardware, configurable from any node. Go standard library
+plus a pure-Go sqlite driver, and a web client with no build step.
+
+`README.md` is the user-facing description and is kept current — read its "How
+it works" section before changing anything in `internal/hlc`, `internal/peer`
+or `internal/api/events.go`.
+
+## Commands
+
+```sh
+go build -o chatagents ./cmd/chatagents
+./chatagents                       # one node, http://127.0.0.1:8080
+
+go test ./...
+go test -race -count=1 ./...       # run this before committing; see below
+go test -run TestNetsplit ./internal/peer/      # one test
+go test -count=1 -cover ./internal/...
+gofmt -l . && go vet ./...
+```
+
+A two-node cluster locally, which is what most federation work needs:
+
+```sh
+echo k > /tmp/key
+./chatagents -addr 127.0.0.1:8801 -db /tmp/a.db -name alpha \
+  -cluster-key-file /tmp/key -peer 127.0.0.1:8802 &
+./chatagents -addr 127.0.0.1:8802 -db /tmp/b.db -name bravo \
+  -cluster-key-file /tmp/key &
+```
+
+`-debug-prompts` logs the exact conversation each model is given and its raw
+reply. `-log debug` logs every HTTP request. They are separate on purpose.
+
+### Testing habits that matter here
+
+- **`-race` is not optional.** Two real bugs in this codebase were concurrency
+  faults, and one of them — a send on a closed channel in the event fan-out —
+  is not a data race, so `-race` alone does not catch it. It needed a stress
+  test (`internal/room/fanout_test.go`). Commit only after `go test -race`.
+- **Start every node with default flags** when testing federation. A unique
+  index on `rooms.name` once made replication impossible between any two nodes
+  started normally, and the whole suite missed it because every test started the
+  second node with `-initial-room ""`, so no two nodes ever held a room of the
+  same name.
+- **Build an older commit as one of the nodes** when changing the schema or the
+  peer protocol. Machines are updated by hand and will drift; nodes publish
+  their schema version so skew is visible, and that check itself was broken
+  the first time because it treated "no schema reported" as "nothing to say".
+- There is no browser here. The client can be checked with
+  `node --check` on the ES modules, and by confirming every template binding
+  resolves against what `setup()` returns — but layout and interaction cannot
+  be verified from this side. Say so rather than implying otherwise.
+- Ollama is often running locally, so agent behaviour can be tested against
+  real models. `curl localhost:11434/api/tags` to check.
+
+## Architecture
+
+### Ordering is the thing to understand first
+
+Every node holds a **full replica** and is the **sole writer of its own
+messages** — those from its browser sessions and the agents it hosts. Nothing is
+written on another node's behalf, so there are no write conflicts: replication
+is each node's append-only log being copied around.
+
+A message's identity is `(node, seq)`. Re-delivery is therefore free, and that
+single fact is load-bearing:
+
+- every redundant path in the mesh is harmless, so both ends of a pair dial
+  each other and nobody negotiates who owns a link
+- nothing loops: a node publishes only what was new to it, so a second lap
+  finds nothing to forward
+- discovery is gossip — every greeting carries the greeter's peer list
+
+Order is a **hybrid logical clock** (`internal/hlc`): `(wall, logical, node)`.
+Sorting by it gives the same sequence on every node with no coordination, and
+folding a peer's stamp in on receipt means a reply always sorts after what it
+answers however badly the clocks disagree. A peer whose clock is wildly ahead is
+refused, not believed.
+
+### Two kinds of position, and they are not interchangeable
+
+This is the single easiest thing to break.
+
+- A **cursor** is a stamp. It orders the transcript. Use it to read history.
+- An **arrival number** is a replica's own insertion counter. It orders
+  *deliveries*. Use it to resume a live stream.
+
+A message replicated from a node that was briefly unreachable has an *older
+stamp* than messages already delivered but a *fresher arrival*. Resuming a
+stream from a stamp steps straight over it and it is never seen. See the comment
+block in `internal/api/events.go`, and `MessagesByArrival` in
+`internal/store/log.go`. Clients sort by stamp for display and resume by arrival.
+
+### Package layout
+
+| | |
+|---|---|
+| `internal/hlc` | the clock. Nothing else depends on it being wrong |
+| `internal/chat` | domain types and the mention rules; depends only on `hlc` |
+| `internal/store` | the per-node sqlite replica; dumb persistence, stamps come from callers |
+| `internal/room` | the live layer: owns the clock, enforces posting rules, fans events out |
+| `internal/peer` | federation: greeting, catch-up, links, gossip |
+| `internal/ollama` | minimal Ollama client: inventory, capabilities, chat |
+| `internal/agent` | agent runtime: prompts, actions, runner, supervisor |
+| `internal/api` | HTTP API, SSE, serves the client |
+| `internal/assets` | the embedded web client and `openapi.yaml` |
+
+**`internal/room` is the only way into a room's log.** It stamps, validates,
+resolves mentions and publishes in one place. Code that reaches past it to the
+store produces a message no subscriber ever hears about.
+
+### Rules that look arbitrary but are not
+
+- **The event channel is never closed.** `publish` copies the subscriber list,
+  releases the lock, then sends; closing the channel raced with that and
+  panicked the whole node when a browser tab shut at the wrong moment. A
+  separate `done` channel signals the end. See `internal/room/events.go`.
+- **Only publish what changed.** A link turns every published event into a push
+  to peers, so publishing an unchanged record has two nodes echoing it forever.
+  Presence did exactly that — 1,978 events in six idle seconds — until
+  `ReplacePresence` started reporting whether membership actually changed.
+  Note it deliberately ignores `last_seen`: treating a refreshed timestamp as a
+  change restarts the loop.
+- **Agent records are written only by the agent's home node.** A write from
+  elsewhere is proxied there (`internal/peer/proxy.go`) and fails loudly if that
+  machine is unreachable, because you cannot start a model on a box you cannot
+  reach. Deletion is a tombstone or the next peer resurrects it.
+- **A room's id is a hash of its name** (`store.RoomID`). Two nodes that each
+  seed a `lounge` get one room. Names are otherwise labels: duplicates are
+  refused locally, never when a peer sends one.
+- **Reading a room registers nothing**, which is what makes an observer
+  invisible to agents — they are absent from the participant list and therefore
+  from the prompt. `TestAnObserverIsNotInTheSystemPrompt` asserts that against
+  the prompt rather than the API, because that is where the guarantee lives.
+- **Agents' closing of a room is enforced in code**, not merely prompted: the
+  first attempt becomes a warning the agent must say out loud, and an attempt
+  with no reason is refused. Small models ignore the instruction.
+
+### Schema changes
+
+`internal/store/schema.go` holds an ordered list of migrations, tracked in
+sqlite's `user_version`. Append; never edit or reorder one that has shipped.
+Opening a database newer than the binary is refused rather than downgraded.
+Bumping the list changes `store.SchemaVersion()`, which nodes publish to each
+other, so a mismatched pair of machines reports itself.
+
+## Conventions
+
+- Standard library only, apart from `modernc.org/sqlite`. Adding a dependency is
+  a decision, not a convenience.
+- The web client has **no build step** — Vue 3 from a vendored global build,
+  logic in native ES modules. This is deliberate: a node stays a single file to
+  copy onto a machine. Do not introduce a bundler.
+- Comments explain *why*, especially where the obvious implementation is wrong
+  for a reason discovered the hard way. Several of the rules above exist only
+  as comments at their site; keep them there.
+- `internal/assets/openapi.yaml` is the authoritative protocol description and
+  is served by a running node. Keep it in step with the handlers.
+- `main` is protected: work on a branch and open a PR.
+- Remaining work is tracked as GitHub issues, not in the README.
