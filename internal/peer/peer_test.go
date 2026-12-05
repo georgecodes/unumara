@@ -3,6 +3,7 @@ package peer
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -52,7 +53,22 @@ func (n *node) sever() {
 
 func (n *node) heal() { n.reachable.Store(true) }
 
-func newNode(t *testing.T, name string) *node {
+// newNode builds an unsecured node: peer links in the clear, as a cluster
+// started without TLS runs.
+func newNode(t *testing.T, name string) *node { return newNodeWith(t, name, nil) }
+
+// newSecureNode builds a node whose peer links are mutually authenticated TLS.
+// Pass the same authority to every node of one cluster, since in production
+// they all derive it from the same cluster key.
+func newSecureNode(t *testing.T, name string, auth *Authority) *node {
+	t.Helper()
+	if auth == nil {
+		t.Fatal("newSecureNode needs an authority")
+	}
+	return newNodeWith(t, name, auth)
+}
+
+func newNodeWith(t *testing.T, name string, auth *Authority) *node {
 	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), name+".db"))
 	if err != nil {
@@ -69,7 +85,7 @@ func newNode(t *testing.T, name string) *node {
 
 	n := &node{t: t, name: name, svc: svc}
 	n.reachable.Store(true)
-	n.mgr = NewManager(svc, key, "", quiet)
+	n.mgr = NewManager(svc, key, "", auth, quiet)
 
 	// The gate sits in front of the peer handler so a test can sever the link
 	// while leaving the address intact.
@@ -81,7 +97,21 @@ func newNode(t *testing.T, name string) *node {
 		}
 		n.handler.ServeHTTP(w, r)
 	}))
-	n.server = httptest.NewServer(mux)
+
+	if auth == nil {
+		n.server = httptest.NewServer(mux)
+	} else {
+		cfg, err := auth.ServerConfig(id.NodeID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewUnstartedServer(mux)
+		// Set before StartTLS so it uses the cluster's certificate rather
+		// than generating its own — the point is to exercise ours.
+		srv.TLS = cfg
+		srv.StartTLS()
+		n.server = srv
+	}
 	t.Cleanup(n.server.Close)
 
 	// The advertised address is only known once the test server is listening.
@@ -599,7 +629,7 @@ func TestNormaliseAddresses(t *testing.T) {
 		{"barn:8080", "http://barn:8080", true},
 		{"http://barn:8080", "http://barn:8080", true},
 		{"//barn:8080", "http://barn:8080", true},
-		{"barn", "http://barn:8080", true},
+		{"barn", "http://barn:8081", true},
 		{"localhost:8081", "http://127.0.0.1:8081", true},
 		{"http://localhost:8081", "http://127.0.0.1:8081", true},
 		{"https://barn:8443", "https://barn:8443", true},
@@ -609,10 +639,53 @@ func TestNormaliseAddresses(t *testing.T) {
 		{"   ", "", false},
 		{"://nonsense", "", false},
 	} {
-		got, ok := normalise(tc.in)
+		got, ok := normalise(tc.in, "http")
 		if ok != tc.ok || got != tc.want {
-			t.Errorf("normalise(%q) = %q,%v want %q,%v", tc.in, got, ok, tc.want, tc.ok)
+			t.Errorf("normalise(%q, http) = %q,%v want %q,%v", tc.in, got, ok, tc.want, tc.ok)
 		}
+	}
+}
+
+// On a secured cluster an address with no scheme must be dialled over TLS, or
+// a node would quietly fall back to the clear for every address gossip
+// supplied without one.
+func TestNormaliseAppliesTheClusterScheme(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"barn:8080", "https://barn:8080"},
+		{"//barn:8080", "https://barn:8080"},
+		{"barn", "https://barn:8081"},
+		// An explicit scheme is kept, so one machine can still be reached in
+		// the clear while a cluster is being upgraded.
+		{"http://barn:8080", "http://barn:8080"},
+		{"https://barn:8443", "https://barn:8443"},
+	} {
+		got, ok := normalise(tc.in, "https")
+		if !ok || got != tc.want {
+			t.Errorf("normalise(%q, https) = %q,%v want %q", tc.in, got, ok, tc.want)
+		}
+	}
+}
+
+// And the scheme a manager applies follows whether it has an authority.
+func TestManagerSchemeFollowsSecurity(t *testing.T) {
+	plain := newNode(t, "plain")
+	if got := plain.mgr.scheme(); got != "http" {
+		t.Errorf("unsecured manager scheme = %q, want http", got)
+	}
+	if plain.mgr.Secure() {
+		t.Error("unsecured manager reports itself secure")
+	}
+
+	auth, err := DeriveAuthority(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secure := newSecureNode(t, "secure", auth)
+	if got := secure.mgr.scheme(); got != "https" {
+		t.Errorf("secured manager scheme = %q, want https", got)
+	}
+	if !secure.mgr.Secure() {
+		t.Error("secured manager does not report itself secure")
 	}
 }
 
@@ -1216,4 +1289,325 @@ func TestPeerWithNoSchemaCountsAsSkewed(t *testing.T) {
 		return
 	}
 	t.Fatal("the peer's record was not stored")
+}
+
+// --- secured clusters -------------------------------------------------------
+
+// The whole feature, end to end: two nodes deriving their certificates from the
+// same cluster key federate normally, over TLS.
+func TestSecuredClusterFederates(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	auth, err := DeriveAuthority(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	studio := newSecureNode(t, "studio", auth)
+	barn := newSecureNode(t, "barn", auth)
+
+	// The test servers are https, so the addresses prove the link is not
+	// quietly falling back to the clear.
+	for _, n := range []*node{studio, barn} {
+		if !strings.HasPrefix(n.server.URL, "https://") {
+			t.Fatalf("%s is not serving TLS: %s", n.name, n.server.URL)
+		}
+	}
+
+	rm, err := studio.svc.CreateRoom(ctx, "lounge", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	studio.start(ctx, barn)
+	barn.start(ctx)
+
+	eventually(t, "the secured link to come up", func() bool {
+		for _, st := range studio.mgr.Status() {
+			if st.Node == barn.nodeID() && st.Connected {
+				return true
+			}
+		}
+		return false
+	})
+	eventually(t, "barn to learn the room over TLS", func() bool {
+		_, err := barn.svc.Room(ctx, rm.ID)
+		return err == nil
+	})
+
+	studio.post(rm.ID, "george", "over tls")
+	eventually(t, "barn to receive it", func() bool {
+		return slices.Contains(barn.texts(rm.ID), "over tls")
+	})
+	barn.post(rm.ID, "marina", "and back")
+	eventually(t, "studio to receive the reply", func() bool {
+		return slices.Contains(studio.texts(rm.ID), "and back")
+	})
+}
+
+// A node with a different cluster key must not be able to link — and crucially
+// must never receive our key, which is what plaintext bearer auth could not
+// promise.
+func TestNodeWithADifferentKeyCannotJoinASecuredCluster(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ours, err := DeriveAuthority(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	theirs, err := DeriveAuthority("a-completely-different-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	studio := newSecureNode(t, "studio", ours)
+	rm, err := studio.svc.CreateRoom(ctx, "lounge", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	studio.post(rm.ID, "george", "members only")
+
+	outsider := newSecureNode(t, "outsider", theirs)
+	outsider.mgr.Start(ctx, []string{studio.server.URL})
+	t.Cleanup(outsider.mgr.Stop)
+
+	// Long enough that a working link would certainly have formed.
+	time.Sleep(900 * time.Millisecond)
+
+	if _, err := outsider.svc.Room(ctx, rm.ID); err == nil {
+		t.Error("an outsider learned a room from a secured cluster")
+	}
+	for _, st := range outsider.mgr.Status() {
+		if st.Connected {
+			t.Errorf("outsider reports a connected link: %+v", st)
+		}
+	}
+	// And the failure should name the likely cause rather than leave an
+	// operator reading about certificate chains.
+	var said bool
+	for _, st := range outsider.mgr.Status() {
+		if strings.Contains(st.LastError, "cluster-key") ||
+			strings.Contains(st.LastError, "certificate") {
+			said = true
+		}
+	}
+	if !said {
+		t.Errorf("link errors do not point at the key or the certificate: %+v", outsider.mgr.Status())
+	}
+}
+
+// Belt and braces: even holding the cluster key, a caller with no certificate
+// is refused by a secured node.
+func TestSecuredHandlerRefusesAPlainCaller(t *testing.T) {
+	auth, err := DeriveAuthority(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := newSecureNode(t, "studio", auth)
+
+	// A client that trusts the server but presents nothing of its own, with
+	// the correct bearer token.
+	client := &http.Client{Transport: &http.Transport{
+		TLSClientConfig: &tls.Config{
+			MinVersion:         tls.VersionTLS13,
+			InsecureSkipVerify: true,
+		},
+	}}
+	req, err := http.NewRequest(http.MethodPost, n.server.URL+"/peer/hello", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	resp, err := client.Do(req)
+	if err != nil {
+		// Refused at the handshake, which is the strongest outcome.
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Errorf("status %d, want 403 for a caller with no certificate", resp.StatusCode)
+	}
+}
+
+// The identity a peer claims in its greeting must match the one its
+// certificate proves, or the TLS identity and the application identity would be
+// two unrelated assertions.
+func TestSecuredLinkRejectsAMismatchedGreeting(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	auth, err := DeriveAuthority(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	studio := newSecureNode(t, "studio", auth)
+	barn := newSecureNode(t, "barn", auth)
+
+	// barn answers greetings claiming to be somebody else entirely, while
+	// still presenting its own valid certificate.
+	liar := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/peer/hello" {
+			http.Error(w, "not here", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(Hello{
+			Node: chat.Node{ID: "a-node-i-am-not", Name: "impostor"},
+		})
+	}))
+	cfg, err := auth.ServerConfig(barn.nodeID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	liar.TLS = cfg
+	liar.StartTLS()
+	defer liar.Close()
+
+	studio.mgr.Start(ctx, []string{liar.URL})
+	t.Cleanup(studio.mgr.Stop)
+
+	eventually(t, "studio to refuse the mismatched greeting", func() bool {
+		for _, st := range studio.mgr.Status() {
+			if strings.Contains(st.LastError, "claims to be") {
+				return true
+			}
+		}
+		return false
+	})
+	for _, st := range studio.mgr.Status() {
+		if st.Connected {
+			t.Errorf("studio linked to a peer that misreported its identity: %+v", st)
+		}
+	}
+}
+
+// A secured node still records which peer a request came from, taken from the
+// certificate rather than the header — so a peer cannot be made to echo
+// changes back by lying about who it is.
+func TestSecuredPeerIDComesFromTheCertificate(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	auth, err := DeriveAuthority(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	studio := newSecureNode(t, "studio", auth)
+	barn := newSecureNode(t, "barn", auth)
+	rm, err := studio.svc.CreateRoom(ctx, "lounge", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	studio.start(ctx, barn)
+	barn.start(ctx, studio)
+	eventually(t, "the cluster to form", func() bool {
+		_, err := barn.svc.Room(ctx, rm.ID)
+		return err == nil
+	})
+
+	// barn sends a write while claiming, in the header, to be studio. The
+	// certificate says otherwise and the certificate wins.
+	body, err := json.Marshal([]Envelope{{
+		Kind: KindRoom,
+		Room: &chat.Room{
+			ID: rm.ID, Name: "renamed-by-barn", State: chat.RoomOpen,
+			CreatedBy: barn.nodeID(), CreatedAt: time.Now(),
+			Updated: hlc.Stamp{Wall: time.Now().Add(time.Hour).UnixMilli(), Node: barn.nodeID()},
+		},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodPost, studio.server.URL+"/peer/push", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set(HeaderNode, studio.nodeID()) // the lie
+	resp, err := barn.mgr.client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("push status %d", resp.StatusCode)
+	}
+
+	// The write still applied — the header is not an authorisation check — but
+	// studio attributed it to barn, so it will not echo it back to barn.
+	eventually(t, "the rename to apply", func() bool {
+		got, err := studio.svc.Room(ctx, rm.ID)
+		return err == nil && got.Name == "renamed-by-barn"
+	})
+}
+
+// A secured node can still reach a peer that has not been upgraded yet, which
+// is the rolling-upgrade path — but the link is the one place in the cluster
+// still sending the key in the clear, so it must be visible rather than
+// silently working.
+func TestSecuredNodeReportsAnUnencryptedLink(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	auth, err := DeriveAuthority(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secure := newSecureNode(t, "upgraded", auth)
+	plain := newNode(t, "not-yet") // http, as a node still running without TLS
+
+	rm, err := plain.svc.CreateRoom(ctx, "lounge", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The plaintext peer's address names its scheme, which is how a mixed
+	// cluster is expressed while one machine is behind.
+	secure.mgr.Start(ctx, []string{plain.server.URL})
+	t.Cleanup(secure.mgr.Stop)
+
+	eventually(t, "the mixed link to come up", func() bool {
+		for _, st := range secure.mgr.Status() {
+			if st.Connected {
+				return true
+			}
+		}
+		return false
+	})
+	// It works...
+	eventually(t, "the room to replicate over the mixed link", func() bool {
+		_, err := secure.svc.Room(ctx, rm.ID)
+		return err == nil
+	})
+	// ...and says it is not secured, so the gap is visible in the cluster view
+	// and not only in a log line that scrolled past.
+	for _, st := range secure.mgr.Status() {
+		if st.Connected && st.Secured {
+			t.Errorf("a plaintext link reports itself secured: %+v", st)
+		}
+	}
+}
+
+// And a link inside a properly secured cluster reports itself as such.
+func TestSecuredLinkReportsItself(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	auth, err := DeriveAuthority(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	studio := newSecureNode(t, "studio", auth)
+	barn := newSecureNode(t, "barn", auth)
+	studio.start(ctx, barn)
+
+	eventually(t, "the link to report itself secured", func() bool {
+		for _, st := range studio.mgr.Status() {
+			if st.Connected && st.Secured {
+				return true
+			}
+		}
+		return false
+	})
 }

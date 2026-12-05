@@ -41,7 +41,6 @@ type Server struct {
 	spec   []byte
 	web    fs.FS
 	mux    *http.ServeMux
-	peers  http.Handler      // mounted at /peer/, nil when running standalone
 	links  *peer.Manager     // link health and agent write routing
 	agents *agent.Supervisor // live agent state, nil when this node hosts none
 }
@@ -52,8 +51,6 @@ type Options struct {
 	Spec []byte
 	// Web is the static web client, served at /.
 	Web fs.FS
-	// Peers handles the node-to-node protocol under /peer/.
-	Peers http.Handler
 	// Links reports peer link health and routes agent writes to their home
 	// node. Optional: a standalone node has none.
 	Links *peer.Manager
@@ -70,7 +67,7 @@ func New(svc *room.Service, opts Options) *Server {
 		log = slog.Default()
 	}
 	s := &Server{svc: svc, log: log, spec: opts.Spec, web: opts.Web,
-		peers: opts.Peers, links: opts.Links, agents: opts.Agents}
+		links: opts.Links, agents: opts.Agents}
 	s.mux = http.NewServeMux()
 
 	s.mux.HandleFunc("POST /api/session", s.handleCreateSession)
@@ -96,9 +93,6 @@ func New(svc *room.Service, opts Options) *Server {
 	s.mux.HandleFunc("GET /api/openapi.yaml", s.handleSpec)
 	s.mux.HandleFunc("/api/", s.handleAPIFallback)
 
-	if s.peers != nil {
-		s.mux.Handle("/peer/", s.peers)
-	}
 	if s.web != nil {
 		s.mux.Handle("/", http.FileServerFS(s.web))
 	}

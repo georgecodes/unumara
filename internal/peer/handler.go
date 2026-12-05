@@ -3,6 +3,7 @@ package peer
 import (
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -34,11 +35,15 @@ type Handler struct {
 	// key is the shared cluster secret. Every node in a cluster has the same
 	// one, and it is the only thing standing between a room and anyone who can
 	// reach the port.
-	key   string
-	addr  string
-	log   *slog.Logger
-	peers *Manager
-	mux   *http.ServeMux
+	key  string
+	addr string
+	log  *slog.Logger
+	// secure requires every caller to present a certificate issued by the
+	// cluster CA, which is what makes the key unreplayable: a party without
+	// it cannot complete a handshake, so it never sees the key at all.
+	secure bool
+	peers  *Manager
+	mux    *http.ServeMux
 }
 
 // NewHandler returns the peer-facing HTTP handler. addr is how this node
@@ -47,7 +52,10 @@ func NewHandler(svc *room.Service, mgr *Manager, key, addr string, log *slog.Log
 	if log == nil {
 		log = slog.Default()
 	}
-	h := &Handler{svc: svc, key: key, addr: addr, log: log, peers: mgr, mux: http.NewServeMux()}
+	h := &Handler{
+		svc: svc, key: key, addr: addr, log: log,
+		secure: mgr.Secure(), peers: mgr, mux: http.NewServeMux(),
+	}
 	h.mux.HandleFunc("POST /peer/hello", h.handleHello)
 	h.mux.HandleFunc("POST /peer/sync", h.handleSync)
 	h.mux.HandleFunc("POST /peer/push", h.handlePush)
@@ -60,7 +68,20 @@ func NewHandler(svc *room.Service, mgr *Manager, key, addr string, log *slog.Log
 }
 
 // ServeHTTP authenticates every peer request before dispatching it.
+//
+// Two checks, and they are not redundant. The certificate proves the caller
+// holds the cluster key without the key being sent, and tells us which node it
+// is. The bearer token is still required so that a cluster running in the clear
+// is no weaker than it was.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if h.secure {
+		if _, err := certifiedCaller(r); err != nil {
+			h.log.Warn("peer request without a verified certificate",
+				"path", r.URL.Path, "from", r.RemoteAddr, "err", err)
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+	}
 	if !h.authorised(r) {
 		h.log.Warn("peer request rejected", "path", r.URL.Path, "from", r.RemoteAddr)
 		// Deliberately unhelpful: a caller without the key learns only that
@@ -69,6 +90,22 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.mux.ServeHTTP(w, r)
+}
+
+// certifiedCaller returns the node id the caller's verified client
+// certificate asserts.
+func certifiedCaller(r *http.Request) (string, error) {
+	if r.TLS == nil {
+		return "", errors.New("connection is not secured")
+	}
+	// VerifiedChains rather than PeerCertificates: the former is only
+	// populated once the chain has been checked against the cluster CA, so
+	// reading it means the identity has been proved rather than merely
+	// offered.
+	if len(r.TLS.VerifiedChains) == 0 || len(r.TLS.VerifiedChains[0]) == 0 {
+		return "", ErrNoPeerCert
+	}
+	return NodeIDFromCert(r.TLS.VerifiedChains[0][0])
 }
 
 // authorised compares the presented secret in constant time, so a wrong key
@@ -330,10 +367,16 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// peerID reads the caller's node id from the request. It is advisory — the
-// cluster key is what authenticates — and is used only to avoid echoing a
-// peer's own changes back to it.
+// peerID reads the caller's node id.
+//
+// A verified certificate is preferred, because that id was proved rather than
+// asserted. The header is the fallback for an unsecured cluster, where it is
+// advisory: it only decides which changes not to echo straight back, so a
+// caller lying about it wastes its own bandwidth and nothing else.
 func peerID(r *http.Request) string {
+	if id, err := certifiedCaller(r); err == nil && id != "" {
+		return id
+	}
 	if id := r.Header.Get(HeaderNode); id != "" {
 		return id
 	}

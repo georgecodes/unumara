@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -63,9 +64,12 @@ func run() error {
 		debugPrompts = flag.Bool("debug-prompts", false,
 			"log the exact conversation given to each model and its raw reply; writes room transcripts to the log")
 
-		advertise  = flag.String("advertise", "", "address other nodes should reach this one on (default: -addr)")
+		peerAddr   = flag.String("peer-addr", "", "address to serve the peer protocol on (default: -addr with the port one higher)")
+		advertise  = flag.String("advertise", "", "address other nodes should reach this node's peer protocol on (default: -peer-addr)")
 		clusterKey = flag.String("cluster-key", "", "shared secret authenticating peer links; every node in a cluster needs the same one")
 		keyFile    = flag.String("cluster-key-file", "", "read the cluster key from this file instead")
+		insecure   = flag.Bool("peer-insecure", false,
+			"run peer links in the clear instead of deriving TLS from the cluster key; the key then travels in plaintext and is replayable")
 	)
 	var peers peerList
 	flag.Var(&peers, "peer", "address of a peer node, e.g. barn:8080 (repeatable, or comma-separated)")
@@ -101,14 +105,40 @@ func run() error {
 		return errors.New("-peer needs a -cluster-key (or -cluster-key-file): " +
 			"the key is all that stops anyone who can reach the port from joining the cluster")
 	}
+	// The peer protocol gets its own listener. Putting TLS on the listener
+	// that serves the web client would make a browser warn on every visit,
+	// since the certificate is signed by a CA derived from the cluster key and
+	// nothing else has heard of it. Separate ports also match the separate
+	// audiences: one is a person with a browser, the other is another machine.
+	peerListen := *peerAddr
+	if peerListen == "" {
+		var err error
+		if peerListen, err = nextPort(*addr); err != nil {
+			return fmt.Errorf("working out a default -peer-addr from %q: %w", *addr, err)
+		}
+	}
 	self := *advertise
 	if self == "" {
-		self = *addr
+		self = peerListen
+	}
+
+	var auth *peer.Authority
+	if key != "" && !*insecure {
+		var err error
+		if auth, err = peer.DeriveAuthority(key); err != nil {
+			return err
+		}
+	}
+	// What a peer dials, so the scheme travels with the address and a mixed
+	// cluster is expressible while one machine is being upgraded.
+	advertised := "http://" + self
+	if auth != nil {
+		advertised = "https://" + self
 	}
 
 	// Publish our own node record so that other nodes — and our own cluster
 	// view — know this machine exists and what it is called.
-	if err := svc.PublishSelf(ctx, self, nil); err != nil {
+	if err := svc.PublishSelf(ctx, advertised, nil); err != nil {
 		return fmt.Errorf("publish node record: %w", err)
 	}
 
@@ -119,11 +149,21 @@ func run() error {
 	var peerHandler http.Handler
 	var mgr *peer.Manager
 	if key != "" {
-		mgr = peer.NewManager(svc, key, self, log)
-		peerHandler = peer.NewHandler(svc, mgr, key, self, log)
+		mgr = peer.NewManager(svc, key, advertised, auth, log)
+		peerHandler = peer.NewHandler(svc, mgr, key, advertised, log)
 		mgr.Start(ctx, peers)
 		defer mgr.Stop()
-		log.Info("federation enabled", "advertise", self, "peers", len(peers))
+		if auth != nil {
+			log.Info("federation enabled over TLS", "advertise", advertised,
+				"peers", len(peers), "cluster", auth.Fingerprint())
+		} else {
+			// Said at startup, once, because the caveat is otherwise only in
+			// the README and gets forgotten exactly when it matters.
+			log.Warn("federation enabled WITHOUT TLS: the cluster key travels in "+
+				"plaintext on every peer request and can be replayed by anyone who "+
+				"can see the traffic. Drop -peer-insecure to encrypt it.",
+				"advertise", advertised, "peers", len(peers))
+		}
 	} else {
 		log.Info("running standalone (no -cluster-key, so no peer links)")
 	}
@@ -142,7 +182,7 @@ func run() error {
 				}
 				// Republish our node record so the new inventory reaches the
 				// cluster, and our own UI, without waiting for a reconnect.
-				if err := svc.PublishSelf(ctx, self, models); err != nil {
+				if err := svc.PublishSelf(ctx, advertised, models); err != nil {
 					log.Warn("publishing the model inventory", "err", err)
 				}
 			},
@@ -158,7 +198,7 @@ func run() error {
 	srv := &http.Server{
 		Addr: *addr,
 		Handler: api.New(svc, api.Options{
-			Spec: assets.Spec(), Web: assets.Web(), Peers: peerHandler,
+			Spec: assets.Spec(), Web: assets.Web(),
 			Links: mgr, Agents: supervisor, Log: log,
 		}),
 		// No write timeout: event streams are long-lived by design and a
@@ -167,22 +207,58 @@ func run() error {
 		BaseContext:       func(net.Listener) context.Context { return ctx },
 	}
 
+	var peerSrv *http.Server
+	if peerHandler != nil {
+		peerSrv = &http.Server{
+			Addr:              peerListen,
+			Handler:           peerHandler,
+			ReadHeaderTimeout: 10 * time.Second,
+			BaseContext:       func(net.Listener) context.Context { return ctx },
+		}
+		if auth != nil {
+			cfg, err := auth.ServerConfig(id.NodeID)
+			if err != nil {
+				return err
+			}
+			peerSrv.TLSConfig = cfg
+		}
+	}
+
 	go housekeeping(ctx, svc, log)
 
-	errs := make(chan error, 1)
+	errs := make(chan error, 2)
 	go func() {
 		log.Info("node listening", "node", id.Name, "id", id.NodeID,
 			"addr", "http://"+*addr, "db", *dbPath, "presence-ttl", *ttl)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errs <- err
+			errs <- fmt.Errorf("client listener: %w", err)
 			return
 		}
 		errs <- nil
 	}()
+	if peerSrv != nil {
+		go func() {
+			scheme := "http"
+			serve := peerSrv.ListenAndServe
+			if auth != nil {
+				scheme = "https"
+				// The certificate and key are already in TLSConfig.
+				serve = func() error { return peerSrv.ListenAndServeTLS("", "") }
+			}
+			log.Info("peer protocol listening", "addr", scheme+"://"+peerListen)
+			if err := serve(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errs <- fmt.Errorf("peer listener: %w", err)
+				return
+			}
+			errs <- nil
+		}()
+	}
 
 	select {
 	case err := <-errs:
-		return err
+		if err != nil {
+			return err
+		}
 	case <-ctx.Done():
 		log.Info("shutting down")
 	}
@@ -194,7 +270,29 @@ func run() error {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Warn("shutdown", "err", err)
 	}
+	if peerSrv != nil {
+		if err := peerSrv.Shutdown(shutdownCtx); err != nil {
+			log.Warn("peer listener shutdown", "err", err)
+		}
+	}
 	return nil
+}
+
+// nextPort returns addr with its port incremented, which is the default peer
+// listener: one flag for the common case, and -peer-addr for anything else.
+func nextPort(addr string) (string, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", err
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil {
+		return "", fmt.Errorf("port %q is not a number", port)
+	}
+	if n <= 0 || n >= 65535 {
+		return "", fmt.Errorf("port %d leaves no room for a peer port", n)
+	}
+	return net.JoinHostPort(host, strconv.Itoa(n+1)), nil
 }
 
 // seedRoom creates the starting room on a fresh replica, so a new node is

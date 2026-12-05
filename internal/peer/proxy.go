@@ -91,7 +91,9 @@ func (m *Manager) WriteAgentAt(ctx context.Context, nodeID string, req AgentWrit
 	httpReq.Header.Set("Authorization", "Bearer "+m.key)
 	httpReq.Header.Set(HeaderNode, m.svc.Identity().NodeID)
 
-	resp, err := (&http.Client{}).Do(httpReq)
+	// The manager's client, so a proxied write travels over the same mutually
+	// authenticated connection as everything else rather than in the clear.
+	resp, err := m.client.Do(httpReq)
 	if err != nil {
 		return chat.Agent{}, fmt.Errorf("reaching node %s at %s: %w", nodeID, addr, err)
 	}

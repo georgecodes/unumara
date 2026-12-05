@@ -104,6 +104,12 @@ createApp({
     const nodeSkewed = (n) =>
       !n.self && !!ourSchema.value && (n.schema || 0) !== ourSchema.value;
     const anySkew = computed(() => nodes.value.some(nodeSkewed));
+
+    // A link carrying the cluster key in the clear is worth seeing, not just
+    // logging once on the machine that noticed.
+    const anyPlaintextLink = computed(() =>
+      links.value.some((l) => l.connected && !l.secured),
+    );
     const nodeState = (n) => {
       if (n.self) return 'self';
       const link = nodeLink(n.id);
@@ -658,7 +664,7 @@ createApp({
       segments, formatTime, stampToCursor, loadCluster,
       agents, agentsInRoom, showAgents, agentForm, agentError, hostsAgents,
       modelChoices, modelsForHome, MODES, stateLabel,
-      nodeSkewed, anySkew, ourSchema,
+      nodeSkewed, anySkew, ourSchema, anyPlaintextLink,
       toggleAgents, newAgent, editAgent, cancelAgentForm, saveAgent,
       setAgentEnabled, removeAgent, loadAgents,
     };

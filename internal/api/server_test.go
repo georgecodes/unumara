@@ -1027,3 +1027,19 @@ func TestObservingARoomRegistersNothing(t *testing.T) {
 	}
 	done()
 }
+
+// The peer protocol has its own listener, with its own mutually authenticated
+// TLS. It must not also be reachable on the listener that serves the browser,
+// or the cluster key would still travel in the clear on a port that is open to
+// anything that can load the page.
+func TestClientListenerDoesNotServeThePeerProtocol(t *testing.T) {
+	h := newHarness(t)
+	for _, path := range []string{
+		"/peer/hello", "/peer/sync", "/peer/push", "/peer/events", "/peer/agents",
+	} {
+		resp, _ := h.do(http.MethodPost, path, map[string]string{})
+		if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusForbidden {
+			t.Errorf("POST %s: status %d — the peer protocol is reachable here", path, resp.StatusCode)
+		}
+	}
+}

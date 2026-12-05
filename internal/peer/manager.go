@@ -3,6 +3,7 @@ package peer
 import (
 	"context"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"sort"
 	"strings"
@@ -10,6 +11,9 @@ import (
 
 	"chatagents/internal/room"
 )
+
+// defaultPeerPort is assumed for an address that names no port.
+const defaultPeerPort = "8081"
 
 // Manager keeps one link open to every peer it knows about.
 //
@@ -22,6 +26,12 @@ type Manager struct {
 	key  string
 	addr string
 	log  *slog.Logger
+	// tls is the cluster's certificate authority, derived from the key. Nil
+	// when peer links are running in the clear.
+	tls *Authority
+	// client dials peers. One for the whole manager rather than one per link,
+	// so connections are pooled and the TLS material is built once.
+	client *http.Client
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -39,16 +49,46 @@ type Manager struct {
 	stopped bool
 }
 
-// NewManager returns a manager. addr is how this node advertises itself.
-func NewManager(svc *room.Service, key, addr string, log *slog.Logger) *Manager {
+// NewManager returns a manager. addr is how this node advertises itself, and
+// auth is the cluster's certificate authority — nil to run links in the clear,
+// which leaves the cluster key replayable by anyone who can see the traffic.
+func NewManager(svc *room.Service, key, addr string, auth *Authority, log *slog.Logger) *Manager {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Manager{
-		svc: svc, key: key, addr: addr, log: log,
+	m := &Manager{
+		svc: svc, key: key, addr: addr, tls: auth, log: log,
 		links: map[string]*Link{},
 		owner: map[string]string{},
 	}
+
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if auth != nil {
+		cfg, err := auth.ClientConfig(svc.Identity().NodeID)
+		if err != nil {
+			// Only reachable if the key cannot produce a certificate, which
+			// is a startup problem rather than a runtime one; links will fail
+			// loudly and say why.
+			log.Error("building the peer TLS configuration", "err", err)
+		} else {
+			transport.TLSClientConfig = cfg
+		}
+	}
+	m.client = &http.Client{Transport: transport}
+	return m
+}
+
+// Secure reports whether peer links are encrypted and mutually authenticated.
+func (m *Manager) Secure() bool { return m != nil && m.tls != nil }
+
+// scheme is what an address without one is assumed to be. A secured cluster
+// talks https, so an address learned from gossip or given as a bare host:port
+// is dialled accordingly.
+func (m *Manager) scheme() string {
+	if m.Secure() {
+		return "https"
+	}
+	return "http"
 }
 
 // Start begins dialling the given addresses and keeps dialling until Stop.
@@ -74,7 +114,7 @@ func (m *Manager) Stop() {
 // malformed, or that point back at this node, are ignored — a node learning
 // about itself through gossip is normal, not an error.
 func (m *Manager) Learn(addr string) {
-	base, ok := normalise(addr)
+	base, ok := normalise(addr, m.scheme())
 	if !ok || m.isSelfAddr(base) {
 		return
 	}
@@ -107,7 +147,7 @@ func (m *Manager) Known() []string {
 	defer m.mu.Unlock()
 	out := make([]string, 0, len(m.links)+1)
 	if m.addr != "" {
-		if base, ok := normalise(m.addr); ok {
+		if base, ok := normalise(m.addr, m.scheme()); ok {
 			out = append(out, base)
 		}
 	}
@@ -141,6 +181,10 @@ type Status struct {
 	Node      string `json:"node,omitempty"`
 	Connected bool   `json:"connected"`
 	LastError string `json:"last_error,omitempty"`
+	// Secured reports whether the link is encrypted and mutually
+	// authenticated. Shown so a link still running in the clear inside an
+	// otherwise secured cluster is visible rather than merely logged once.
+	Secured bool `json:"secured"`
 }
 
 // Status reports every link's state, sorted by address.
@@ -184,19 +228,27 @@ func (m *Manager) releaseNode(nodeID, addr string) {
 
 // isSelfAddr reports whether an address is this node's own.
 func (m *Manager) isSelfAddr(base string) bool {
-	own, ok := normalise(m.addr)
+	own, ok := normalise(m.addr, m.scheme())
 	return ok && own == base
 }
 
 // normalise turns "host:port", "//host:port" or a full URL into a consistent
 // base URL, so the same peer named two ways is recognised as one.
-func normalise(addr string) (string, bool) {
+//
+// An address that names no scheme takes the given default, which is how a
+// secured cluster dials https without every address having to say so. An
+// address that does name one keeps it, so a mixed cluster is expressible while
+// one is being upgraded.
+func normalise(addr, defaultScheme string) (string, bool) {
 	addr = strings.TrimSpace(addr)
 	if addr == "" {
 		return "", false
 	}
+	if defaultScheme == "" {
+		defaultScheme = "http"
+	}
 	if !strings.Contains(addr, "://") {
-		addr = "http://" + strings.TrimPrefix(addr, "//")
+		addr = defaultScheme + "://" + strings.TrimPrefix(addr, "//")
 	}
 	u, err := url.Parse(addr)
 	if err != nil || u.Host == "" {
@@ -210,7 +262,7 @@ func normalise(addr string) (string, bool) {
 	}
 	port := u.Port()
 	if port == "" {
-		port = "8080"
+		port = defaultPeerPort
 	}
 	// Collapse the loopback spellings so one machine is not two peers.
 	if host == "localhost" {
