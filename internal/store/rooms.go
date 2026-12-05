@@ -224,6 +224,10 @@ func (s *Store) UpsertNode(ctx context.Context, n chat.Node) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	loaded, err := json.Marshal(nonNil(n.Loaded))
+	if err != nil {
+		return false, err
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -248,13 +252,14 @@ func (s *Store) UpsertNode(ctx context.Context, n chat.Node) (bool, error) {
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO nodes (node_id, name, addr, models, last_seen, updated, schema_version, build_version)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO nodes (node_id, name, addr, models, loaded, last_seen, updated, schema_version, build_version)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(node_id) DO UPDATE SET
 			name = excluded.name, addr = excluded.addr, models = excluded.models,
+			loaded = excluded.loaded,
 			last_seen = excluded.last_seen, updated = excluded.updated,
 			schema_version = excluded.schema_version, build_version = excluded.build_version`,
-		n.ID, n.Name, n.Addr, string(models), n.LastSeen.UnixMilli(), n.Updated.String(),
+		n.ID, n.Name, n.Addr, string(models), string(loaded), n.LastSeen.UnixMilli(), n.Updated.String(),
 		n.Schema, n.Version); err != nil {
 		return false, err
 	}
@@ -264,7 +269,7 @@ func (s *Store) UpsertNode(ctx context.Context, n chat.Node) (bool, error) {
 // Nodes lists the cluster as this replica understands it, by name.
 func (s *Store) Nodes(ctx context.Context) ([]chat.Node, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT node_id, name, addr, models, last_seen, updated, schema_version, build_version
+		SELECT node_id, name, addr, models, loaded, last_seen, updated, schema_version, build_version
 		FROM nodes
 		ORDER BY name COLLATE NOCASE, node_id`)
 	if err != nil {
@@ -275,14 +280,17 @@ func (s *Store) Nodes(ctx context.Context) ([]chat.Node, error) {
 	out := []chat.Node{}
 	for rows.Next() {
 		var n chat.Node
-		var models, updated string
+		var models, loaded, updated string
 		var lastSeen int64
-		if err := rows.Scan(&n.ID, &n.Name, &n.Addr, &models, &lastSeen, &updated,
+		if err := rows.Scan(&n.ID, &n.Name, &n.Addr, &models, &loaded, &lastSeen, &updated,
 			&n.Schema, &n.Version); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(models), &n.Models); err != nil || n.Models == nil {
 			n.Models = []string{}
+		}
+		if err := json.Unmarshal([]byte(loaded), &n.Loaded); err != nil || n.Loaded == nil {
+			n.Loaded = []string{}
 		}
 		n.LastSeen = time.UnixMilli(lastSeen)
 		n.Updated, _ = hlc.ParseStamp(updated)

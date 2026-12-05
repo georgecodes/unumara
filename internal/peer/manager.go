@@ -43,9 +43,14 @@ type Manager struct {
 	// owner maps a peer's node id to the address of the link serving it, so
 	// two addresses for the same machine do not produce two links.
 	owner map[string]string
-	// models is this node's local model inventory, published to peers. The
-	// agent layer sets it; until then it is empty.
-	models  []string
+	// models is this node's local model inventory and loaded the part of it
+	// held in memory, published to peers. The agent layer sets them; until
+	// then they are empty.
+	models []string
+	loaded []string
+	// host loads and unloads models on this machine, for writes proxied here
+	// from another node. Nil when this node hosts none.
+	host    ModelHost
 	stopped bool
 }
 
@@ -158,21 +163,36 @@ func (m *Manager) Known() []string {
 	return out
 }
 
-// Models returns this node's published model inventory.
-func (m *Manager) Models() []string {
+// Inventory returns this node's published models and which are in memory.
+func (m *Manager) Inventory() (models, loaded []string) {
 	if m == nil {
-		return nil
+		return nil, nil
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return append([]string(nil), m.models...)
+	return append([]string(nil), m.models...), append([]string(nil), m.loaded...)
 }
 
-// SetModels publishes the local model inventory to peers.
-func (m *Manager) SetModels(models []string) {
+// SetInventory publishes the local models, and which are in memory, to peers.
+func (m *Manager) SetInventory(models, loaded []string) {
 	m.mu.Lock()
 	m.models = append([]string(nil), models...)
+	m.loaded = append([]string(nil), loaded...)
 	m.mu.Unlock()
+}
+
+// SetModelHost gives the manager the means to load and unload models here,
+// so another node's operator can do it through a link.
+func (m *Manager) SetModelHost(h ModelHost) {
+	m.mu.Lock()
+	m.host = h
+	m.mu.Unlock()
+}
+
+func (m *Manager) modelHost() ModelHost {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.host
 }
 
 // Status describes one link, for the cluster view.

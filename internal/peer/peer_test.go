@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -175,6 +176,11 @@ func (n *node) agentWrite(t *testing.T, req AgentWrite) agentWriteResult {
 
 // modelsFor returns the models this node believes another node has.
 func (n *node) modelsFor(nodeID string) []string {
+	return n.nodeFor(nodeID).Models
+}
+
+// nodeFor is this node's record of another, as replicated to it.
+func (n *node) nodeFor(nodeID string) chat.Node {
 	n.t.Helper()
 	nodes, err := n.svc.Store().Nodes(context.Background())
 	if err != nil {
@@ -182,10 +188,51 @@ func (n *node) modelsFor(nodeID string) []string {
 	}
 	for _, rec := range nodes {
 		if rec.ID == nodeID {
-			return rec.Models
+			return rec
 		}
 	}
-	return nil
+	return chat.Node{}
+}
+
+// fakeHost stands in for the agent supervisor on a node with an Ollama: it
+// keeps a list of what is "in memory" and publishes the node record when it
+// changes, as the real one does.
+type fakeHost struct {
+	n      *node
+	mu     sync.Mutex
+	models []string
+	loaded []string
+}
+
+func hostModels(n *node, models ...string) *fakeHost {
+	h := &fakeHost{n: n, models: models}
+	n.mgr.SetInventory(models, nil)
+	n.mgr.SetModelHost(h)
+	return h
+}
+
+func (h *fakeHost) set(ctx context.Context, model string, resident bool) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !slices.Contains(h.models, model) {
+		return fmt.Errorf("%w: %s", chat.ErrUnknownModel, model)
+	}
+	h.loaded = slices.DeleteFunc(h.loaded, func(m string) bool { return m == model })
+	if resident {
+		h.loaded = append(h.loaded, model)
+	}
+	h.n.mgr.SetInventory(h.models, h.loaded)
+	return h.n.svc.PublishSelf(ctx, h.n.server.URL, h.models, h.loaded)
+}
+
+func (h *fakeHost) LoadModel(ctx context.Context, model string) error { return h.set(ctx, model, true) }
+func (h *fakeHost) UnloadModel(ctx context.Context, model string) error {
+	return h.set(ctx, model, false)
+}
+func (h *fakeHost) NodeRecord(ctx context.Context) (chat.Node, error) {
+	rec := h.n.nodeFor(h.n.nodeID())
+	rec.Self = true
+	return rec, nil
 }
 
 // texts returns the chat messages a node holds for a room, in transcript order.
@@ -542,7 +589,7 @@ func TestModelInventoryReachesOtherNodes(t *testing.T) {
 	defer cancel()
 
 	studio, barn := newNode(t, "studio"), newNode(t, "barn")
-	barn.mgr.SetModels([]string{"qwen3.5:4b", "llama3.3:70b"})
+	barn.mgr.SetInventory([]string{"qwen3.5:4b", "llama3.3:70b"}, nil)
 	studio.start(ctx, barn)
 	barn.start(ctx, studio)
 
@@ -566,7 +613,7 @@ func TestNewModelsReachOtherNodesWhileLinked(t *testing.T) {
 	})
 
 	// barn learns about a model only after the link is already up.
-	if err := barn.svc.PublishSelf(ctx, barn.server.URL, []string{"freshly-pulled:7b"}); err != nil {
+	if err := barn.svc.PublishSelf(ctx, barn.server.URL, []string{"freshly-pulled:7b"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	eventually(t, "studio to see the new model", func() bool {
@@ -574,7 +621,7 @@ func TestNewModelsReachOtherNodesWhileLinked(t *testing.T) {
 	})
 
 	// And our own record is not overwritten by a peer's older copy of it.
-	if err := studio.svc.PublishSelf(ctx, studio.server.URL, []string{"ours:1b"}); err != nil {
+	if err := studio.svc.PublishSelf(ctx, studio.server.URL, []string{"ours:1b"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	eventually(t, "barn to see studio's model", func() bool {
@@ -1314,7 +1361,7 @@ func TestPeerSchemaMismatchIsReported(t *testing.T) {
 	}
 
 	// Our own record carries ours, so the two can be compared at all.
-	self := studio.svc.SelfNode(ctx, "studio:8080", nil)
+	self := studio.svc.SelfNode(ctx, "studio:8080", nil, nil)
 	if self.Schema != store.SchemaVersion() {
 		t.Errorf("our schema = %d, want %d", self.Schema, store.SchemaVersion())
 	}
@@ -1837,4 +1884,63 @@ func TestAgentMoveCarriesTheRoomToItsHomeNode(t *testing.T) {
 	if _, err := barn.svc.Room(ctx, study.ID); err != nil {
 		t.Errorf("barn did not learn the carried room: %v", err)
 	}
+}
+
+// Loading a model on another machine is carried to it, like an agent write,
+// and what it now holds comes back in the answer and then by replication.
+func TestModelWritesProxyToTheNodeWithTheModel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	studio, barn := newNode(t, "studio"), newNode(t, "barn")
+	hostModels(barn, "qwen3.5:4b", "llama3.3:70b")
+
+	// Nothing is linked yet: the failure is a missing route, not a hang.
+	if _, err := studio.mgr.WriteModelAt(ctx, barn.nodeID(), ModelWrite{Op: OpLoad, Model: "qwen3.5:4b"}); !errors.Is(err, ErrNoRoute) {
+		t.Errorf("before linking: err = %v, want ErrNoRoute", err)
+	}
+
+	studio.start(ctx, barn)
+	barn.start(ctx, studio)
+	eventually(t, "studio to learn barn's models", func() bool {
+		return len(studio.modelsFor(barn.nodeID())) == 2
+	})
+
+	got, err := studio.mgr.WriteModelAt(ctx, barn.nodeID(), ModelWrite{Op: OpLoad, Model: "qwen3.5:4b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ID != barn.nodeID() || !slices.Equal(got.Loaded, []string{"qwen3.5:4b"}) {
+		t.Errorf("answer = %+v, want barn's record with the model in memory", got)
+	}
+	if got.Self {
+		t.Error("barn's record came back flagged as our own")
+	}
+	eventually(t, "the loaded model to replicate to studio", func() bool {
+		return slices.Equal(studio.nodeFor(barn.nodeID()).Loaded, []string{"qwen3.5:4b"})
+	})
+
+	// A model barn does not have is refused with the status a client expects.
+	var remote *RemoteError
+	_, err = studio.mgr.WriteModelAt(ctx, barn.nodeID(), ModelWrite{Op: OpLoad, Model: "nope"})
+	if !errors.As(err, &remote) || remote.Status != http.StatusNotFound {
+		t.Errorf("unknown model: err = %v, want a remote 404", err)
+	}
+
+	// studio hosts no models at all, and says so.
+	_, err = barn.mgr.WriteModelAt(ctx, studio.nodeID(), ModelWrite{Op: OpLoad, Model: "qwen3.5:4b"})
+	if !errors.As(err, &remote) || remote.Status != http.StatusConflict {
+		t.Errorf("node without Ollama: err = %v, want a remote 409", err)
+	}
+
+	got, err = studio.mgr.WriteModelAt(ctx, barn.nodeID(), ModelWrite{Op: OpUnload, Model: "qwen3.5:4b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Loaded) != 0 {
+		t.Errorf("after unload barn holds %v", got.Loaded)
+	}
+	eventually(t, "the unload to replicate to studio", func() bool {
+		return len(studio.nodeFor(barn.nodeID()).Loaded) == 0
+	})
 }

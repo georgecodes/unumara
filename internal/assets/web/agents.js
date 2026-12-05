@@ -136,5 +136,21 @@ export function stateLabel(status) {
 export function modelsByNode(nodes) {
   return (nodes || [])
     .filter((n) => (n.models || []).length > 0)
-    .map((n) => ({ id: n.id, name: n.name, self: !!n.self, models: n.models }));
+    .map((n) => ({ id: n.id, name: n.name, self: !!n.self, models: n.models, loaded: n.loaded || [] }));
+}
+
+// inMemory reports whether a node currently holds a model loaded. A node from
+// an older build publishes no such list, which reads as "not known to be",
+// the same as not loaded: the badge is a hint, not a promise.
+export function inMemory(node, model) {
+  return !!node && (node.loaded || []).includes(model);
+}
+
+// modelSummary is the one-line account of a node's models for the cluster
+// list: how many it has, and how many of those are in memory right now.
+export function modelSummary(node) {
+  const n = (node.models || []).length;
+  if (n === 0) return 'no models';
+  const loaded = (node.loaded || []).filter((m) => node.models.includes(m)).length;
+  return `${n} model(s)` + (loaded ? `, ${loaded} in memory` : '');
 }

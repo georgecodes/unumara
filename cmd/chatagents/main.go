@@ -145,7 +145,7 @@ func run() error {
 
 	// Publish our own node record so that other nodes — and our own cluster
 	// view — know this machine exists and what it is called.
-	if err := svc.PublishSelf(ctx, advertised, nil); err != nil {
+	if err := svc.PublishSelf(ctx, advertised, nil, nil); err != nil {
 		return fmt.Errorf("publish node record: %w", err)
 	}
 
@@ -190,18 +190,22 @@ func run() error {
 			Floor: agent.Floor{
 				Stagger: *stagger, RatePerMinute: *roomRate, LoopLimit: *loopLimit,
 			},
-			OnModels: func(models []string) {
+			OnInventory: func(inv agent.Inventory) {
 				if mgr != nil {
-					mgr.SetModels(models)
+					mgr.SetInventory(inv.Models, inv.Loaded)
 				}
 				// Republish our node record so the new inventory reaches the
 				// cluster, and our own UI, without waiting for a reconnect.
-				if err := svc.PublishSelf(ctx, advertised, models); err != nil {
+				if err := svc.PublishSelf(ctx, advertised, inv.Models, inv.Loaded); err != nil {
 					log.Warn("publishing the model inventory", "err", err)
 				}
 			},
 			Log: log,
 		})
+		if mgr != nil {
+			// Lets an operator on another node load or unload a model here.
+			mgr.SetModelHost(supervisor)
+		}
 		go supervisor.Run(ctx)
 		log.Info("agent hosting enabled", "ollama", *ollamaURL,
 			"concurrency", *concurrency, "debug-prompts", *debugPrompts,

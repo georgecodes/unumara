@@ -163,6 +163,111 @@ paths:
                     items:
                       $ref: '#/components/schemas/Link'
 
+  /api/nodes/{id}/models/load:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Node id, from `GET /api/cluster`.
+        schema:
+          type: string
+    post:
+      tags: [cluster]
+      summary: Load a model into memory on a node
+      description: |
+        Reads the model into memory on the machine that has it, so the first
+        agent to use it starts at once instead of waiting for the load, and
+        returns once it is resident, which for a large model can take a
+        while. The model is kept in memory until something uses it; from then
+        on Ollama's own idle timeout applies, as it always has.
+
+        A request about another node is forwarded to it, as agent writes are:
+        only the machine with the hardware can load a model into it. A `503`
+        means that node could not be reached and nothing was changed.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ModelRequest'
+      responses:
+        '200':
+          $ref: '#/components/responses/NodeAfterModelWrite'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: No such node, or that node does not have the model.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: That node hosts no models; it was started without an Ollama endpoint.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: Ollama on that node refused or failed; its message is carried.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/HomeUnreachable'
+
+  /api/nodes/{id}/models/unload:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Node id, from `GET /api/cluster`.
+        schema:
+          type: string
+    post:
+      tags: [cluster]
+      summary: Drop a model from memory on a node
+      description: |
+        Unloads the model now rather than at Ollama's idle timeout, to get the
+        memory back for something else. An agent using the model is not
+        stopped: its next turn simply loads the model again. Forwarded and
+        answered as `/load` is.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ModelRequest'
+      responses:
+        '200':
+          $ref: '#/components/responses/NodeAfterModelWrite'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: No such node, or that node does not have the model.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: That node hosts no models; it was started without an Ollama endpoint.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '502':
+          description: Ollama on that node refused or failed; its message is carried.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/HomeUnreachable'
+
   /api/rooms:
     get:
       tags: [rooms]
@@ -880,13 +985,26 @@ components:
             $ref: '#/components/schemas/Error'
     HomeUnreachable:
       description: |
-        The node that runs this agent could not be reached, so nothing was
-        changed. Agent writes are not queued: a change that cannot be applied
-        is reported rather than accepted and lost.
+        The node that runs this agent, or holds this model, could not be
+        reached, so nothing was changed. Such writes are not queued: a change
+        that cannot be applied is reported rather than accepted and lost.
       content:
         application/json:
           schema:
             $ref: '#/components/schemas/Error'
+    NodeAfterModelWrite:
+      description: |
+        The node's record as it stands after the change, with `loaded`
+        current, so a client can show the result without waiting for the
+        record to replicate.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [node]
+            properties:
+              node:
+                $ref: '#/components/schemas/Node'
 
   schemas:
     Error:
@@ -946,6 +1064,14 @@ components:
           type: string
           description: Operator-facing label. May change; nothing keys off it.
 
+    ModelRequest:
+      type: object
+      required: [model]
+      properties:
+        model:
+          type: string
+          description: A model from that node's `models` list, e.g. `qwen3.5:4b`.
+
     Node:
       type: object
       required: [id, name, models, last_seen, updated]
@@ -960,6 +1086,16 @@ components:
         models:
           type: array
           description: Models available locally on that machine, for configuring an agent to run there.
+          items:
+            type: string
+        loaded:
+          type: array
+          description: |
+            The subset of `models` held in memory on that machine right now.
+            Ollama loads a model on first use and drops it after an idle
+            timeout, so this changes on its own; `POST /api/nodes/{id}/models/load`
+            and `/unload` change it on request. Absent from a node running an
+            older build.
           items:
             type: string
         last_seen:

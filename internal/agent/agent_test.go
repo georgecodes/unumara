@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -36,6 +37,9 @@ type fakeLLM struct {
 	calls   []ollama.Request
 	caps    []string
 	models  []string
+	// loaded is what the fake holds in memory: /api/ps lists it and a
+	// promptless /api/generate adds to or removes from it, as Ollama's does.
+	loaded []string
 	// fail makes every completion fail, for testing error reporting.
 	fail string
 }
@@ -65,6 +69,44 @@ func newFakeLLM(t *testing.T, caps []string, replies ...reply) (*fakeLLM, *ollam
 		}
 		out["models"] = list
 		_ = json.NewEncoder(w).Encode(out)
+	})
+	mux.HandleFunc("/api/ps", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		list := make([]map[string]string, 0, len(f.loaded))
+		for _, m := range f.loaded {
+			list = append(list, map[string]string{"name": m})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"models": list})
+	})
+	mux.HandleFunc("/api/generate", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model     string  `json:"model"`
+			Prompt    *string `json:"prompt"`
+			KeepAlive *int    `json:"keep_alive"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		if body.Prompt != nil {
+			http.Error(w, "the agent generates through /api/chat; a prompt here is a bug", 400)
+			return
+		}
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		if !slices.Contains(f.models, body.Model) {
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprintf(w, `{"error":"model '%s' not found"}`, body.Model)
+			return
+		}
+		f.loaded = slices.DeleteFunc(f.loaded, func(m string) bool { return m == body.Model })
+		reason := "unload"
+		if body.KeepAlive == nil || *body.KeepAlive != 0 {
+			f.loaded = append(f.loaded, body.Model)
+			reason = "load"
+		}
+		fmt.Fprintf(w, `{"model":%q,"done":true,"done_reason":%q}`, body.Model, reason)
 	})
 	mux.HandleFunc("/api/show", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
@@ -153,6 +195,18 @@ func newFakeLLM(t *testing.T, caps []string, replies ...reply) (*fakeLLM, *ollam
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return f, ollama.New(srv.URL)
+}
+
+func (f *fakeLLM) loadedModels() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.loaded...)
+}
+
+func (f *fakeLLM) addModel(name string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.models = append(f.models, name)
 }
 
 func (f *fakeLLM) requests() []ollama.Request {
@@ -1124,9 +1178,9 @@ func TestSupervisorReportsModelsAndRemoteAgents(t *testing.T) {
 	var mu sync.Mutex
 	sup := NewSupervisor(svc, llm, Options{
 		Log: quietLog(),
-		OnModels: func(models []string) {
+		OnInventory: func(inv Inventory) {
 			mu.Lock()
-			published = append(published, models)
+			published = append(published, inv.Models)
 			mu.Unlock()
 		},
 	})
@@ -1790,5 +1844,74 @@ func TestDraftText(t *testing.T) {
 		if got := draftText(tc.raw, "marina"); got != tc.want {
 			t.Errorf("draftText(%q) = %q, want %q", tc.raw, got, tc.want)
 		}
+	}
+}
+
+// Loading and unloading on request go through Ollama and are published in
+// the same breath, so what the cluster is told is never behind what the
+// operator just did.
+func TestSupervisorLoadsAndUnloadsModelsAndPublishesIt(t *testing.T) {
+	svc, _, ctx := newRoomService(t)
+	f, llm := newFakeLLM(t, nil)
+
+	var mu sync.Mutex
+	var last Inventory
+	sup := NewSupervisor(svc, llm, Options{
+		Log: quietLog(),
+		OnInventory: func(inv Inventory) {
+			mu.Lock()
+			last = inv
+			mu.Unlock()
+			// As main wires it: the inventory becomes the node record.
+			if err := svc.PublishSelf(ctx, "", inv.Models, inv.Loaded); err != nil {
+				t.Error(err)
+			}
+		},
+	})
+	published := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), last.Loaded...)
+	}
+
+	// A model this node does not have is refused here, not by Ollama.
+	if err := sup.LoadModel(ctx, "nope"); !errors.Is(err, chat.ErrUnknownModel) {
+		t.Errorf("loading an unknown model: err = %v, want ErrUnknownModel", err)
+	}
+
+	if err := sup.LoadModel(ctx, "test-model"); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.loadedModels(); !slices.Equal(got, []string{"test-model"}) {
+		t.Errorf("ollama holds %v, want test-model", got)
+	}
+	if got := sup.Loaded(); !slices.Equal(got, []string{"test-model"}) {
+		t.Errorf("Loaded() = %v", got)
+	}
+	if got := published(); !slices.Equal(got, []string{"test-model"}) {
+		t.Errorf("published loaded = %v, want the change announced at once", got)
+	}
+	rec, err := sup.NodeRecord(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rec.Self || !slices.Equal(rec.Loaded, []string{"test-model"}) {
+		t.Errorf("node record = %+v, want our own, showing the model in memory", rec)
+	}
+
+	// A model pulled a moment ago is found without waiting for the sweep.
+	f.addModel("just-pulled:1b")
+	if err := sup.LoadModel(ctx, "just-pulled:1b"); err != nil {
+		t.Errorf("loading a freshly pulled model: %v", err)
+	}
+
+	if err := sup.UnloadModel(ctx, "test-model"); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.loadedModels(); !slices.Equal(got, []string{"just-pulled:1b"}) {
+		t.Errorf("ollama holds %v after unload, want only just-pulled:1b", got)
+	}
+	if got := published(); !slices.Equal(got, []string{"just-pulled:1b"}) {
+		t.Errorf("published loaded = %v after unload", got)
 	}
 }

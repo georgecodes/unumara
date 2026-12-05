@@ -73,6 +73,8 @@ func New(svc *room.Service, opts Options) *Server {
 	s.mux.HandleFunc("POST /api/session", s.handleCreateSession)
 	s.mux.HandleFunc("DELETE /api/session", s.handleDeleteSession)
 	s.mux.HandleFunc("GET /api/cluster", s.handleCluster)
+	s.mux.HandleFunc("POST /api/nodes/{id}/models/load", s.handleLoadModel)
+	s.mux.HandleFunc("POST /api/nodes/{id}/models/unload", s.handleUnloadModel)
 
 	s.mux.HandleFunc("GET /api/rooms", s.handleListRooms)
 	s.mux.HandleFunc("POST /api/rooms", s.handleCreateRoom)

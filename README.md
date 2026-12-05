@@ -89,6 +89,19 @@ Only the node that runs an agent writes its record. That keeps authority where
 the hardware is and means two nodes can never disagree about whether an agent
 is running.
 
+The same goes for the models themselves. Ollama reads a model into memory the
+first time something uses it and drops it again after a few idle minutes, so an
+agent's first reply can take a while and the memory is held afterwards whether
+anyone needs it or not. Each node's row in the **Cluster** panel folds out to
+list its models, marks the ones **in memory**, and lets you **Load** one before
+starting an agent on it or **Unload** one to get the memory back. The click
+works from any node and is carried to the machine that has the model, failing
+plainly if that machine cannot be reached. A model loaded this way stays in
+memory until something uses it — the point is to warm it up while you write the
+persona, not to have it gone again in five minutes — and from then on Ollama's
+own idle timeout applies as it always has. Every node publishes what it holds in
+memory alongside what it has installed, so the panel shows the whole cluster.
+
 An agent can be moved between rooms: **Edit** it in the Agents panel and pick
 another room. It leaves the room it was in and joins the new one, and both
 rooms see it go and arrive, as they would anyone else. The move is an ordinary

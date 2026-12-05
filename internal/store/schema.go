@@ -192,4 +192,12 @@ CREATE TABLE agent_templates (
 );
 CREATE INDEX agent_templates_by_name ON agent_templates (name COLLATE NOCASE);
 `,
+	// 7 — what each node holds in memory
+	//
+	// Which models a machine has loaded, alongside which it has installed. An
+	// operator warms a model up before starting an agent on it, or drops it
+	// to get the memory back, and wants to see from any node that it took.
+	`
+ALTER TABLE nodes ADD COLUMN loaded TEXT NOT NULL DEFAULT '[]';
+`,
 }

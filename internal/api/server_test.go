@@ -30,7 +30,11 @@ type harness struct {
 	token  string
 }
 
-func newHarness(t *testing.T) *harness {
+func newHarness(t *testing.T) *harness { return newHarnessWith(t, nil) }
+
+// newHarnessWith lets a test add to the server's options — a supervisor, say
+// — once the room service exists to build them from.
+func newHarnessWith(t *testing.T, configure func(*room.Service, *Options)) *harness {
 	t.Helper()
 	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
@@ -40,9 +44,11 @@ func newHarness(t *testing.T) *harness {
 
 	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
 	svc := room.New(st, chat.Identity{NodeID: "node1", Name: "studio"}, time.Minute, quiet)
-	srv := httptest.NewServer(New(svc, Options{
-		Spec: assets.Spec(), Web: assets.Web(), Log: quiet,
-	}))
+	opts := Options{Spec: assets.Spec(), Web: assets.Web(), Log: quiet}
+	if configure != nil {
+		configure(svc, &opts)
+	}
+	srv := httptest.NewServer(New(svc, opts))
 	t.Cleanup(srv.Close)
 
 	return &harness{t: t, svc: svc, server: srv, client: srv.Client()}
@@ -166,6 +172,8 @@ func TestWritesRequireASession(t *testing.T) {
 		{http.MethodPost, "/api/rooms/" + rm.ID + "/join", nil},
 		{http.MethodPost, "/api/rooms/" + rm.ID + "/leave", nil},
 		{http.MethodPatch, "/api/rooms/" + rm.ID, map[string]string{"state": "closed"}},
+		{http.MethodPost, "/api/nodes/node1/models/load", map[string]string{"model": "m"}},
+		{http.MethodPost, "/api/nodes/node1/models/unload", map[string]string{"model": "m"}},
 	} {
 		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
 			saved := h.token

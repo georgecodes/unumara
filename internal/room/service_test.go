@@ -612,7 +612,7 @@ func TestApplyRemoteRefusesOurOwnStream(t *testing.T) {
 
 func TestApplyNodeIgnoresOurOwnRecord(t *testing.T) {
 	s, ctx := newTest(t)
-	if _, err := s.Store().UpsertNode(ctx, s.SelfNode(ctx, "127.0.0.1:8080", []string{"local-model"})); err != nil {
+	if _, err := s.Store().UpsertNode(ctx, s.SelfNode(ctx, "127.0.0.1:8080", []string{"local-model"}, nil)); err != nil {
 		t.Fatal(err)
 	}
 	// A peer's idea of us, with a newer stamp and wrong contents.

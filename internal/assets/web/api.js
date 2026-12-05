@@ -95,6 +95,14 @@ export const api = {
   join: (id) => request('POST', `/api/rooms/${encodeURIComponent(id)}/join`),
   leave: (id) => request('POST', `/api/rooms/${encodeURIComponent(id)}/leave`),
 
+  // A model is loaded into memory by the node that has it, so like agent
+  // writes these go to the node serving this page and are forwarded. The
+  // answer is that node's record as it now stands.
+  loadModel: (node, model) =>
+    request('POST', `/api/nodes/${encodeURIComponent(node)}/models/load`, { model }),
+  unloadModel: (node, model) =>
+    request('POST', `/api/nodes/${encodeURIComponent(node)}/models/unload`, { model }),
+
   // Agents are read from whichever node serves this page, because every node
   // holds the whole fleet's configuration. Writes go to the same place and are
   // forwarded to the agent's home node by the server.

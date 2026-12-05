@@ -5,6 +5,7 @@
 package chat
 
 import (
+	"errors"
 	"regexp"
 	"runtime/debug"
 	"time"
@@ -155,10 +156,16 @@ type Participant struct {
 // local Ollama inventory, published so that an operator on any node can
 // configure an agent to run here.
 type Node struct {
-	ID       string    `json:"id"`
-	Name     string    `json:"name"`
-	Addr     string    `json:"addr,omitempty"`
-	Models   []string  `json:"models"`
+	ID     string   `json:"id"`
+	Name   string   `json:"name"`
+	Addr   string   `json:"addr,omitempty"`
+	Models []string `json:"models"`
+	// Loaded is the subset of Models held in memory right now. It is
+	// published so an operator can warm a model up on the machine with the
+	// GPU and see from any node that it took, or drop one to get the memory
+	// back. Only the names travel: how long each has left changes with every
+	// use, and republishing a node record for that would be chatter.
+	Loaded   []string  `json:"loaded"`
 	LastSeen time.Time `json:"last_seen"`
 	Updated  hlc.Stamp `json:"updated"`
 	// Schema is the replica schema version the node is running.
@@ -174,6 +181,11 @@ type Node struct {
 	// Self marks this node's own record.
 	Self bool `json:"self,omitempty"`
 }
+
+// ErrUnknownModel reports a model a node does not have installed. It lives
+// here so the agent layer, which detects it, and the peer layer, which maps it
+// to a status, need not import each other.
+var ErrUnknownModel = errors.New("no such model on this node")
 
 // Identity is a node's own name and permanent id. The id is minted on first
 // run and never changes; the name is the operator-facing label and may be
