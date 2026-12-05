@@ -40,6 +40,13 @@ type node struct {
 	// the same place once it heals. Atomic because the test goroutine flips it
 	// while the server's goroutines are reading it.
 	reachable atomic.Bool
+	// afterSync, when set, runs once inside this node's /peer/sync handler
+	// after the batch has been written but before the handler returns. The
+	// response is small enough to sit in the server's buffer until then, so
+	// whatever the hook does is guaranteed to land after the peer's batch was
+	// built and before the peer could possibly have read it — the exact
+	// window a link has to cover between catching up and streaming.
+	afterSync atomic.Pointer[func()]
 }
 
 // sever makes a node unreachable to peers and drops the connections it is
@@ -96,6 +103,11 @@ func newNodeWith(t *testing.T, name string, auth *Authority) *node {
 			return
 		}
 		n.handler.ServeHTTP(w, r)
+		if r.URL.Path == "/peer/sync" {
+			if hook := n.afterSync.Swap(nil); hook != nil {
+				(*hook)()
+			}
+		}
 	}))
 
 	if auth == nil {
@@ -361,6 +373,40 @@ func TestNetsplitHealsWithoutLosingMessages(t *testing.T) {
 		if n != 1 {
 			t.Errorf("message %q stored %d times", text, n)
 		}
+	}
+}
+
+// A message posted on a peer between the moment it built our catch-up batch
+// and the moment our subscription to its event stream exists is in neither,
+// and nothing else will ever carry it: the link is healthy, so there is no
+// reconnect to redo the catch-up. The link must therefore open the stream
+// before it asks for the batch.
+//
+// The link is deliberately one-directional here. In a cluster where both
+// sides dial, the other direction's push usually papers over this gap, which
+// is why the netsplit test only caught it one run in twenty.
+func TestAMessagePostedDuringCatchUpIsNotLost(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	studio, barn := newNode(t, "studio"), newNode(t, "barn")
+	rm, _ := studio.svc.CreateRoom(ctx, "lounge", "")
+
+	// Studio posts from inside its own sync handler, so the message is
+	// certain to be newer than the batch barn receives.
+	hook := func() { studio.post(rm.ID, "george", "posted during catch-up") }
+	studio.afterSync.Store(&hook)
+
+	// Only barn dials. Studio's manager is never started, so it does not dial
+	// barn back when the greeting tells it barn's address, and barn's pull is
+	// the only route the message has.
+	barn.start(ctx, studio)
+
+	eventually(t, "barn to see the message posted during catch-up", func() bool {
+		return slices.Contains(barn.texts(rm.ID), "posted during catch-up")
+	})
+	if studio.afterSync.Load() != nil {
+		t.Fatal("the sync hook never ran; the test exercised nothing")
 	}
 }
 
