@@ -42,7 +42,10 @@ func (s *Store) ClockState(ctx context.Context, node string, maxRemoteWall int64
 		}
 		stamp, err := hlc.ParseStamp(raw)
 		if err != nil {
-			return local, remote, err
+			// A row nothing can parse is a row every other reader already
+			// ignores. Refusing to start over it would leave the operator
+			// editing sqlite by hand to get the node back.
+			continue
 		}
 		if stamp.Node == node {
 			if local.Before(stamp) {

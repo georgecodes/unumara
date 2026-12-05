@@ -29,9 +29,9 @@ func TestClockRecoversAcrossDatabaseReopen(t *testing.T) {
 			rm := mustRoom(t, s, ctx, "lounge")
 			future := time.Now().Add(time.Minute)
 			if kind == "rollback" {
-				// A trusted local stamp must survive a rollback larger than
-				// the bound used for accepting a peer's clock.
-				future = future.Add(time.Hour)
+				// A local stamp must survive a wall-clock rollback, so a
+				// node's own messages stay ordered across its restarts.
+				future = future.Add(3 * time.Minute)
 				s.clock = hlc.NewWithClock(id.NodeID, func() time.Time { return future })
 			} else {
 				if _, err := s.clock.Observe(hlc.Stamp{Wall: future.UnixMilli(), Node: "peer"}); err != nil {
@@ -102,6 +102,42 @@ func TestClockRecoversAcrossDatabaseReopen(t *testing.T) {
 				t.Fatalf("clock moved backward: %v -> %v", last, m.Stamp)
 			}
 		})
+	}
+}
+
+// A node that once ran with its clock set far into the future must not carry
+// that mistake across a restart: every stamp it issued would stay in the future
+// until real time caught up, and every peer would refuse them all the while.
+func TestClockRecoveryDropsAWildLocalPast(t *testing.T) {
+	s, ctx := newTest(t)
+	rm := mustRoom(t, s, ctx, "lounge")
+	wild := time.Now().Add(24 * time.Hour)
+	s.clock = hlc.NewWithClock(s.Identity().NodeID, func() time.Time { return wild })
+	if _, err := s.Post(ctx, rm.ID, human("alice"), "posted with a wild clock"); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := New(s.Store(), s.Identity(), s.TTL(), s.log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restarted.Clock().Now().Wall > time.Now().Add(time.Minute).UnixMilli() {
+		t.Fatal("restart reinstated a local stamp from a wildly wrong clock")
+	}
+}
+
+// A record whose stamp cannot be read is ignored by every reader; startup must
+// not be the one place it is fatal, or the node is down until somebody edits
+// the database by hand.
+func TestClockRecoverySurvivesAnUnreadableStamp(t *testing.T) {
+	s, ctx := newTest(t)
+	rm := mustRoom(t, s, ctx, "lounge")
+	for _, raw := range []string{"0.0.", "garbage"} {
+		if _, err := s.Store().DB().ExecContext(ctx, `UPDATE rooms SET updated = ? WHERE room_id = ?`, raw, rm.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := New(s.Store(), s.Identity(), s.TTL(), s.log); err != nil {
+			t.Fatalf("updated=%q: %v", raw, err)
+		}
 	}
 }
 

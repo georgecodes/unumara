@@ -269,8 +269,11 @@ folds a peer's stamp into its own clock on receipt, a reply always sorts after
 the message it answers — however badly the two machines' clocks agree.
 
 On restart the clock is restored from the replica's messages and metadata,
-including tombstones, before accepting writes. Agents keep their context in
-this same stamp order when history arrives late.
+including tombstones, before accepting writes — unless the node's own newest
+stamp is itself beyond the drift bound, in which case the clock starts from
+real time and says so, rather than carry a wrong clock's future forward for
+years. Agents keep their context in this same stamp order when history arrives
+late.
 
 A node whose clock is wildly ahead is refused rather than believed. Without
 that bound one badly set machine would drag the cluster's ordering into the

@@ -263,6 +263,42 @@ func TestParseStampEmptyIsZero(t *testing.T) {
 	}
 }
 
+// The zero stamp is written out as "0.0." by any record whose Updated was never
+// set. It must read back as the zero stamp, not fail.
+func TestZeroStampRoundTrips(t *testing.T) {
+	got, err := ParseStamp(Stamp{}.String())
+	if err != nil {
+		t.Fatalf("ParseStamp(%q): %v", Stamp{}.String(), err)
+	}
+	if !got.IsZero() {
+		t.Errorf("ParseStamp(%q) = %s, want the zero stamp", Stamp{}.String(), got)
+	}
+}
+
+func TestRestoreSurvivesRollbackButNotAWildPast(t *testing.T) {
+	now := epoch
+	c := NewWithClock("aaaa", func() time.Time { return now })
+	rolledBack := Stamp{Wall: now.Add(4 * time.Minute).UnixMilli(), Logical: 3, Node: "aaaa"}
+	if !c.Restore(rolledBack) {
+		t.Fatal("a stamp within the drift bound was not restored")
+	}
+	if got := c.Now(); !rolledBack.Before(got) {
+		t.Errorf("after restore Now() = %s, want after %s", got, rolledBack)
+	}
+
+	c = NewWithClock("aaaa", func() time.Time { return now })
+	wild := Stamp{Wall: now.Add(24 * time.Hour).UnixMilli(), Node: "aaaa"}
+	if c.Restore(wild) {
+		t.Fatal("a stamp beyond the drift bound was restored")
+	}
+	if got := c.Now(); got.Wall != now.UnixMilli() {
+		t.Errorf("after a refused restore Now() = %s, want real time", got)
+	}
+	if c.Restore(Stamp{Wall: now.UnixMilli(), Node: "bbbb"}) {
+		t.Error("another node's stamp was restored as our own")
+	}
+}
+
 func TestParseStampRejectsMalformed(t *testing.T) {
 	for _, in := range []string{"1", "1.2", "x.2.aaaa", "1.x.aaaa", "1.2.", "1.-1.aaaa", "...."} {
 		if got, err := ParseStamp(in); err == nil {

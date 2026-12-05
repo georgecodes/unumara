@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -199,6 +200,15 @@ func (h *Handler) handleSync(w http.ResponseWriter, r *http.Request) {
 		limit = syncLimit
 	}
 
+	// Never offer a node its own stream. It is the sole author of that log
+	// and refuses every entry, so the batch would be rejected whole and the
+	// round would make no progress.
+	if req.Have == nil {
+		req.Have = map[string]int64{}
+	}
+	if id := peerID(r); id != "" {
+		req.Have[id] = math.MaxInt64
+	}
 	res, err := h.catchUp(r, req.Have, limit)
 	if err != nil {
 		h.log.Error("building sync batch", "err", err)
@@ -214,51 +224,26 @@ func (h *Handler) handleSync(w http.ResponseWriter, r *http.Request) {
 // node's own log must be gapless: one number per origin is enough to describe
 // what a peer has, however it arrived.
 func (h *Handler) catchUp(r *http.Request, have map[string]int64, limit int) (SyncResponse, error) {
-	return syncBatch(r.Context(), h.svc, have, limit)
+	return syncBatch(r.Context(), h.svc, have, limit, true)
 }
 
 // syncBatch is shared by pull and push catch-up. The wire format stays the
 // same, including for a peer that can accept connections but cannot dial back.
-func syncBatch(ctx context.Context, svc *room.Service, have map[string]int64, limit int) (SyncResponse, error) {
+//
+// Metadata — rooms, nodes, agents, templates, presence — has no watermark, so
+// it goes whole: a pull includes it in every reply, since the caller cannot say
+// what it already holds, and the push side sends it with its first batch only.
+func syncBatch(ctx context.Context, svc *room.Service, have map[string]int64, limit int, metadata bool) (SyncResponse, error) {
 	ours, err := svc.Store().Streams(ctx)
 	if err != nil {
 		return SyncResponse{}, err
 	}
 
 	res := SyncResponse{Envelopes: []Envelope{}}
-	// Rooms first: a message for a room the caller has never heard of is of
-	// little use to it, and room records are few. Tombstones included.
-	rooms, err := svc.Store().RoomsAll(ctx)
-	if err != nil {
-		return SyncResponse{}, err
-	}
-	for i := range rooms {
-		res.Envelopes = append(res.Envelopes, Envelope{Kind: KindRoom, Room: &rooms[i]})
-	}
-	nodes, err := svc.Store().Nodes(ctx)
-	if err != nil {
-		return SyncResponse{}, err
-	}
-	for i := range nodes {
-		n := nodes[i]
-		n.Self = false // meaningful only to whoever served it
-		res.Envelopes = append(res.Envelopes, Envelope{Kind: KindNode, Node: &n})
-	}
-	// Tombstones included: a deleted agent that was simply omitted would be
-	// handed straight back by whichever peer still held the live record.
-	agents, err := svc.Store().AgentsAll(ctx)
-	if err != nil {
-		return SyncResponse{}, err
-	}
-	for i := range agents {
-		res.Envelopes = append(res.Envelopes, Envelope{Kind: KindAgent, Agent: &agents[i]})
-	}
-	templates, err := svc.Store().TemplatesAll(ctx)
-	if err != nil {
-		return SyncResponse{}, err
-	}
-	for i := range templates {
-		res.Envelopes = append(res.Envelopes, Envelope{Kind: KindTemplate, Template: &templates[i]})
+	if metadata {
+		if res.Envelopes, err = appendMetadata(ctx, svc, res.Envelopes); err != nil {
+			return SyncResponse{}, err
+		}
 	}
 
 	remaining := limit
@@ -289,24 +274,76 @@ func syncBatch(ctx context.Context, svc *room.Service, have map[string]int64, li
 
 	// Presence last: it is soft state, and a peer that has not caught up on
 	// messages has no use for who is in a room yet.
-	if !res.More {
-		for _, rm := range rooms {
-			if rm.State.Gone() {
-				continue // nobody is in a deleted room
-			}
-			people, err := svc.LocalPresence(ctx, rm.ID)
-			if err != nil {
-				return SyncResponse{}, err
-			}
-			res.Envelopes = append(res.Envelopes, Envelope{
-				Kind: KindPresence,
-				Presence: &PresenceState{
-					Node: svc.Identity().NodeID, Room: rm.ID, Participants: people,
-				},
-			})
+	if metadata && !res.More {
+		if res.Envelopes, err = appendPresence(ctx, svc, res.Envelopes); err != nil {
+			return SyncResponse{}, err
 		}
 	}
 	return res, nil
+}
+
+// appendMetadata adds every record this replica holds, tombstones included.
+//
+// Rooms first: a message for a room the caller has never heard of is of little
+// use to it, and room records are few. Tombstones of every kind go too: a
+// deleted record that was simply omitted would be handed straight back by
+// whichever peer still held the live one.
+func appendMetadata(ctx context.Context, svc *room.Service, envs []Envelope) ([]Envelope, error) {
+	rooms, err := svc.Store().RoomsAll(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range rooms {
+		envs = append(envs, Envelope{Kind: KindRoom, Room: &rooms[i]})
+	}
+	nodes, err := svc.Store().Nodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range nodes {
+		n := nodes[i]
+		n.Self = false // meaningful only to whoever served it
+		envs = append(envs, Envelope{Kind: KindNode, Node: &n})
+	}
+	agents, err := svc.Store().AgentsAll(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range agents {
+		envs = append(envs, Envelope{Kind: KindAgent, Agent: &agents[i]})
+	}
+	templates, err := svc.Store().TemplatesAll(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for i := range templates {
+		envs = append(envs, Envelope{Kind: KindTemplate, Template: &templates[i]})
+	}
+	return envs, nil
+}
+
+// appendPresence adds who this node has in each live room.
+func appendPresence(ctx context.Context, svc *room.Service, envs []Envelope) ([]Envelope, error) {
+	rooms, err := svc.Store().RoomsAll(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, rm := range rooms {
+		if rm.State.Gone() {
+			continue // nobody is in a deleted room
+		}
+		people, err := svc.LocalPresence(ctx, rm.ID)
+		if err != nil {
+			return nil, err
+		}
+		envs = append(envs, Envelope{
+			Kind: KindPresence,
+			Presence: &PresenceState{
+				Node: svc.Identity().NodeID, Room: rm.ID, Participants: people,
+			},
+		})
+	}
+	return envs, nil
 }
 
 // handlePush applies envelopes a peer sent us.
@@ -364,7 +401,11 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 		case <-ticker.C:
 			batch, err := presenceEnvelopes(r.Context(), h.svc)
 			if err != nil {
-				return // reconnect and catch up instead of silently expiring peers
+				// Ending the stream makes the peer reconnect and catch up,
+				// rather than letting our participants quietly expire there.
+				// Say why, or the only trace is a link flapping at the far end.
+				h.log.Warn("reading local presence for the peer stream", "peer", peer, "err", err)
+				return
 			}
 			for _, env := range batch {
 				body, err := json.Marshal(env)

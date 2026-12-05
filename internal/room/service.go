@@ -80,7 +80,14 @@ func New(st *store.Store, id chat.Identity, ttl time.Duration, log *slog.Logger)
 		return nil, fmt.Errorf("restore clock: %w", err)
 	}
 	clock := hlc.New(id.NodeID)
-	clock.Restore(local)
+	if !clock.Restore(local) && !local.IsZero() {
+		// This node's own past is further ahead than any clock we would
+		// believe. Carrying it on would be worse than the misordering: see
+		// Clock.Restore.
+		log.Warn("not restoring the clock: the newest local stamp is beyond the drift bound; "+
+			"messages posted before this restart will sort after new ones until real time passes them",
+			"stamp", local.String(), "ahead", local.Time().Sub(time.Now()).Round(time.Second))
+	}
 	if !remote.IsZero() {
 		if _, err := clock.Observe(remote); err != nil {
 			return nil, fmt.Errorf("restore remote clock: %w", err)

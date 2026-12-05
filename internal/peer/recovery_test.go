@@ -1,12 +1,16 @@
 package peer
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
 	"testing"
 	"time"
 
 	"chatagents/internal/chat"
+	"chatagents/internal/hlc"
 	"chatagents/internal/room"
 )
 
@@ -125,4 +129,120 @@ func TestOneWayLinkRefreshesPresenceInBothDirections(t *testing.T) {
 		pb, _ := b.svc.Participants(ctx, roomID)
 		return len(pa) == 0 && len(pb) == 0
 	})
+}
+
+// A node restored from an old backup holds fewer of its own messages than its
+// peers do. It is the sole author of that stream and refuses every entry of it
+// from a peer, so a peer offering the rest back would make every catch-up round
+// a refused batch and the link would never come up. Neither side offers a node
+// its own stream.
+func TestANodeMissingItsOwnHistoryStillLinks(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	a, b := newNode(t, "a"), newNode(t, "b")
+	rm, err := a.svc.CreateRoom(ctx, "lounge", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const kept, total = 20, syncLimit + 50
+	for i := 0; i < total; i++ {
+		a.post(rm.ID, "alice", fmt.Sprintf("a history %d", i))
+	}
+	a.start(ctx, b)
+	eventually(t, "b to hold a's history", func() bool {
+		n, _ := b.svc.Store().CountMessages(ctx, rm.ID)
+		return n == total
+	})
+
+	// Roll a back to an older copy of itself while b is out of reach.
+	b.sever()
+	eventually(t, "link down", func() bool {
+		for _, status := range a.mgr.Status() {
+			if status.Connected {
+				return false
+			}
+		}
+		return true
+	})
+	db := a.svc.Store().DB()
+	if _, err := db.ExecContext(ctx, `DELETE FROM messages WHERE node_id = ? AND seq > ?`, a.nodeID(), kept); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE streams SET contiguous = ?, highest = ? WHERE node_id = ?`, kept, kept, a.nodeID()); err != nil {
+		t.Fatal(err)
+	}
+	b.heal()
+
+	eventually(t, "the link to come back up", func() bool {
+		for _, status := range a.mgr.Status() {
+			if status.Connected {
+				return true
+			}
+		}
+		return false
+	})
+	// Still a working link in the direction that can work.
+	b.post(rm.ID, "bob", "from b after the restore")
+	eventually(t, "b's message to reach a", func() bool {
+		msgs, _ := a.svc.Messages(ctx, rm.ID, hlc.Stamp{}, 0)
+		for _, m := range msgs {
+			if m.Text == "from b after the restore" {
+				return true
+			}
+		}
+		return false
+	})
+	n, _ := a.svc.Store().CountMessages(ctx, rm.ID)
+	if n != kept+1 {
+		t.Fatalf("a holds %d messages; its own stream must not be refilled by a peer", n)
+	}
+}
+
+// An older build does not know to leave its own stream out of a sync request,
+// so the answering side leaves it out for it.
+func TestSyncNeverOffersACallerItsOwnStream(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	a, b := newNode(t, "a"), newNode(t, "b")
+	rm, err := a.svc.CreateRoom(ctx, "lounge", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.post(rm.ID, "alice", "a's own")
+	if _, err := b.svc.CreateRoom(ctx, "lounge", ""); err != nil {
+		t.Fatal(err)
+	}
+	b.post(rm.ID, "bob", "b's own")
+	a.start(ctx, b)
+	eventually(t, "a to hold b's message", func() bool {
+		n, _ := a.svc.Store().CountMessages(ctx, rm.ID)
+		return n == 2
+	})
+
+	body, _ := json.Marshal(SyncRequest{Have: map[string]int64{}})
+	req, err := http.NewRequest(http.MethodPost, a.server.URL+"/peer/sync", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set(HeaderNode, b.nodeID())
+	resp, err := a.server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var res SyncResponse
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+		t.Fatal(err)
+	}
+	var offered []string
+	for _, env := range res.Envelopes {
+		if env.Kind == KindMessage {
+			offered = append(offered, env.Message.Node)
+		}
+	}
+	if len(offered) != 1 || offered[0] != a.nodeID() {
+		t.Fatalf("a offered b the streams %v; b's own must be left out", offered)
+	}
 }
