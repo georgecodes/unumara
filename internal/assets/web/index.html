@@ -277,6 +277,18 @@
               </label>
 
               <label>
+                Room
+                <select v-model="agentForm.room" :disabled="busy">
+                  <option v-for="r in agentRoomChoices" :key="r.id" :value="r.id">
+                    {{ r.name }}{{ r.ambiguous ? ' (' + r.madeBy + ')' : '' }}{{ r.state !== 'open' ? ' — ' + r.state : '' }}
+                  </option>
+                </select>
+                <span v-if="agentMoving" class="muted small">
+                  Saving moves it: it leaves the room it is in and joins this one, and both rooms see that.
+                </span>
+              </label>
+
+              <label>
                 Model
                 <select v-model="agentForm.model" :disabled="busy">
                   <option value="" disabled>Choose a model…</option>
@@ -328,7 +340,7 @@
             </details>
 
             <div class="row">
-              <button type="submit" :disabled="busy || !agentForm.name || !agentForm.model">
+              <button type="submit" :disabled="busy || !agentForm.name || !agentForm.model || !agentForm.room">
                 {{ busy ? 'Saving…' : (agentForm.id ? 'Save' : 'Create') }}
               </button>
               <button type="button" class="ghost" @click="cancelAgentForm" :disabled="busy">Cancel</button>

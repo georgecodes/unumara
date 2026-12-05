@@ -1552,3 +1552,81 @@ func TestAFumbledPassTokenIsStillAPass(t *testing.T) {
 		}
 	}
 }
+
+// Moving an agent is an edit to its record, and the supervisor treats it like
+// any other: the running agent is torn down and started again. What matters is
+// that the teardown happens in the old room and the start in the new one, so
+// each room sees the agent go or arrive, and the agent carries nothing over.
+func TestMovingAnAgentTakesItFromOneRoomToAnother(t *testing.T) {
+	svc, lounge, ctx := newRoomService(t)
+	study, err := svc.CreateRoom(ctx, "study", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, llm := newFakeLLM(t, nil, reply{text: "fine"})
+	sup := NewSupervisor(svc, llm, Options{Log: quietLog()})
+	runCtx, cancel := context.WithCancel(ctx)
+	go sup.Run(runCtx)
+	t.Cleanup(cancel)
+
+	params := chat.DefaultAgentParams()
+	params.Greet = false
+	created, err := svc.CreateAgent(ctx, room.AgentSpec{
+		Room: lounge.ID, Name: "marina", Model: "test-model", Params: &params,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForAgent(t, svc, lounge.ID, "marina")
+
+	if _, err := svc.UpdateAgent(ctx, created.ID, room.AgentSpec{Room: study.ID}); err != nil {
+		t.Fatal(err)
+	}
+
+	eventually(t, "the agent to leave the lounge", func() bool {
+		people, _ := svc.Participants(ctx, lounge.ID)
+		return len(people) == 0
+	})
+	waitForAgent(t, svc, study.ID, "marina")
+
+	// Both rooms were told, as they would be of anyone else.
+	lastNotice := func(roomID string) string {
+		msgs, err := svc.Messages(ctx, roomID, hlc.Stamp{}, chat.PageSize)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if msgs[i].Kind == chat.KindNotice {
+				return msgs[i].Text
+			}
+		}
+		return ""
+	}
+	if got := lastNotice(lounge.ID); got != "marina left" {
+		t.Errorf("the lounge's last notice = %q, want %q", got, "marina left")
+	}
+	if got := lastNotice(study.ID); got != "marina joined" {
+		t.Errorf("the study's last notice = %q, want %q", got, "marina joined")
+	}
+
+	// It now answers in the study, and the record says so.
+	if _, err := svc.Post(ctx, study.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}, "@marina settled in?"); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "a reply in the study", func() bool {
+		msgs, _ := svc.Messages(ctx, study.ID, hlc.Stamp{}, chat.PageSize)
+		for _, m := range msgs {
+			if m.Author == "marina" && m.Kind == chat.KindChat {
+				return true
+			}
+		}
+		return false
+	})
+	statuses, err := sup.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(statuses) != 1 || statuses[0].Agent.Room != study.ID || statuses[0].State == chat.RunStopped {
+		t.Errorf("status after the move = %+v", statuses)
+	}
+}

@@ -1726,3 +1726,58 @@ func TestTemplatesReplicateAndSettle(t *testing.T) {
 		}
 	}
 }
+
+// Moving an agent into a room that has not yet replicated to its home node is
+// the same race as creating one there, and is covered the same way: the room
+// record travels with the write. Unlinked nodes again, so replication cannot
+// supply the room behind the test's back.
+func TestAgentMoveCarriesTheRoomToItsHomeNode(t *testing.T) {
+	ctx := context.Background()
+	studio, barn := newNode(t, "studio"), newNode(t, "barn")
+
+	lounge, err := barn.svc.CreateRoom(ctx, "lounge", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	agent, err := barn.svc.CreateAgent(ctx, room.AgentSpec{Room: lounge.ID, Name: "marina", Model: "m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	study, err := studio.svc.CreateRoom(ctx, "study", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := barn.svc.Room(ctx, study.ID); err == nil {
+		t.Fatal("barn already knows the room; the test would prove nothing")
+	}
+
+	res := barn.agentWrite(t, AgentWrite{
+		Op: OpUpdate, ID: agent.ID, Spec: room.AgentSpec{Room: study.ID},
+	})
+	if res.Error == "" {
+		t.Fatal("barn moved an agent into a room it had never heard of")
+	}
+	if res.Status != 404 || !strings.Contains(res.Error, study.ID) {
+		t.Errorf("refusal = %d %q; it should be a 404 naming the room", res.Status, res.Error)
+	}
+
+	res = barn.agentWrite(t, AgentWrite{
+		Op: OpUpdate, ID: agent.ID, Spec: room.AgentSpec{Room: study.ID}, Room: &study,
+	})
+	if res.Error != "" {
+		t.Fatalf("moving an agent with the room carried: %s", res.Error)
+	}
+	if res.Agent == nil || res.Agent.Room != study.ID {
+		t.Fatalf("moved agent = %+v", res.Agent)
+	}
+	got, err := barn.svc.Agent(ctx, agent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Room != study.ID {
+		t.Errorf("barn's record is in %q, want %q", got.Room, study.ID)
+	}
+	if _, err := barn.svc.Room(ctx, study.ID); err != nil {
+		t.Errorf("barn did not learn the carried room: %v", err)
+	}
+}

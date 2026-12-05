@@ -588,6 +588,13 @@ paths:
         in the room, so applying them in place would leave it half-changed. It
         leaves and rejoins, which the room sees.
 
+        A different `room` moves the agent. It is an ordinary edit of the
+        record — forwarded to the home node, replicated like any other — and
+        the restart does the rest: the agent leaves the room it was in and
+        joins the new one, so each room sees it go or arrive. The room record
+        travels with a forwarded write, as on a create, so a room made moments
+        ago on this node can be moved into before it has replicated.
+
         `home` cannot be changed — moving an agent to another machine means
         deleting it and creating it there, since the new record could only be
         written by the node that would run it.
@@ -609,7 +616,7 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
-          description: No such agent.
+          description: No such agent, or no such room to move it to. The message says which.
           content:
             application/json:
               schema:
@@ -1115,6 +1122,11 @@ components:
           description: Node that runs the agent. Create only; defaults to the node serving the request.
         room:
           type: string
+          description: |
+            The room the agent takes part in. On an update, a different room
+            moves the agent: it leaves the room it was in and joins this one,
+            and both rooms see it go and arrive. Must exist on the node
+            serving the request.
         name:
           $ref: '#/components/schemas/Name'
         model:
