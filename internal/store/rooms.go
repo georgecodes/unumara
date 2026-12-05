@@ -1,0 +1,288 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"strings"
+	"time"
+
+	"chatagents/internal/chat"
+	"chatagents/internal/hlc"
+)
+
+// CreateRoom makes a room on this node and returns it. Room names are unique
+// across the cluster by convention and by this node's index; two nodes creating
+// the same name simultaneously is settled by UpsertRoom when they meet.
+func (s *Store) CreateRoom(ctx context.Context, name, topic, createdBy string, stamp hlc.Stamp) (chat.Room, error) {
+	id, err := newID()
+	if err != nil {
+		return chat.Room{}, err
+	}
+	r := chat.Room{
+		ID:        id,
+		Name:      name,
+		Topic:     topic,
+		State:     chat.RoomOpen,
+		CreatedBy: createdBy,
+		CreatedAt: stamp.Time(),
+		Updated:   stamp,
+	}
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO rooms (room_id, name, topic, state, created_by, created_at, updated)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		r.ID, r.Name, r.Topic, string(r.State), r.CreatedBy, r.CreatedAt.UnixMilli(), r.Updated.String())
+	if err != nil {
+		if isUniqueViolation(err) {
+			return chat.Room{}, ErrRoomExists
+		}
+		return chat.Room{}, err
+	}
+	return r, nil
+}
+
+// UpsertRoom applies a room record replicated from another node. Room metadata
+// is the one piece of state more than one node may write, so it settles by
+// last-writer-wins on the record's own stamp: deterministic, and identical on
+// every replica regardless of arrival order. It reports whether anything
+// changed.
+func (s *Store) UpsertRoom(ctx context.Context, r chat.Room) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	var storedUpdated string
+	err = tx.QueryRowContext(ctx, `SELECT updated FROM rooms WHERE room_id = ?`, r.ID).Scan(&storedUpdated)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO rooms (room_id, name, topic, state, created_by, created_at, updated)
+			VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			r.ID, r.Name, r.Topic, string(r.State), r.CreatedBy,
+			r.CreatedAt.UnixMilli(), r.Updated.String()); err != nil {
+			return false, err
+		}
+		return true, tx.Commit()
+	case err != nil:
+		return false, err
+	}
+
+	stored, err := hlc.ParseStamp(storedUpdated)
+	if err != nil {
+		// A record we cannot read the stamp of is one we should let the
+		// incoming copy replace.
+		stored = hlc.Stamp{}
+	}
+	if !stored.Before(r.Updated) {
+		return false, tx.Commit()
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE rooms SET name = ?, topic = ?, state = ?, updated = ? WHERE room_id = ?`,
+		r.Name, r.Topic, string(r.State), r.Updated.String(), r.ID); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
+// Room returns one room by id.
+func (s *Store) Room(ctx context.Context, id string) (chat.Room, error) {
+	return s.room(ctx, `WHERE room_id = ?`, id)
+}
+
+// RoomByName returns one room by name, compared case-insensitively.
+func (s *Store) RoomByName(ctx context.Context, name string) (chat.Room, error) {
+	return s.room(ctx, `WHERE name = ? COLLATE NOCASE`, name)
+}
+
+func (s *Store) room(ctx context.Context, where string, arg any) (chat.Room, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT room_id, name, topic, state, created_by, created_at, updated FROM rooms `+where, arg)
+	if err != nil {
+		return chat.Room{}, err
+	}
+	defer rows.Close()
+	rooms, err := scanRooms(rows)
+	if err != nil {
+		return chat.Room{}, err
+	}
+	if len(rooms) == 0 {
+		return chat.Room{}, ErrNotFound
+	}
+	return rooms[0], nil
+}
+
+// Rooms lists every room this replica holds, newest first.
+func (s *Store) Rooms(ctx context.Context) ([]chat.Room, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT room_id, name, topic, state, created_by, created_at, updated FROM rooms
+		ORDER BY created_at DESC, room_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanRooms(rows)
+}
+
+// SetRoomMeta updates a room's mutable metadata and stamps the change. Passing
+// the zero value for name or topic leaves it alone; state must be valid.
+func (s *Store) SetRoomMeta(ctx context.Context, id, name, topic string, state chat.RoomState, stamp hlc.Stamp) (chat.Room, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return chat.Room{}, err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT room_id, name, topic, state, created_by, created_at, updated FROM rooms WHERE room_id = ?`, id)
+	if err != nil {
+		return chat.Room{}, err
+	}
+	found, err := scanRooms(rows)
+	rows.Close()
+	if err != nil {
+		return chat.Room{}, err
+	}
+	if len(found) == 0 {
+		return chat.Room{}, ErrNotFound
+	}
+	r := found[0]
+	if name != "" {
+		r.Name = name
+	}
+	if topic != "" {
+		r.Topic = topic
+	}
+	if state != "" {
+		r.State = state
+	}
+	r.Updated = stamp
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE rooms SET name = ?, topic = ?, state = ?, updated = ? WHERE room_id = ?`,
+		r.Name, r.Topic, string(r.State), r.Updated.String(), r.ID); err != nil {
+		if isUniqueViolation(err) {
+			return chat.Room{}, ErrRoomExists
+		}
+		return chat.Room{}, err
+	}
+	return r, tx.Commit()
+}
+
+func scanRooms(rows *sql.Rows) ([]chat.Room, error) {
+	out := []chat.Room{}
+	for rows.Next() {
+		var r chat.Room
+		var state, updated string
+		var createdAt int64
+		if err := rows.Scan(&r.ID, &r.Name, &r.Topic, &state, &r.CreatedBy, &createdAt, &updated); err != nil {
+			return nil, err
+		}
+		r.State = chat.RoomState(state)
+		r.CreatedAt = time.UnixMilli(createdAt)
+		r.Updated, _ = hlc.ParseStamp(updated)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// UpsertNode records what is known about a node in the cluster. Like rooms it
+// settles by last-writer-wins on the stamp, but unlike rooms a node is the only
+// author of its own record, so the rule only ever discards a stale copy that
+// arrived late by a longer path.
+func (s *Store) UpsertNode(ctx context.Context, n chat.Node) (bool, error) {
+	models, err := json.Marshal(nonNil(n.Models))
+	if err != nil {
+		return false, err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	var storedUpdated string
+	err = tx.QueryRowContext(ctx, `SELECT updated FROM nodes WHERE node_id = ?`, n.ID).Scan(&storedUpdated)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	if err == nil {
+		stored, perr := hlc.ParseStamp(storedUpdated)
+		if perr == nil && !stored.Before(n.Updated) {
+			// Still worth recording that we heard from it just now.
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE nodes SET last_seen = ? WHERE node_id = ?`,
+				n.LastSeen.UnixMilli(), n.ID); err != nil {
+				return false, err
+			}
+			return false, tx.Commit()
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO nodes (node_id, name, addr, models, last_seen, updated)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(node_id) DO UPDATE SET
+			name = excluded.name, addr = excluded.addr, models = excluded.models,
+			last_seen = excluded.last_seen, updated = excluded.updated`,
+		n.ID, n.Name, n.Addr, string(models), n.LastSeen.UnixMilli(), n.Updated.String()); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
+// Nodes lists the cluster as this replica understands it, by name.
+func (s *Store) Nodes(ctx context.Context) ([]chat.Node, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT node_id, name, addr, models, last_seen, updated FROM nodes
+		ORDER BY name COLLATE NOCASE, node_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []chat.Node{}
+	for rows.Next() {
+		var n chat.Node
+		var models, updated string
+		var lastSeen int64
+		if err := rows.Scan(&n.ID, &n.Name, &n.Addr, &models, &lastSeen, &updated); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal([]byte(models), &n.Models); err != nil || n.Models == nil {
+			n.Models = []string{}
+		}
+		n.LastSeen = time.UnixMilli(lastSeen)
+		n.Updated, _ = hlc.ParseStamp(updated)
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+// NodeNames maps node ids to names, for qualifying colliding participant
+// names.
+func (s *Store) NodeNames(ctx context.Context) (map[string]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT node_id, name FROM nodes`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := map[string]string{}
+	for rows.Next() {
+		var id, name string
+		if err := rows.Scan(&id, &name); err != nil {
+			return nil, err
+		}
+		out[id] = name
+	}
+	return out, rows.Err()
+}
+
+// isUniqueViolation reports whether err is a sqlite uniqueness failure. The
+// driver does not export a typed error for it, so the message is all there is
+// to go on.
+func isUniqueViolation(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed")
+}

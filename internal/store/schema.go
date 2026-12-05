@@ -1,0 +1,95 @@
+package store
+
+// migrations are applied in order, once each, tracked by user_version. Append
+// to this list; never edit or reorder an entry that has shipped.
+//
+// The shape to keep in mind while reading: every node holds a full replica of
+// every room, and a message's identity is (node_id, seq) — the node that
+// authored it and that node's own monotonic counter. Nothing is ever written on
+// behalf of another node, so these tables only ever grow by local append or by
+// idempotent insert of a replicated row.
+var migrations = []string{
+	// 1 — core replica
+	`
+-- This node's own identity, written once on first run.
+CREATE TABLE local (
+	id         INTEGER PRIMARY KEY CHECK (id = 1),
+	node_id    TEXT NOT NULL,
+	node_name  TEXT NOT NULL,
+	created_at INTEGER NOT NULL
+);
+
+-- Every node known to the cluster, ourselves included. Last-writer-wins on
+-- the record's own stamp, since a node is the only author of its own row.
+CREATE TABLE nodes (
+	node_id   TEXT PRIMARY KEY,
+	name      TEXT NOT NULL,
+	addr      TEXT NOT NULL DEFAULT '',
+	models    TEXT NOT NULL DEFAULT '[]',
+	last_seen INTEGER NOT NULL DEFAULT 0,
+	updated   TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE rooms (
+	room_id    TEXT PRIMARY KEY,
+	name       TEXT NOT NULL,
+	topic      TEXT NOT NULL DEFAULT '',
+	state      TEXT NOT NULL DEFAULT 'open',
+	created_by TEXT NOT NULL,
+	created_at INTEGER NOT NULL,
+	updated    TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX rooms_by_name ON rooms (name COLLATE NOCASE);
+
+-- wall and logical are the hybrid logical clock; the stamp's node component is
+-- node_id, so it is not stored twice.
+CREATE TABLE messages (
+	node_id     TEXT NOT NULL,
+	seq         INTEGER NOT NULL,
+	room_id     TEXT NOT NULL,
+	wall        INTEGER NOT NULL,
+	logical     INTEGER NOT NULL,
+	kind        TEXT NOT NULL DEFAULT 'chat',
+	author      TEXT NOT NULL,
+	author_kind TEXT NOT NULL DEFAULT 'human',
+	agent_id    TEXT NOT NULL DEFAULT '',
+	text        TEXT NOT NULL,
+	mentions    TEXT NOT NULL DEFAULT '[]',
+	recipient   TEXT NOT NULL DEFAULT '',
+	PRIMARY KEY (node_id, seq)
+);
+-- The one read path that matters: a room's log in cluster order.
+CREATE INDEX messages_in_order ON messages (room_id, wall, logical, node_id);
+
+-- Per-origin replication progress. highest is the furthest seq held; contiguous
+-- is the furthest with no gap beneath it, which is what a peer must be asked to
+-- resume from. They differ whenever rows arrive out of order.
+CREATE TABLE streams (
+	node_id    TEXT PRIMARY KEY,
+	contiguous INTEGER NOT NULL DEFAULT 0,
+	highest    INTEGER NOT NULL DEFAULT 0
+);
+
+-- Who is in which room, across all nodes. Presence, not authorisation.
+CREATE TABLE participants (
+	room_id   TEXT NOT NULL,
+	node_id   TEXT NOT NULL,
+	name      TEXT NOT NULL,
+	kind      TEXT NOT NULL DEFAULT 'human',
+	agent_id  TEXT NOT NULL DEFAULT '',
+	last_seen INTEGER NOT NULL,
+	PRIMARY KEY (room_id, node_id, name)
+);
+
+-- Browser sessions. Node-local and deliberately not replicated: a token is a
+-- credential for one node, and a name is unique only within the node that
+-- issued it. Cluster-wide collisions are disambiguated on display.
+CREATE TABLE sessions (
+	token      TEXT PRIMARY KEY,
+	name       TEXT NOT NULL,
+	created_at INTEGER NOT NULL,
+	last_seen  INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX sessions_by_name ON sessions (name COLLATE NOCASE);
+`,
+}

@@ -1,0 +1,779 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"chatagents/internal/chat"
+	"chatagents/internal/hlc"
+)
+
+var epoch = time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+
+func openTest(t *testing.T) (*Store, context.Context) {
+	t.Helper()
+	s, err := Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { s.Close() })
+	s.SetClock(func() time.Time { return epoch })
+	return s, context.Background()
+}
+
+// stamp builds a stamp for tests: ms offset from epoch, logical counter, node.
+func stamp(node string, msOffset int64, logical uint32) hlc.Stamp {
+	return hlc.Stamp{Wall: epoch.Add(time.Duration(msOffset) * time.Millisecond).UnixMilli(),
+		Logical: logical, Node: node}
+}
+
+func msg(node string, msOffset int64, logical uint32, room, text string) chat.Message {
+	return chat.Message{
+		Node: node, Room: room, Stamp: stamp(node, msOffset, logical),
+		Kind: chat.KindChat, Author: "someone", AuthorKind: chat.AuthorHuman, Text: text,
+	}
+}
+
+func TestOpenIsIdempotentAndMigratesOnce(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+	for i := range 3 {
+		s, err := Open(path)
+		if err != nil {
+			t.Fatalf("open %d: %v", i, err)
+		}
+		var version int
+		if err := s.DB().QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+			t.Fatal(err)
+		}
+		if version != len(migrations) {
+			t.Errorf("open %d: user_version = %d, want %d", i, version, len(migrations))
+		}
+		s.Close()
+	}
+}
+
+func TestOpenRefusesNewerSchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB().Exec("PRAGMA user_version = 99"); err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+
+	if _, err := Open(path); err == nil {
+		t.Fatal("opening a database from a newer binary should fail, not silently downgrade")
+	}
+}
+
+func TestIdentityIsMintedOnceAndRenameable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	first, err := s.Identity(ctx, "studio")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.NodeID == "" || first.Name != "studio" {
+		t.Fatalf("identity = %+v", first)
+	}
+	s.Close()
+
+	// Reopening keeps the id, and renaming the node does not change it.
+	s2, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	again, err := s2.Identity(ctx, "barn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.NodeID != first.NodeID {
+		t.Errorf("node id changed across restart: %q then %q", first.NodeID, again.NodeID)
+	}
+	if again.Name != "barn" {
+		t.Errorf("name = %q, want the new %q", again.Name, "barn")
+	}
+}
+
+func TestAppendLocalAssignsGaplessSequence(t *testing.T) {
+	s, ctx := openTest(t)
+	for i := range 5 {
+		got, err := s.AppendLocal(ctx, msg("n1", int64(i), 0, "r1", "hello"))
+		if err != nil {
+			t.Fatalf("append %d: %v", i, err)
+		}
+		if want := int64(i + 1); got.Seq != want {
+			t.Errorf("append %d: seq = %d, want %d", i, got.Seq, want)
+		}
+	}
+	// A second node's stream numbers independently from one.
+	got, err := s.AppendLocal(ctx, msg("n2", 10, 0, "r1", "hi"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Seq != 1 {
+		t.Errorf("second node's first seq = %d, want 1", got.Seq)
+	}
+}
+
+func TestAppendRejectsForeignStamp(t *testing.T) {
+	s, ctx := openTest(t)
+	m := msg("n1", 0, 0, "r1", "hello")
+	m.Stamp.Node = "n2" // a stamp this node did not issue
+	if _, err := s.AppendLocal(ctx, m); err == nil {
+		t.Fatal("appending a message stamped by another node should fail")
+	}
+	m2 := msg("n1", 0, 0, "r1", "hello")
+	m2.Node = ""
+	if _, err := s.AppendLocal(ctx, m2); err == nil {
+		t.Fatal("appending a message with no node should fail")
+	}
+}
+
+// Peers forward each other's traffic, so the same message arrives more than
+// once by design. Re-delivery must be free.
+func TestInsertRemoteIsIdempotent(t *testing.T) {
+	s, ctx := openTest(t)
+	m := msg("n2", 0, 0, "r1", "from the barn")
+	m.Seq = 1
+
+	isNew, err := s.InsertRemote(ctx, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !isNew {
+		t.Error("first insert should report the message as new")
+	}
+	for i := range 3 {
+		isNew, err := s.InsertRemote(ctx, m)
+		if err != nil {
+			t.Fatalf("re-insert %d: %v", i, err)
+		}
+		if isNew {
+			t.Errorf("re-insert %d reported the message as new", i)
+		}
+	}
+	if n, err := s.CountMessages(ctx, "r1"); err != nil || n != 1 {
+		t.Errorf("count = %d (err %v), want exactly 1 row", n, err)
+	}
+}
+
+func TestInsertRemoteRejectsMessageWithoutIdentity(t *testing.T) {
+	s, ctx := openTest(t)
+	m := msg("n2", 0, 0, "r1", "x") // Seq left at 0
+	if _, err := s.InsertRemote(ctx, m); err == nil {
+		t.Fatal("inserting a replicated message with no seq should fail")
+	}
+}
+
+// The watermark a peer resumes from must never skip a hole.
+func TestStreamWatermarksTrackGaps(t *testing.T) {
+	s, ctx := openTest(t)
+	insert := func(seq int64) {
+		t.Helper()
+		m := msg("n2", seq, 0, "r1", "x")
+		m.Seq = seq
+		if _, err := s.InsertRemote(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(what string, contiguous, highest int64) {
+		t.Helper()
+		streams, err := s.Streams(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := streams["n2"]
+		if got.Contiguous != contiguous || got.Highest != highest {
+			t.Errorf("%s: stream = %+v, want contiguous %d highest %d",
+				what, got, contiguous, highest)
+		}
+	}
+
+	insert(1)
+	check("in order", 1, 1)
+
+	// 2 is lost in flight; 3 and 4 arrive. The resume point must stay at 1.
+	insert(3)
+	insert(4)
+	check("with a hole at 2", 1, 4)
+
+	// The hole is filled, and the watermark jumps the whole run.
+	insert(2)
+	check("hole filled", 4, 4)
+
+	// Out-of-order arrival beyond the watermark leaves it alone.
+	insert(9)
+	check("far ahead", 4, 9)
+	insert(5)
+	check("next in line", 5, 9)
+}
+
+func TestMessagesPageInClusterOrder(t *testing.T) {
+	s, ctx := openTest(t)
+
+	// Interleave two nodes, inserting in an order unrelated to their stamps.
+	type spec struct {
+		node    string
+		ms      int64
+		logical uint32
+		seq     int64
+		text    string
+	}
+	specs := []spec{
+		{"n2", 30, 0, 1, "fourth"},
+		{"n1", 10, 0, 1, "first"},
+		{"n1", 20, 1, 2, "third"},
+		{"n2", 20, 0, 2, "second"},
+	}
+	for _, sp := range specs {
+		m := msg(sp.node, sp.ms, sp.logical, "r1", sp.text)
+		m.Seq = sp.seq
+		if _, err := s.InsertRemote(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got, err := s.Messages(ctx, "r1", hlc.Stamp{}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"first", "second", "third", "fourth"}
+	if len(got) != len(want) {
+		t.Fatalf("got %d messages, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i].Text != want[i] {
+			t.Errorf("position %d = %q, want %q", i, got[i].Text, want[i])
+		}
+	}
+	// The stamp's node component must survive the round trip, or ordering
+	// would not reproduce on another replica.
+	for _, m := range got {
+		if m.Stamp.Node != m.Node {
+			t.Errorf("message %s/%d: stamp node %q != %q", m.Node, m.Seq, m.Stamp.Node, m.Node)
+		}
+	}
+
+	// Paging one at a time from each cursor must visit every message exactly
+	// once, in the same order.
+	var walked []string
+	cursor := hlc.Stamp{}
+	for range len(want) + 1 {
+		page, err := s.Messages(ctx, "r1", cursor, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page) == 0 {
+			break
+		}
+		walked = append(walked, page[0].Text)
+		cursor = page[0].Stamp
+	}
+	if len(walked) != len(want) {
+		t.Fatalf("paging visited %v, want %v", walked, want)
+	}
+	for i := range want {
+		if walked[i] != want[i] {
+			t.Errorf("paged position %d = %q, want %q", i, walked[i], want[i])
+		}
+	}
+}
+
+func TestMessagesTieBreakOnNode(t *testing.T) {
+	s, ctx := openTest(t)
+	// Identical wall and logical: only the node id separates them.
+	for _, node := range []string{"nb", "na"} {
+		m := msg(node, 5, 2, "r1", node)
+		m.Seq = 1
+		if _, err := s.InsertRemote(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.Messages(ctx, "r1", hlc.Stamp{}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].Node != "na" || got[1].Node != "nb" {
+		t.Fatalf("order = %v, want na before nb", []string{got[0].Node, got[1].Node})
+	}
+	// And a cursor at the first must return only the second.
+	rest, err := s.Messages(ctx, "r1", got[0].Stamp, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rest) != 1 || rest[0].Node != "nb" {
+		t.Errorf("resuming after na gave %d messages, want just nb", len(rest))
+	}
+}
+
+func TestMessagesAreScopedToRoom(t *testing.T) {
+	s, ctx := openTest(t)
+	for i, room := range []string{"r1", "r2", "r1"} {
+		m := msg("n1", int64(i), 0, room, room)
+		m.Seq = int64(i + 1)
+		if _, err := s.InsertRemote(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.Messages(ctx, "r1", hlc.Stamp{}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Errorf("r1 has %d messages, want 2", len(got))
+	}
+}
+
+func TestRangeReadsOneNodesStream(t *testing.T) {
+	s, ctx := openTest(t)
+	for i := range 4 {
+		if _, err := s.AppendLocal(ctx, msg("n1", int64(i), 0, "r1", "a")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 2 {
+		if _, err := s.AppendLocal(ctx, msg("n2", int64(i), 0, "r1", "b")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got, err := s.Range(ctx, "n1", 2, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("Range after 2 returned %d, want 2", len(got))
+	}
+	if got[0].Seq != 3 || got[1].Seq != 4 {
+		t.Errorf("seqs = %d,%d, want 3,4", got[0].Seq, got[1].Seq)
+	}
+	if limited, err := s.Range(ctx, "n1", 0, 1); err != nil || len(limited) != 1 || limited[0].Seq != 1 {
+		t.Errorf("limited range = %+v (err %v)", limited, err)
+	}
+}
+
+func TestLatestCursor(t *testing.T) {
+	s, ctx := openTest(t)
+	got, err := s.LatestCursor(ctx, "r1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.IsZero() {
+		t.Errorf("empty room cursor = %s, want the zero stamp", got)
+	}
+
+	last, err := s.AppendLocal(ctx, msg("n1", 5, 0, "r1", "x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AppendLocal(ctx, msg("n1", 1, 0, "r1", "earlier")); err != nil {
+		t.Fatal(err)
+	}
+	got, err = s.LatestCursor(ctx, "r1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != last.Stamp {
+		t.Errorf("cursor = %s, want the newest stamp %s", got, last.Stamp)
+	}
+}
+
+func TestMentionsRoundTripAsEmptySlice(t *testing.T) {
+	s, ctx := openTest(t)
+	m := msg("n1", 0, 0, "r1", "hello")
+	m.Mentions = nil
+	if _, err := s.AppendLocal(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	withMentions := msg("n1", 1, 0, "r1", "@bob hi")
+	withMentions.Mentions = []string{"bob", "alice@barn"}
+	if _, err := s.AppendLocal(ctx, withMentions); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := s.Messages(ctx, "r1", hlc.Stamp{}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got[0].Mentions == nil || len(got[0].Mentions) != 0 {
+		t.Errorf("absent mentions came back as %#v, want an empty slice", got[0].Mentions)
+	}
+	if len(got[1].Mentions) != 2 || got[1].Mentions[1] != "alice@barn" {
+		t.Errorf("mentions = %v, want [bob alice@barn]", got[1].Mentions)
+	}
+}
+
+func TestCreateRoomRejectsDuplicateName(t *testing.T) {
+	s, ctx := openTest(t)
+	if _, err := s.CreateRoom(ctx, "lounge", "chat", "n1", stamp("n1", 0, 0)); err != nil {
+		t.Fatal(err)
+	}
+	_, err := s.CreateRoom(ctx, "LOUNGE", "", "n1", stamp("n1", 1, 0))
+	if !errors.Is(err, ErrRoomExists) {
+		t.Errorf("err = %v, want ErrRoomExists for a name differing only in case", err)
+	}
+}
+
+func TestRoomLookupAndList(t *testing.T) {
+	s, ctx := openTest(t)
+	made, err := s.CreateRoom(ctx, "lounge", "chat", "n1", stamp("n1", 0, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateRoom(ctx, "lab", "", "n1", stamp("n1", 1, 0)); err != nil {
+		t.Fatal(err)
+	}
+
+	byID, err := s.Room(ctx, made.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if byID.Name != "lounge" || byID.State != chat.RoomOpen || byID.Topic != "chat" {
+		t.Errorf("room = %+v", byID)
+	}
+	byName, err := s.RoomByName(ctx, "LOUNGE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if byName.ID != made.ID {
+		t.Errorf("lookup by name gave %q, want %q", byName.ID, made.ID)
+	}
+	if _, err := s.Room(ctx, "nope"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("missing room err = %v, want ErrNotFound", err)
+	}
+	if _, err := s.RoomByName(ctx, "nope"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("missing name err = %v, want ErrNotFound", err)
+	}
+	all, err := s.Rooms(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 2 {
+		t.Errorf("listed %d rooms, want 2", len(all))
+	}
+}
+
+// Room metadata is the one thing two nodes may both write, so arrival order
+// must not decide the outcome.
+func TestUpsertRoomSettlesByStamp(t *testing.T) {
+	s, ctx := openTest(t)
+	base := chat.Room{
+		ID: "room1", Name: "lounge", State: chat.RoomOpen,
+		CreatedBy: "n1", CreatedAt: epoch, Updated: stamp("n1", 10, 0),
+	}
+	if isNew, err := s.UpsertRoom(ctx, base); err != nil || !isNew {
+		t.Fatalf("first upsert: new=%v err=%v", isNew, err)
+	}
+
+	// An older write loses, whenever it turns up.
+	stale := base
+	stale.Topic = "stale topic"
+	stale.State = chat.RoomArchived
+	stale.Updated = stamp("n2", 5, 0)
+	if changed, err := s.UpsertRoom(ctx, stale); err != nil || changed {
+		t.Errorf("stale upsert: changed=%v err=%v, want it ignored", changed, err)
+	}
+	got, _ := s.Room(ctx, "room1")
+	if got.State != chat.RoomOpen || got.Topic != "" {
+		t.Errorf("stale write was applied: %+v", got)
+	}
+
+	// A newer one wins.
+	fresh := base
+	fresh.Topic = "now with a topic"
+	fresh.State = chat.RoomClosed
+	fresh.Updated = stamp("n2", 20, 0)
+	if changed, err := s.UpsertRoom(ctx, fresh); err != nil || !changed {
+		t.Errorf("fresh upsert: changed=%v err=%v, want it applied", changed, err)
+	}
+	got, _ = s.Room(ctx, "room1")
+	if got.State != chat.RoomClosed || got.Topic != "now with a topic" {
+		t.Errorf("newer write was not applied: %+v", got)
+	}
+
+	// Equal stamps are a no-op rather than a flap.
+	if changed, err := s.UpsertRoom(ctx, fresh); err != nil || changed {
+		t.Errorf("replaying the same stamp: changed=%v err=%v, want no change", changed, err)
+	}
+}
+
+func TestSetRoomMeta(t *testing.T) {
+	s, ctx := openTest(t)
+	r, err := s.CreateRoom(ctx, "lounge", "chat", "n1", stamp("n1", 0, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	closed, err := s.SetRoomMeta(ctx, r.ID, "", "", chat.RoomClosed, stamp("n1", 10, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if closed.State != chat.RoomClosed || closed.Name != "lounge" || closed.Topic != "chat" {
+		t.Errorf("closing changed more than the state: %+v", closed)
+	}
+	if closed.State.Accepts() {
+		t.Error("a closed room should not accept messages")
+	}
+
+	// Closing is reversible, unlike the switch this replaces.
+	reopened, err := s.SetRoomMeta(ctx, r.ID, "", "", chat.RoomOpen, stamp("n1", 20, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reopened.State.Accepts() {
+		t.Error("a reopened room should accept messages again")
+	}
+	if !closed.Updated.Before(reopened.Updated) {
+		t.Error("reopening did not advance the stamp")
+	}
+
+	if _, err := s.SetRoomMeta(ctx, "nope", "", "", chat.RoomClosed, stamp("n1", 30, 0)); !errors.Is(err, ErrNotFound) {
+		t.Errorf("err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestSetRoomMetaRejectsDuplicateName(t *testing.T) {
+	s, ctx := openTest(t)
+	if _, err := s.CreateRoom(ctx, "lounge", "", "n1", stamp("n1", 0, 0)); err != nil {
+		t.Fatal(err)
+	}
+	lab, err := s.CreateRoom(ctx, "lab", "", "n1", stamp("n1", 1, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetRoomMeta(ctx, lab.ID, "lounge", "", "", stamp("n1", 2, 0)); !errors.Is(err, ErrRoomExists) {
+		t.Errorf("err = %v, want ErrRoomExists", err)
+	}
+}
+
+func TestUpsertNodeKeepsNewestRecordButAlwaysNotesContact(t *testing.T) {
+	s, ctx := openTest(t)
+	n := chat.Node{
+		ID: "n2", Name: "barn", Addr: "barn:8080",
+		Models: []string{"qwen3.5:4b"}, LastSeen: epoch, Updated: stamp("n2", 10, 0),
+	}
+	if isNew, err := s.UpsertNode(ctx, n); err != nil || !isNew {
+		t.Fatalf("first upsert: new=%v err=%v", isNew, err)
+	}
+
+	stale := n
+	stale.Models = []string{}
+	stale.Name = "old-name"
+	stale.Updated = stamp("n2", 5, 0)
+	stale.LastSeen = epoch.Add(time.Minute)
+	if changed, err := s.UpsertNode(ctx, stale); err != nil || changed {
+		t.Errorf("stale node upsert: changed=%v err=%v, want ignored", changed, err)
+	}
+
+	nodes, err := s.Nodes(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes) != 1 {
+		t.Fatalf("got %d nodes, want 1", len(nodes))
+	}
+	got := nodes[0]
+	if got.Name != "barn" || len(got.Models) != 1 {
+		t.Errorf("stale record was applied: %+v", got)
+	}
+	// Hearing from a node is news even when its record is not.
+	if !got.LastSeen.Equal(epoch.Add(time.Minute)) {
+		t.Errorf("last_seen = %s, want the later contact time", got.LastSeen)
+	}
+
+	names, err := s.NodeNames(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if names["n2"] != "barn" {
+		t.Errorf("NodeNames = %v", names)
+	}
+}
+
+func TestSessionNameIsHeldOnlyWhileActive(t *testing.T) {
+	s, ctx := openTest(t)
+	now := epoch
+	s.SetClock(func() time.Time { return now })
+	const ttl = 2 * time.Minute
+
+	first, err := s.CreateSession(ctx, "alice", ttl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Token == "" {
+		t.Fatal("no token issued")
+	}
+	if _, err := s.CreateSession(ctx, "ALICE", ttl); !errors.Is(err, ErrNameTaken) {
+		t.Errorf("err = %v, want ErrNameTaken while the holder is active", err)
+	}
+
+	// Touching keeps it alive.
+	now = epoch.Add(ttl - time.Second)
+	if _, err := s.TouchSession(ctx, first.Token, ttl); err != nil {
+		t.Fatalf("touch: %v", err)
+	}
+	now = now.Add(ttl - time.Second)
+	if _, err := s.CreateSession(ctx, "alice", ttl); !errors.Is(err, ErrNameTaken) {
+		t.Errorf("err = %v, want the refreshed session to still hold the name", err)
+	}
+
+	// Left alone, the name frees up and the stale token stops working.
+	now = now.Add(ttl + time.Second)
+	if _, err := s.TouchSession(ctx, first.Token, ttl); !errors.Is(err, ErrNotFound) {
+		t.Errorf("stale touch err = %v, want ErrNotFound", err)
+	}
+	second, err := s.CreateSession(ctx, "alice", ttl)
+	if err != nil {
+		t.Fatalf("reclaiming a lapsed name: %v", err)
+	}
+	if second.Token == first.Token {
+		t.Error("reclaiming the name reissued the same token")
+	}
+}
+
+func TestSessionTouchAndDelete(t *testing.T) {
+	s, ctx := openTest(t)
+	const ttl = time.Minute
+	sess, err := s.CreateSession(ctx, "alice", ttl)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := s.TouchSession(ctx, sess.Token, ttl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Name != "alice" {
+		t.Errorf("name = %q, want alice", got.Name)
+	}
+	if _, err := s.TouchSession(ctx, "", ttl); !errors.Is(err, ErrNotFound) {
+		t.Errorf("empty token err = %v, want ErrNotFound", err)
+	}
+	if _, err := s.TouchSession(ctx, "nope", ttl); !errors.Is(err, ErrNotFound) {
+		t.Errorf("unknown token err = %v, want ErrNotFound", err)
+	}
+
+	if err := s.DeleteSession(ctx, sess.Token); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.TouchSession(ctx, sess.Token, ttl); !errors.Is(err, ErrNotFound) {
+		t.Errorf("after delete err = %v, want ErrNotFound", err)
+	}
+	// The name is immediately available again.
+	if _, err := s.CreateSession(ctx, "alice", ttl); err != nil {
+		t.Errorf("name not released by delete: %v", err)
+	}
+	if err := s.DeleteSession(ctx, "nope"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("deleting an unknown token err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestParticipantsLapseRatherThanLinger(t *testing.T) {
+	s, ctx := openTest(t)
+	now := epoch
+	s.SetClock(func() time.Time { return now })
+	const ttl = time.Minute
+
+	here := func(node, name string, kind chat.AuthorKind, at time.Time) chat.Participant {
+		return chat.Participant{Node: node, Name: name, Kind: kind, LastSeen: at}
+	}
+	for _, p := range []chat.Participant{
+		here("n1", "alice", chat.AuthorHuman, epoch),
+		here("n2", "alice", chat.AuthorHuman, epoch),
+		here("n1", "marina", chat.AuthorAgent, epoch),
+	} {
+		if err := s.TouchParticipant(ctx, "r1", p); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got, err := s.Participants(ctx, "r1", ttl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("got %d participants, want 3", len(got))
+	}
+	// Ordered by name, then node, so two alices are stable in the list.
+	if got[0].Name != "alice" || got[0].Node != "n1" || got[1].Node != "n2" || got[2].Name != "marina" {
+		t.Errorf("order = %+v", got)
+	}
+	if got[2].Kind != chat.AuthorAgent {
+		t.Errorf("agent kind not preserved: %+v", got[2])
+	}
+
+	// One of them keeps checking in; the others go quiet.
+	now = epoch.Add(ttl - time.Second)
+	if err := s.TouchParticipant(ctx, "r1", here("n1", "alice", chat.AuthorHuman, now)); err != nil {
+		t.Fatal(err)
+	}
+	now = epoch.Add(ttl + time.Second)
+	got, err = s.Participants(ctx, "r1", ttl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Node != "n1" {
+		t.Fatalf("after lapse got %+v, want only the refreshed alice", got)
+	}
+
+	// Touching must never move last_seen backwards: a late-arriving
+	// replicated presence record is older news than what we already hold.
+	if err := s.TouchParticipant(ctx, "r1", here("n1", "alice", chat.AuthorHuman, epoch)); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.Participants(ctx, "r1", ttl); err != nil || len(got) != 1 {
+		t.Errorf("a stale presence record evicted a live participant: %+v (err %v)", got, err)
+	}
+}
+
+func TestRemoveAndPruneParticipants(t *testing.T) {
+	s, ctx := openTest(t)
+	now := epoch
+	s.SetClock(func() time.Time { return now })
+
+	for _, room := range []string{"r1", "r2"} {
+		if err := s.TouchParticipant(ctx, room, chat.Participant{
+			Node: "n1", Name: "alice", Kind: chat.AuthorHuman, LastSeen: epoch,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rooms, err := s.RoomsWithParticipant(ctx, "n1", "alice", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rooms) != 2 {
+		t.Errorf("alice is in %d rooms, want 2", len(rooms))
+	}
+
+	if err := s.RemoveParticipant(ctx, "r1", "n1", "alice"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.Participants(ctx, "r1", time.Minute); len(got) != 0 {
+		t.Errorf("r1 still has %+v", got)
+	}
+	if got, _ := s.Participants(ctx, "r2", time.Minute); len(got) != 1 {
+		t.Error("removing from one room emptied another")
+	}
+
+	now = epoch.Add(time.Hour)
+	n, err := s.PruneParticipants(ctx, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Errorf("pruned %d rows, want 1", n)
+	}
+}
