@@ -1,0 +1,23 @@
+**/chatagent
+**/chatroom
+# Built binary
+
+# sqlite database and its WAL/shared-memory sidecars (any -db path in the project)
+**/*.db
+**/*.db-shm
+**/*.db-wal
+**/*.db-journal
+
+# Go test and profiling output
+*.test
+*.out
+coverage.*
+
+# Editor and OS droppings
+.DS_Store
+Thumbs.db
+*~
+*.swp
+*.swo
+.idea/
+.vscode/
