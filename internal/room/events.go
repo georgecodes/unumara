@@ -27,6 +27,10 @@ const (
 	// peers at the next greeting, and a model picker on another machine would
 	// sit empty until something reconnected.
 	EventNode EventKind = "node"
+	// EventTemplate carries a changed agent template. It belongs to no room,
+	// so only whole-service subscribers — peer links — hear it; a browser
+	// re-reads the list when it opens the panel.
+	EventTemplate EventKind = "template"
 )
 
 // Event is one change, as delivered to browsers over SSE and to local agents.
@@ -41,12 +45,13 @@ type Event struct {
 	// grows, so "everything since you last looked" always includes it. The
 	// number means nothing on another node, so it travels as the SSE id rather
 	// than in the event body.
-	Arrived      int64              `json:"-"`
-	Message      *chat.Message      `json:"message,omitempty"`
-	RoomInfo     *chat.Room         `json:"room_info,omitempty"`
-	AgentInfo    *chat.Agent        `json:"agent_info,omitempty"`
-	NodeInfo     *chat.Node         `json:"node_info,omitempty"`
-	Participants []chat.Participant `json:"participants,omitempty"`
+	Arrived      int64               `json:"-"`
+	Message      *chat.Message       `json:"message,omitempty"`
+	RoomInfo     *chat.Room          `json:"room_info,omitempty"`
+	AgentInfo    *chat.Agent         `json:"agent_info,omitempty"`
+	NodeInfo     *chat.Node          `json:"node_info,omitempty"`
+	TemplateInfo *chat.AgentTemplate `json:"template_info,omitempty"`
+	Participants []chat.Participant  `json:"participants,omitempty"`
 	// From is the id of the peer node this change was learned from, empty when
 	// it originated here. A peer link skips what it would be sending straight
 	// back to its source, which stops every message bouncing once off each

@@ -32,6 +32,44 @@ export function blankAgent(roomID, homeNode) {
     mode: 'passive',
     enabled: true,
     params: defaultParams(),
+    // template is the saved description the form was filled from, if any.
+    // Client-side only: the form is sent in full, so the server never has
+    // to resolve it, and clearing a field the template set stays cleared.
+    template: '',
+  };
+}
+
+// fillFromTemplate copies a saved description into the form, leaving where the
+// agent will live — its room and home node — alone. The model is taken only if
+// the home node has it: a template saved on the machine with the big GPU
+// describes a model the laptop may not hold, and that is for the operator to
+// resolve, not for the form to pretend otherwise.
+export function fillFromTemplate(form, tpl, models) {
+  form.template = tpl.id;
+  form.name = tpl.name;
+  form.model = (models || []).includes(tpl.model) ? tpl.model : '';
+  form.persona = tpl.persona || '';
+  form.mode = tpl.mode || 'passive';
+  form.params = { ...defaultParams(), ...(tpl.params || {}) };
+  return form;
+}
+
+// templateSpecFrom reduces an agent — the form being edited, or a record from
+// the list — to what a template keeps: everything but where it lives.
+export function templateSpecFrom(source, name) {
+  return {
+    name: (name || source.name || '').trim(),
+    model: source.model || '',
+    persona: source.persona || '',
+    mode: source.mode || 'passive',
+    params: {
+      temperature: Number(source.params.temperature),
+      cooldown_seconds: Number(source.params.cooldown_seconds),
+      history: Number(source.params.history),
+      silence_seconds: Number(source.params.silence_seconds),
+      max_followups: Number(source.params.max_followups),
+      greet: !!source.params.greet,
+    },
   };
 }
 
@@ -48,6 +86,7 @@ export function formFor(agent) {
     mode: agent.mode,
     enabled: agent.enabled,
     params: { ...defaultParams(), ...(agent.params || {}) },
+    template: '',
   };
 }
 

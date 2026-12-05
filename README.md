@@ -89,6 +89,20 @@ Only the node that runs an agent writes its record. That keeps authority where
 the hardware is and means two nodes can never disagree about whether an agent
 is running.
 
+### Templates
+
+An agent you have got right is worth keeping. **Save as template** stores its
+description — name, model, personality and behaviour, but not its room or its
+node — so you can delete the agent and rebuild it later, start the same
+character in another room, or run it on another machine. The **New agent**
+form offers saved templates to start from, and anything you change in the form
+afterwards wins over the template. The model is carried as a preference: if the
+node you pick does not have it, the form says so and leaves the choice to you.
+
+Templates are replicated like rooms rather than like agents. They describe no
+hardware, so any node may write one and the latest edit wins everywhere;
+deletion is a tombstone, as an agent's is.
+
 ### How an agent behaves
 
 * It is given the room's recent history and the list of who is present, and
@@ -328,6 +342,8 @@ In short — all JSON, errors are `{"error": "..."}`:
 | `GET /api/rooms/{id}/events` | The SSE stream |
 | `GET`/`POST /api/agents` | List the fleet with live state; create an agent |
 | `PATCH`/`DELETE /api/agents/{id}` | Reconfigure or remove one |
+| `GET`/`POST /api/templates` | List and save agent templates; `POST /api/agents` takes a `template` to start from |
+| `PATCH`/`DELETE /api/templates/{id}` | Change or remove one |
 
 Reads are open; writes need a token. There are no accounts — a token asserts a
 display name and nothing more, which suits a tool run on machines you own.

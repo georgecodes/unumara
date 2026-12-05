@@ -242,6 +242,13 @@ func (h *Handler) catchUp(r *http.Request, have map[string]int64, limit int) (Sy
 	for i := range agents {
 		res.Envelopes = append(res.Envelopes, Envelope{Kind: KindAgent, Agent: &agents[i]})
 	}
+	templates, err := h.svc.Store().TemplatesAll(ctx)
+	if err != nil {
+		return SyncResponse{}, err
+	}
+	for i := range templates {
+		res.Envelopes = append(res.Envelopes, Envelope{Kind: KindTemplate, Template: &templates[i]})
+	}
 
 	for origin, stream := range ours {
 		from := have[origin]

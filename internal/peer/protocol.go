@@ -36,16 +36,20 @@ const (
 	// KindAgent is an agent's configuration, settled like a room. Only its
 	// home node writes one, so the rule only ever discards a stale copy.
 	KindAgent EnvelopeKind = "agent"
+	// KindTemplate is a saved agent description, settled like a room: any
+	// node may write one, last writer wins.
+	KindTemplate EnvelopeKind = "template"
 )
 
 // Envelope is one unit of replicated state. Exactly one field is set.
 type Envelope struct {
-	Kind     EnvelopeKind   `json:"kind"`
-	Message  *chat.Message  `json:"message,omitempty"`
-	Room     *chat.Room     `json:"room,omitempty"`
-	Node     *chat.Node     `json:"node,omitempty"`
-	Presence *PresenceState `json:"presence,omitempty"`
-	Agent    *chat.Agent    `json:"agent,omitempty"`
+	Kind     EnvelopeKind        `json:"kind"`
+	Message  *chat.Message       `json:"message,omitempty"`
+	Room     *chat.Room          `json:"room,omitempty"`
+	Node     *chat.Node          `json:"node,omitempty"`
+	Presence *PresenceState      `json:"presence,omitempty"`
+	Agent    *chat.Agent         `json:"agent,omitempty"`
+	Template *chat.AgentTemplate `json:"template,omitempty"`
 }
 
 // PresenceState is who a node has in a room, as that node sees it.

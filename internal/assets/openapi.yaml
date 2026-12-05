@@ -69,6 +69,8 @@ tags:
     description: What this node knows of the cluster
   - name: agents
     description: Configuring the LLM participants
+  - name: templates
+    description: Saved agent descriptions, to rebuild or reuse an agent from
 
 paths:
   /api/session:
@@ -552,7 +554,7 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
-          description: No such room.
+          description: No such room, or no such template.
           content:
             application/json:
               schema:
@@ -647,6 +649,132 @@ paths:
                 $ref: '#/components/schemas/Error'
         '503':
           $ref: '#/components/responses/HomeUnreachable'
+
+  /api/templates:
+    get:
+      tags: [templates]
+      summary: Every saved agent template
+      description: |
+        A template is an agent's description with no room and no home node:
+        a name, a model, a personality and the behaviour settings. Templates
+        are replicated like rooms, so one saved on any node is usable from
+        every node.
+      security: []
+      responses:
+        '200':
+          description: The templates, by name.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [templates]
+                properties:
+                  templates:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/AgentTemplate'
+    post:
+      tags: [templates]
+      summary: Save an agent template
+      description: |
+        Written by whichever node serves the request — a template describes no
+        hardware, so unlike an agent there is no home node to forward to.
+        Copies settle last-writer-wins on the record's stamp.
+
+        The name is what an agent made from the template is called by default,
+        so it follows the same rules as an agent's. A model is optional and is
+        a preference rather than a requirement: the node an agent is later
+        built on may not have it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TemplateSpec'
+      responses:
+        '201':
+          description: The template as saved.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentTemplate'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: A template of that name already exists on this node.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/templates/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Template id.
+        schema:
+          type: string
+    patch:
+      tags: [templates]
+      summary: Change a template
+      description: |
+        Omitted fields are left alone. Agents already built from the template
+        are not affected; a template is copied from, not linked to.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TemplateSpec'
+      responses:
+        '200':
+          description: The template as it now stands.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentTemplate'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: No such template.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: The new name is taken.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: That template has been deleted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    delete:
+      tags: [templates]
+      summary: Delete a template
+      description: |
+        The record becomes a tombstone, as a deleted agent's does. Deleting
+        twice is not an error.
+      responses:
+        '204':
+          description: Deleted.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: No such template.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
 
   /api/openapi.yaml:
     get:
@@ -1004,6 +1132,62 @@ components:
           description: Whether the agent should be running. Setting it false stops the agent and takes it out of the room.
         params:
           $ref: '#/components/schemas/AgentParams'
+        template:
+          type: string
+          description: |
+            Id of a saved template to start from. Create only. Fields given
+            here win; anything omitted — name, model, persona, mode, params —
+            is taken from the template. Resolved on the node serving the
+            request before the spec is forwarded anywhere.
+
+    TemplateSpec:
+      type: object
+      description: A requested template. Omitted fields are left alone on an update and defaulted on a create.
+      properties:
+        name:
+          $ref: '#/components/schemas/Name'
+        model:
+          type: string
+          description: Optional. A preference; the node an agent is built on may not have it.
+        persona:
+          type: string
+          maxLength: 8000
+        mode:
+          $ref: '#/components/schemas/AgentMode'
+        params:
+          $ref: '#/components/schemas/AgentParams'
+
+    AgentTemplate:
+      type: object
+      description: |
+        A saved description of an agent: everything about one except where it
+        lives. Any node may write one; copies settle last-writer-wins on
+        `updated`, as rooms do.
+      required: [id, name, mode, params, created_by, created_at, updated]
+      properties:
+        id:
+          type: string
+        name:
+          $ref: '#/components/schemas/Name'
+        model:
+          type: string
+        persona:
+          type: string
+        mode:
+          $ref: '#/components/schemas/AgentMode'
+        params:
+          $ref: '#/components/schemas/AgentParams'
+        deleted:
+          type: boolean
+          description: A tombstone, kept so a peer cannot resurrect the template.
+        created_by:
+          type: string
+          description: The node the template was first saved on.
+        created_at:
+          type: string
+          format: date-time
+        updated:
+          $ref: '#/components/schemas/Stamp'
 
     Agent:
       type: object

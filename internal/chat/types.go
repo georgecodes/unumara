@@ -247,6 +247,32 @@ type Agent struct {
 	Updated   hlc.Stamp `json:"updated"`
 }
 
+// AgentTemplate is a saved description of an agent: everything about one
+// except where it lives. It carries no room and no home node, so the same
+// description can be used to start an agent in any room on any machine, and
+// an agent can be deleted and rebuilt later from the description it was made
+// from rather than from memory.
+//
+// Templates are not tied to hardware the way agents are, so any node may
+// write one; replicas settle last-writer-wins on Updated, as rooms do. Model
+// is kept because it is usually what the operator wants again, but it is a
+// preference rather than a requirement: a node that lacks it leaves the
+// choice to whoever is creating the agent.
+type AgentTemplate struct {
+	ID      string      `json:"id"`
+	Name    string      `json:"name"`
+	Model   string      `json:"model,omitempty"`
+	Persona string      `json:"persona,omitempty"`
+	Mode    AgentMode   `json:"mode"`
+	Params  AgentParams `json:"params"`
+	// Deleted is a tombstone, for the same reason an agent's is.
+	Deleted bool `json:"deleted,omitempty"`
+	// CreatedBy is the node the template was first saved on.
+	CreatedBy string    `json:"created_by"`
+	CreatedAt time.Time `json:"created_at"`
+	Updated   hlc.Stamp `json:"updated"`
+}
+
 // AgentRunState is what a running agent is doing right now. It is live status
 // rather than configuration, so it is reported by the node running the agent
 // and is not replicated.

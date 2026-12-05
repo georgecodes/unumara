@@ -44,6 +44,11 @@ func applyEnvelope(ctx context.Context, mgr *Manager, env Envelope, from string)
 			return false, fmt.Errorf("agent envelope carries no agent")
 		}
 		return svc.ApplyAgent(ctx, *env.Agent, from)
+	case KindTemplate:
+		if env.Template == nil {
+			return false, fmt.Errorf("template envelope carries no template")
+		}
+		return svc.ApplyTemplate(ctx, *env.Template, from)
 	}
 	return false, fmt.Errorf("unknown envelope kind %q", env.Kind)
 }
@@ -69,6 +74,12 @@ func envelopeForEvent(svc *room.Service, ev room.Event) (Envelope, bool) {
 			return Envelope{}, false
 		}
 		return Envelope{Kind: KindAgent, Agent: ev.AgentInfo}, true
+
+	case room.EventTemplate:
+		if ev.TemplateInfo == nil {
+			return Envelope{}, false
+		}
+		return Envelope{Kind: KindTemplate, Template: ev.TemplateInfo}, true
 
 	case room.EventNode:
 		if ev.NodeInfo == nil {

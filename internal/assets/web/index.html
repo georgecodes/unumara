@@ -207,6 +207,8 @@
                         @click="setAgentEnabled(a, false)">Stop</button>
                 <button type="button" class="ghost" v-else
                         @click="setAgentEnabled(a, true)">Start</button>
+                <button type="button" class="ghost" @click="saveTemplate(a.agent)"
+                        title="Keep a description of this agent, so it can be rebuilt or reused">Save as template</button>
                 <button type="button" class="ghost danger" @click="removeAgent(a)">Delete</button>
               </div>
             </li>
@@ -215,8 +217,43 @@
             </li>
           </ul>
 
+          <details v-if="templates.length" class="templates">
+            <summary>Saved templates <span class="count-chip">{{ templates.length }}</span></summary>
+            <p class="muted small">
+              A template is an agent's description without a room or a node, so the
+              same character can be rebuilt here or started on another machine.
+            </p>
+            <ul class="template-list">
+              <li v-for="t in templates" :key="t.id">
+                <div class="agent-head">
+                  <strong>{{ t.name }}</strong>
+                  <span v-if="t.model" class="muted small">{{ t.model }}</span>
+                  <span class="muted small">{{ t.mode }}</span>
+                </div>
+                <p v-if="t.persona" class="muted small persona">{{ t.persona }}</p>
+                <div v-if="canWrite" class="agent-actions">
+                  <button type="button" class="ghost" @click="useTemplate(t)" :disabled="!room">Use</button>
+                  <button type="button" class="ghost danger" @click="removeTemplate(t)">Delete</button>
+                </div>
+              </li>
+            </ul>
+          </details>
+
           <form v-if="agentForm && canWrite" class="agent-form" @submit.prevent="saveAgent">
             <h3>{{ agentForm.id ? 'Edit ' + agentForm.name : 'New agent' }}</h3>
+
+            <label v-if="!agentForm.id && templates.length">
+              Start from
+              <select v-model="agentForm.template" @change="applyTemplate" :disabled="busy">
+                <option value="">A blank agent</option>
+                <option v-for="t in templates" :key="t.id" :value="t.id">
+                  {{ t.name }}{{ t.model ? ' — ' + t.model : '' }}
+                </option>
+              </select>
+              <span v-if="templateModelMissing" class="muted small">
+                The template's model, {{ templateModelMissing }}, is not on {{ nodeName(agentForm.home) }}; choose another.
+              </span>
+            </label>
 
             <div class="grid">
               <label>
@@ -295,6 +332,9 @@
                 {{ busy ? 'Saving…' : (agentForm.id ? 'Save' : 'Create') }}
               </button>
               <button type="button" class="ghost" @click="cancelAgentForm" :disabled="busy">Cancel</button>
+              <button type="button" class="ghost" @click="saveTemplate(agentForm)"
+                      :disabled="busy || !agentForm.name"
+                      title="Keep this description, so the agent can be rebuilt or reused elsewhere">Save as template</button>
             </div>
           </form>
         </section>

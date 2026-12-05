@@ -56,6 +56,13 @@ func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
 	if spec.Home == "" {
 		spec.Home = self
 	}
+	// Expand a template here, where the operator is, before the spec goes
+	// anywhere: this node is the one certain to hold what they just saved.
+	spec, err := s.svc.FromTemplate(r.Context(), spec)
+	if err != nil {
+		s.failTemplate(w, err)
+		return
+	}
 
 	if spec.Home != self {
 		// Check the room here, where the operator is, so a mistyped id is a
