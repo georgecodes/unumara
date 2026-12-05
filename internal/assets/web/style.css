@@ -270,12 +270,8 @@ input:focus-visible, button:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 0.55rem;
-  /* Scrollback prepends above the reader; app.js keeps their place itself,
-     and the browser doing the same would move it twice. */
-  overflow-anchor: none;
 }
 .empty { margin: auto; }
-.older { text-align: center; font-size: 0.85rem; }
 
 .entry { max-width: 62ch; }
 .entry .meta {

@@ -598,111 +598,51 @@ func (s *Service) Messages(ctx context.Context, roomID string, after hlc.Stamp, 
 	return s.store.Messages(ctx, roomID, after, limit)
 }
 
-// MessagesBefore returns the page of a room's log that precedes the given
-// cursor, in transcript order. The zero stamp reads from the end, which is how
-// a reader opens a long room: newest page first, then back as far as it looks.
-func (s *Service) MessagesBefore(ctx context.Context, roomID string, before hlc.Stamp, limit int) ([]chat.Message, error) {
-	return s.store.MessagesBefore(ctx, roomID, before, limit)
-}
-
 // MessagesByArrival returns a page of a room's log in the order this replica
 // received it. This is what a live reader resumes with; see store.MessagesByArrival.
 func (s *Service) MessagesByArrival(ctx context.Context, roomID string, after int64, limit int) ([]chat.Message, error) {
 	return s.store.MessagesByArrival(ctx, roomID, after, limit)
 }
 
-// Page selects which part of a room's log a read returns. The zero Page is the
-// newest page. After reads forward from a cursor, Before reads back from one;
-// a Page with both set is refused.
-type Page struct {
-	After  hlc.Stamp
-	Before hlc.Stamp
-}
-
-// ErrBadPage is returned for a Page that names both an After and a Before.
-var ErrBadPage = errors.New("room: a page is read after a cursor or before one, not both")
-
 // Snapshot is everything a client needs to render a room from cold.
 type Snapshot struct {
 	Room         chat.Room          `json:"room"`
 	Messages     []chat.Message     `json:"messages"`
 	Participants []chat.Participant `json:"participants"`
-	// Cursor is the stamp of the newest message in the page: the stamp cursor
-	// for reading forward from here.
+	// Cursor is the stamp cursor for reading further history.
 	Cursor string `json:"cursor"`
-	// Oldest is the stamp of the oldest message in the page: the cursor for
-	// reading what precedes it, which is how a client scrolls back.
-	Oldest string `json:"oldest"`
 	// Arrived is where to resume the event stream from, which is a different
 	// kind of position entirely: Cursor orders the transcript, Arrived orders
 	// this replica's deliveries. A client that reads history by Cursor and
 	// then streams from Arrived sees everything exactly once.
 	Arrived int64 `json:"arrived"`
-	// More is true when the page filled, so there may be more in the
-	// direction it was read: older for the default and for Before, newer for
-	// After.
+	// More is true when the page did not reach the end of the log.
 	More bool `json:"more"`
 }
 
-// Snapshot loads a room, a page of its messages and who is present. With the
-// zero Page that is the newest page, so opening a room of any length costs one
-// page and the rest is read back on demand.
-func (s *Service) Snapshot(ctx context.Context, roomID string, page Page, limit int) (Snapshot, error) {
-	if !page.After.IsZero() && !page.Before.IsZero() {
-		return Snapshot{}, ErrBadPage
-	}
-	if limit <= 0 || limit > chat.PageSize {
-		limit = chat.PageSize
-	}
+// Snapshot loads a room, its recent messages and who is present.
+func (s *Service) Snapshot(ctx context.Context, roomID string, after hlc.Stamp, limit int) (Snapshot, error) {
 	r, err := s.liveRoom(ctx, roomID)
 	if err != nil {
 		return Snapshot{}, err
 	}
-
-	var msgs []chat.Message
-	var arrived int64
-	if !page.After.IsZero() {
-		msgs, err = s.store.Messages(ctx, roomID, page.After, limit)
-		if err != nil {
-			return Snapshot{}, err
-		}
-		// Whatever sorts beyond this page is also what arrived after it, as
-		// far as a forward reader is concerned, so the stream replays it.
-		for _, m := range msgs {
-			arrived = max(arrived, m.Arrived)
-		}
-	} else {
-		// Reading back from the end, the resume position is the room's
-		// latest arrival, not the page's: a message replicated late sits
-		// outside the newest page by stamp yet carries the highest arrival,
-		// and resuming from the page's would replay the whole backlog it
-		// came with. The arrival is read *before* the page on purpose. A
-		// message posted between the two reads then has an arrival above
-		// the resume position and is replayed, which the client drops as a
-		// duplicate if the page already held it. Read the other way round it
-		// would be at or below the position and newer than the page, so
-		// neither the stream nor scrolling back would ever show it.
-		arrived, err = s.store.LatestArrival(ctx, roomID)
-		if err != nil {
-			return Snapshot{}, err
-		}
-		msgs, err = s.store.MessagesBefore(ctx, roomID, page.Before, limit)
-		if err != nil {
-			return Snapshot{}, err
-		}
+	msgs, err := s.store.Messages(ctx, roomID, after, limit)
+	if err != nil {
+		return Snapshot{}, err
 	}
 	participants, err := s.store.Participants(ctx, roomID, s.ttl)
 	if err != nil {
 		return Snapshot{}, err
 	}
-	newest, oldest := page.After, page.Before
-	if len(msgs) > 0 {
-		newest, oldest = msgs[len(msgs)-1].Stamp, msgs[0].Stamp
+	cursor := after
+	var arrived int64
+	for _, m := range msgs {
+		cursor = m.Stamp
+		arrived = max(arrived, m.Arrived)
 	}
 	return Snapshot{
 		Room: r, Messages: msgs, Participants: participants,
-		Cursor: newest.String(), Oldest: oldest.String(), Arrived: arrived,
-		More: len(msgs) == limit,
+		Cursor: cursor.String(), Arrived: arrived, More: len(msgs) == chat.PageSize,
 	}, nil
 }
 

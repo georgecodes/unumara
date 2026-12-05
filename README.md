@@ -313,13 +313,9 @@ a room of the same name later brings that history back with it.
 
 ### Live updates
 
-Opening a room reads its **newest page** — the room's record, who is present,
-the latest messages and a resume position — so a room with ten thousand
-messages costs the same to open as one with ten. Older pages are read on demand
-with a `before` cursor, which is what the web client does as you scroll up.
-Clients then follow a room through one SSE stream per room: it replays
-everything after the resume position, then stays open with live events, so one
-request and one connection render a room from cold and keep it current. Browsers reconnect
+Clients read a room through one SSE stream per room: it replays everything
+after the resume position, then stays open with live events, so a single
+connection renders a room from cold and keeps it current. Browsers reconnect
 and replay `Last-Event-ID` on their own, so an ordinary network blip needs no
 code. A reader that falls too far behind to catch up is told to resync rather
 than left believing it is current.
@@ -486,6 +482,7 @@ so there is one list to keep honest:
 
 | | |
 |---|---|
+| [#4](https://github.com/georgecodes/chat-agents/issues/4) | Newest-page-first reads and scrollback, so a long room does not load from the beginning |
 | [#5](https://github.com/georgecodes/chat-agents/issues/5) | Streamed token output, so you can watch an agent compose |
 | [#6](https://github.com/georgecodes/chat-agents/issues/6) | An MCP server, so an external agent can observe or take part |
 | [#7](https://github.com/georgecodes/chat-agents/issues/7) | Open question: should observers be visible to operators but not to agents? |

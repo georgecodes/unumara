@@ -326,15 +326,9 @@ paths:
     get:
       tags: [rooms]
       summary: Everything needed to render a room from cold
-      description: |
-        With no cursor the page is the **newest** one, so opening a room of
-        any length costs one page: show it, stream from `arrived`, and read
-        back with `before` set to `oldest` as the reader scrolls up. `after`
-        reads forward from a cursor instead. Naming both is refused.
       security: []
       parameters:
         - $ref: '#/components/parameters/After'
-        - $ref: '#/components/parameters/Before'
         - $ref: '#/components/parameters/Limit'
       responses:
         '200':
@@ -420,48 +414,28 @@ paths:
     get:
       tags: [messages]
       summary: Read a page of a room's log
-      description: |
-        `after` reads forward from a cursor, from the beginning when omitted.
-        `before` reads the page that precedes a cursor, which is how a client
-        scrolls back from the newest page a room snapshot gave it. Naming both
-        is refused. Either way the page is returned oldest first.
       security: []
       parameters:
         - $ref: '#/components/parameters/After'
-        - $ref: '#/components/parameters/Before'
         - $ref: '#/components/parameters/Limit'
       responses:
         '200':
-          description: A page of the log, oldest first.
+          description: Messages after the cursor, oldest first.
           content:
             application/json:
               schema:
                 type: object
-                required: [messages, cursor, oldest, more]
+                required: [messages, cursor, more]
                 properties:
                   messages:
                     type: array
                     items:
                       $ref: '#/components/schemas/Message'
                   cursor:
-                    allOf:
-                      - $ref: '#/components/schemas/Cursor'
-                    description: |
-                      The newest message in the page: pass it as `after` to
-                      read on. For an empty page, the `after` given.
-                  oldest:
-                    allOf:
-                      - $ref: '#/components/schemas/Cursor'
-                    description: |
-                      The oldest message in the page: pass it as `before` to
-                      read what precedes it. For an empty page, the `before`
-                      given.
+                    $ref: '#/components/schemas/Cursor'
                   more:
                     type: boolean
-                    description: |
-                      True when the page filled, so there may be more in the
-                      direction it was read: newer for `after`, older for
-                      `before`.
+                    description: True when the page filled, so there may be more.
         '400':
           $ref: '#/components/responses/BadRequest'
         '404':
@@ -1006,16 +980,7 @@ components:
       name: after
       in: query
       required: false
-      description: Read forward from this cursor, exclusive. Not with `before`.
-      schema:
-        $ref: '#/components/schemas/Cursor'
-    Before:
-      name: before
-      in: query
-      required: false
-      description: |
-        Read the page that precedes this cursor, exclusive: the newest `limit`
-        messages that sort before it. Not with `after`.
+      description: Read only what sorts after this cursor. Omit for the whole log.
       schema:
         $ref: '#/components/schemas/Cursor'
     Limit:
@@ -1112,8 +1077,7 @@ components:
       type: string
       description: |
         A position in the log: a stamp rendered `wall.logical.node`. The empty
-        string means the beginning as an `after` cursor and the end as a
-        `before` cursor.
+        string means the beginning.
       examples: ['', '1764939199345.0.a1b2c3d4']
 
     Stamp:
@@ -1528,13 +1492,12 @@ components:
 
     Snapshot:
       type: object
-      required: [room, messages, participants, cursor, oldest, arrived, more]
+      required: [room, messages, participants, cursor, arrived, more]
       properties:
         room:
           $ref: '#/components/schemas/Room'
         messages:
           type: array
-          description: One page of the log, oldest first. The newest page unless a cursor was given.
           items:
             $ref: '#/components/schemas/Message'
         participants:
@@ -1542,32 +1505,16 @@ components:
           items:
             $ref: '#/components/schemas/Participant'
         cursor:
-          allOf:
-            - $ref: '#/components/schemas/Cursor'
-          description: The newest message in the page; pass it as `after` to read forward.
-        oldest:
-          allOf:
-            - $ref: '#/components/schemas/Cursor'
-          description: |
-            The oldest message in the page; pass it as `before` to read the
-            page that precedes it. This is the scrollback cursor.
+          $ref: '#/components/schemas/Cursor'
         arrived:
           type: integer
           format: int64
           description: |
             Where to resume the event stream, as an arrival number. A client
             that reads this snapshot and then streams from here sees
-            everything exactly once: what the page holds, what `before`
-            reaches, and what the stream delivers never overlap and leave no
-            gap. For the newest page it is the room's latest arrival, not the
-            page's own, because a message replicated late sorts before the
-            page yet arrived after everything in it.
+            everything exactly once.
         more:
           type: boolean
-          description: |
-            True when the page filled, so there may be more in the direction
-            it was read: older for the newest page and for `before`, newer for
-            `after`.
 
 security:
   - bearer: []

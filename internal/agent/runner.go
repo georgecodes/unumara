@@ -643,9 +643,7 @@ func draftText(raw, name string) string {
 // any of them, so an agent joining a conversation in progress knows what has
 // been said.
 func (r *Runner) loadHistory(ctx context.Context) error {
-	// The newest page: read from the beginning, a long room would hand the
-	// agent its opening lines as "recent" and nothing of what was just said.
-	msgs, err := r.svc.MessagesBefore(ctx, r.cfg.Room, hlc.Stamp{}, chat.PageSize)
+	msgs, err := r.svc.Messages(ctx, r.cfg.Room, hlc.Stamp{}, chat.PageSize)
 	if err != nil {
 		return err
 	}
