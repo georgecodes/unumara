@@ -1,0 +1,589 @@
+package room
+
+import (
+	"context"
+	"errors"
+	"io"
+	"log/slog"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"chatagents/internal/chat"
+	"chatagents/internal/hlc"
+	"chatagents/internal/store"
+)
+
+const ttl = time.Minute
+
+func newTest(t *testing.T) (*Service, context.Context) {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+
+	id := chat.Identity{NodeID: "node1", Name: "studio"}
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+	return New(st, id, ttl, quiet), context.Background()
+}
+
+func mustRoom(t *testing.T, s *Service, ctx context.Context, name string) chat.Room {
+	t.Helper()
+	r, err := s.CreateRoom(ctx, name, "")
+	if err != nil {
+		t.Fatalf("create room: %v", err)
+	}
+	return r
+}
+
+func human(name string) Author { return Author{Name: name, Kind: chat.AuthorHuman} }
+
+// drain collects the events available on a subscriber right now.
+func drain(sub *Subscriber) []Event {
+	var out []Event
+	for {
+		select {
+		case ev, ok := <-sub.Events():
+			if !ok {
+				return out
+			}
+			out = append(out, ev)
+		default:
+			return out
+		}
+	}
+}
+
+func TestPostStoresStampsAndPublishes(t *testing.T) {
+	s, ctx := newTest(t)
+	r := mustRoom(t, s, ctx, "lounge")
+	if err := s.Join(ctx, r.ID, human("alice")); err != nil {
+		t.Fatal(err)
+	}
+	sub := s.Subscribe(r.ID)
+	defer sub.Close()
+
+	m, err := s.Post(ctx, r.ID, human("alice"), "  hello room  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Text != "hello room" {
+		t.Errorf("text = %q, want it trimmed", m.Text)
+	}
+	if m.Node != "node1" || m.Seq == 0 || m.Stamp.Node != "node1" {
+		t.Errorf("message identity = %+v", m)
+	}
+	if m.Kind != chat.KindChat || m.AuthorKind != chat.AuthorHuman {
+		t.Errorf("kind = %q/%q", m.Kind, m.AuthorKind)
+	}
+
+	events := drain(sub)
+	if len(events) != 1 {
+		t.Fatalf("got %d events, want 1: %+v", len(events), events)
+	}
+	if events[0].Kind != EventMessage || events[0].Message.Text != "hello room" {
+		t.Errorf("event = %+v", events[0])
+	}
+	if events[0].Cursor != m.Cursor() {
+		t.Errorf("event cursor = %q, want %q", events[0].Cursor, m.Cursor())
+	}
+
+	// And it is readable back.
+	got, err := s.Messages(ctx, r.ID, hlc.Stamp{}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) == 0 || got[len(got)-1].Text != "hello room" {
+		t.Errorf("stored log = %+v", got)
+	}
+}
+
+func TestPostResolvesMentionsAgainstPresence(t *testing.T) {
+	s, ctx := newTest(t)
+	r := mustRoom(t, s, ctx, "lounge")
+	for _, name := range []string{"alice", "Bob"} {
+		if err := s.Join(ctx, r.ID, human(name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	m, err := s.Post(ctx, r.ID, human("alice"), "@BOB and @nobody, thoughts?")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(m.Mentions, []string{"Bob", "nobody"}) {
+		t.Errorf("mentions = %v, want [Bob nobody]", m.Mentions)
+	}
+}
+
+func TestPostRejectsEmptyAndOverlongText(t *testing.T) {
+	s, ctx := newTest(t)
+	r := mustRoom(t, s, ctx, "lounge")
+
+	if _, err := s.Post(ctx, r.ID, human("alice"), "   "); !errors.Is(err, ErrEmpty) {
+		t.Errorf("err = %v, want ErrEmpty", err)
+	}
+	long := make([]rune, chat.MaxTextRunes+1)
+	for i := range long {
+		long[i] = 'x'
+	}
+	if _, err := s.Post(ctx, r.ID, human("alice"), string(long)); !errors.Is(err, ErrTooLong) {
+		t.Errorf("err = %v, want ErrTooLong", err)
+	}
+}
+
+// Closing is reversible, which is the whole point of replacing the old switch.
+func TestClosedRoomRefusesPostsThenReopens(t *testing.T) {
+	s, ctx := newTest(t)
+	r := mustRoom(t, s, ctx, "lounge")
+
+	if _, err := s.SetRoomMeta(ctx, r.ID, "", "", chat.RoomClosed); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Post(ctx, r.ID, human("alice"), "anyone?"); !errors.Is(err, ErrClosed) {
+		t.Errorf("post to closed room err = %v, want ErrClosed", err)
+	}
+	if _, err := s.PostAction(ctx, r.ID, human("alice"), "waves", ""); !errors.Is(err, ErrClosed) {
+		t.Errorf("action in closed room err = %v, want ErrClosed", err)
+	}
+	// The room can still describe itself, or a closure could not be announced.
+	if _, err := s.Notice(ctx, r.ID, "closed for the night"); err != nil {
+		t.Errorf("notice in closed room: %v", err)
+	}
+
+	if _, err := s.SetRoomMeta(ctx, r.ID, "", "", chat.RoomOpen); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Post(ctx, r.ID, human("alice"), "back"); err != nil {
+		t.Errorf("post after reopening: %v", err)
+	}
+}
+
+func TestArchivedRoomRefusesPosts(t *testing.T) {
+	s, ctx := newTest(t)
+	r := mustRoom(t, s, ctx, "lounge")
+	if _, err := s.SetRoomMeta(ctx, r.ID, "", "", chat.RoomArchived); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Post(ctx, r.ID, human("alice"), "hello"); !errors.Is(err, ErrClosed) {
+		t.Errorf("err = %v, want ErrClosed", err)
+	}
+}
+
+func TestPostActionComposesNoticeAndMentions(t *testing.T) {
+	s, ctx := newTest(t)
+	r := mustRoom(t, s, ctx, "lounge")
+	for _, name := range []string{"marina", "george"} {
+		if err := s.Join(ctx, r.ID, human(name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("recipient appended as a mention", func(t *testing.T) {
+		m, err := s.PostAction(ctx, r.ID, human("marina"), "waves", "GEORGE")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.Text != "marina waves @george" {
+			t.Errorf("text = %q", m.Text)
+		}
+		if m.Recipient != "george" {
+			t.Errorf("recipient = %q, want the canonical spelling", m.Recipient)
+		}
+		if !slices.Equal(m.Mentions, []string{"george"}) {
+			t.Errorf("mentions = %v", m.Mentions)
+		}
+		// The actor is recorded as the author, but the entry is an action.
+		if m.Author != "marina" || m.Kind != chat.KindAction {
+			t.Errorf("author/kind = %q/%q", m.Author, m.Kind)
+		}
+	})
+
+	t.Run("recipient already named is not doubled", func(t *testing.T) {
+		m, err := s.PostAction(ctx, r.ID, human("marina"), "hands a cup of tea to @george", "george")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.Text != "marina hands a cup of tea to @george" {
+			t.Errorf("text = %q, want no second mention appended", m.Text)
+		}
+		if !slices.Equal(m.Mentions, []string{"george"}) {
+			t.Errorf("mentions = %v, want george once", m.Mentions)
+		}
+	})
+
+	t.Run("recipient comes first in mentions", func(t *testing.T) {
+		if err := s.Join(ctx, r.ID, human("ada")); err != nil {
+			t.Fatal(err)
+		}
+		m, err := s.PostAction(ctx, r.ID, human("marina"), "nods at @ada and", "george")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(m.Mentions) != 2 || m.Mentions[0] != "george" {
+			t.Errorf("mentions = %v, want george first", m.Mentions)
+		}
+	})
+
+	t.Run("no recipient", func(t *testing.T) {
+		m, err := s.PostAction(ctx, r.ID, human("marina"), "shrugs", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.Text != "marina shrugs" || m.Recipient != "" {
+			t.Errorf("text = %q recipient = %q", m.Text, m.Recipient)
+		}
+	})
+
+	t.Run("empty action text", func(t *testing.T) {
+		if _, err := s.PostAction(ctx, r.ID, human("marina"), "  ", ""); !errors.Is(err, ErrEmpty) {
+			t.Errorf("err = %v, want ErrEmpty", err)
+		}
+	})
+}
+
+// Presence is refreshed constantly, so only a real arrival should be announced.
+func TestJoinAnnouncesOnceThenStaysQuiet(t *testing.T) {
+	s, ctx := newTest(t)
+	r := mustRoom(t, s, ctx, "lounge")
+	sub := s.Subscribe(r.ID)
+	defer sub.Close()
+
+	if err := s.Join(ctx, r.ID, human("alice")); err != nil {
+		t.Fatal(err)
+	}
+	events := drain(sub)
+	var notices, presences int
+	for _, ev := range events {
+		switch {
+		case ev.Kind == EventMessage && ev.Message.Kind == chat.KindNotice:
+			notices++
+			if ev.Message.Text != "alice joined" {
+				t.Errorf("notice = %q", ev.Message.Text)
+			}
+		case ev.Kind == EventPresence:
+			presences++
+			if len(ev.Participants) != 1 || ev.Participants[0].Name != "alice" {
+				t.Errorf("presence = %+v", ev.Participants)
+			}
+		}
+	}
+	if notices != 1 || presences != 1 {
+		t.Fatalf("first join gave %d notices and %d presence events, want 1 each", notices, presences)
+	}
+
+	// Re-joining is how presence is kept alive; it must not re-announce.
+	for range 3 {
+		if err := s.Join(ctx, r.ID, human("alice")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, ev := range drain(sub) {
+		if ev.Kind == EventMessage {
+			t.Errorf("refreshing presence announced %q", ev.Message.Text)
+		}
+	}
+}
+
+func TestLeaveRemovesAndAnnounces(t *testing.T) {
+	s, ctx := newTest(t)
+	r := mustRoom(t, s, ctx, "lounge")
+	if err := s.Join(ctx, r.ID, human("alice")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Leave(ctx, r.ID, human("alice")); err != nil {
+		t.Fatal(err)
+	}
+
+	people, err := s.Participants(ctx, r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(people) != 0 {
+		t.Errorf("still present: %+v", people)
+	}
+	msgs, err := s.Messages(ctx, r.ID, hlc.Stamp{}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last := msgs[len(msgs)-1]; last.Text != "alice left" {
+		t.Errorf("last message = %q, want the departure notice", last.Text)
+	}
+}
+
+func TestTouchDoesNotAnnounce(t *testing.T) {
+	s, ctx := newTest(t)
+	r := mustRoom(t, s, ctx, "lounge")
+	sub := s.Subscribe(r.ID)
+	defer sub.Close()
+
+	if err := s.Touch(ctx, r.ID, human("alice")); err != nil {
+		t.Fatal(err)
+	}
+	if events := drain(sub); len(events) != 0 {
+		t.Errorf("Touch published %+v, want nothing", events)
+	}
+	// It does still register presence.
+	people, _ := s.Participants(ctx, r.ID)
+	if len(people) != 1 {
+		t.Errorf("present = %+v, want alice", people)
+	}
+}
+
+func TestSubscriberOnlyHearsItsOwnRoom(t *testing.T) {
+	s, ctx := newTest(t)
+	lounge := mustRoom(t, s, ctx, "lounge")
+	lab := mustRoom(t, s, ctx, "lab")
+
+	only := s.Subscribe(lounge.ID)
+	defer only.Close()
+	all := s.Subscribe("")
+	defer all.Close()
+
+	if _, err := s.Post(ctx, lounge.ID, human("alice"), "in the lounge"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Post(ctx, lab.ID, human("alice"), "in the lab"); err != nil {
+		t.Fatal(err)
+	}
+
+	scoped := drain(only)
+	if len(scoped) != 1 || scoped[0].Message.Text != "in the lounge" {
+		t.Errorf("room subscriber got %d events: %+v", len(scoped), scoped)
+	}
+	if got := drain(all); len(got) != 2 {
+		t.Errorf("cluster-wide subscriber got %d events, want 2", len(got))
+	}
+}
+
+// One wedged browser must not be able to stall the room for everyone else.
+func TestLaggingSubscriberIsCutOffNotBlocking(t *testing.T) {
+	s, ctx := newTest(t)
+	r := mustRoom(t, s, ctx, "lounge")
+
+	slow := s.Subscribe(r.ID)
+	keeping := s.Subscribe(r.ID)
+	defer keeping.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range subBuffer * 2 {
+			if _, err := s.Notice(ctx, r.ID, "event"); err != nil {
+				t.Errorf("notice %d: %v", i, err)
+				return
+			}
+			// Keep the healthy subscriber drained so only one lags.
+			select {
+			case <-keeping.Events():
+			default:
+			}
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("publishing blocked on a subscriber that stopped reading")
+	}
+
+	// Its channel is closed and it knows it missed events.
+	for range subBuffer * 2 {
+		if _, ok := <-slow.Events(); !ok {
+			break
+		}
+	}
+	if _, ok := <-slow.Events(); ok {
+		t.Error("lagging subscriber's channel is still open")
+	}
+	if !slow.Lagged() {
+		t.Error("lagging subscriber does not report that it fell behind")
+	}
+	// A cleanly closed subscriber must not look like a lagging one, or a
+	// client would resync on every ordinary disconnect.
+	clean := s.Subscribe(r.ID)
+	clean.Close()
+	if clean.Lagged() {
+		t.Error("a cleanly closed subscriber reports lag")
+	}
+}
+
+func TestCloseIsIdempotent(t *testing.T) {
+	s, _ := newTest(t)
+	sub := s.Subscribe("")
+	sub.Close()
+	sub.Close() // must not panic on a second close
+}
+
+// Replication: a message from a peer is stored once, published once, and
+// advances our clock so anything we say next sorts after it.
+func TestApplyRemoteIsIdempotentAndAdvancesTheClock(t *testing.T) {
+	s, ctx := newTest(t)
+	r := mustRoom(t, s, ctx, "lounge")
+	sub := s.Subscribe(r.ID)
+	defer sub.Close()
+
+	// A peer whose clock is a minute ahead of ours, but within drift.
+	remote := chat.Message{
+		Node: "node2", Seq: 1, Room: r.ID,
+		Stamp: hlc.Stamp{Wall: time.Now().Add(time.Minute).UnixMilli(), Node: "node2"},
+		Kind:  chat.KindChat, Author: "bob", AuthorKind: chat.AuthorHuman,
+		Text: "from the barn", Mentions: []string{},
+	}
+
+	isNew, err := s.ApplyRemote(ctx, remote)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !isNew {
+		t.Error("first delivery should be new")
+	}
+	for i := range 3 {
+		isNew, err := s.ApplyRemote(ctx, remote)
+		if err != nil {
+			t.Fatalf("re-delivery %d: %v", i, err)
+		}
+		if isNew {
+			t.Errorf("re-delivery %d reported as new", i)
+		}
+	}
+	if events := drain(sub); len(events) != 1 {
+		t.Errorf("published %d events for 4 deliveries, want 1", len(events))
+	}
+
+	// Our next message must sort after the peer's despite our slower clock.
+	mine, err := s.Post(ctx, r.ID, human("alice"), "heard you")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !remote.Stamp.Before(mine.Stamp) {
+		t.Errorf("our reply %s does not sort after the message %s it answers",
+			mine.Stamp, remote.Stamp)
+	}
+
+	// And the merged log reads in that order.
+	msgs, err := s.Messages(ctx, r.ID, hlc.Stamp{}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var texts []string
+	for _, m := range msgs {
+		if m.Kind == chat.KindChat {
+			texts = append(texts, m.Text)
+		}
+	}
+	if !slices.Equal(texts, []string{"from the barn", "heard you"}) {
+		t.Errorf("log order = %v", texts)
+	}
+}
+
+func TestCreateRoomValidates(t *testing.T) {
+	s, ctx := newTest(t)
+	if _, err := s.CreateRoom(ctx, "not a name", ""); !errors.Is(err, ErrBadName) {
+		t.Errorf("err = %v, want ErrBadName", err)
+	}
+	if _, err := s.CreateRoom(ctx, "", ""); !errors.Is(err, ErrBadName) {
+		t.Errorf("empty name err = %v, want ErrBadName", err)
+	}
+	long := make([]rune, chat.MaxTopicRunes+1)
+	for i := range long {
+		long[i] = 'x'
+	}
+	if _, err := s.CreateRoom(ctx, "lounge", string(long)); err == nil {
+		t.Error("an overlong topic should be refused")
+	}
+	if _, err := s.CreateRoom(ctx, "lounge", "fine"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateRoom(ctx, "lounge", ""); !errors.Is(err, store.ErrRoomExists) {
+		t.Errorf("duplicate err = %v, want ErrRoomExists", err)
+	}
+}
+
+func TestSetRoomMetaValidatesState(t *testing.T) {
+	s, ctx := newTest(t)
+	r := mustRoom(t, s, ctx, "lounge")
+	if _, err := s.SetRoomMeta(ctx, r.ID, "", "", chat.RoomState("ended")); err == nil {
+		t.Error("an unknown room state should be refused")
+	}
+	if _, err := s.SetRoomMeta(ctx, r.ID, "bad name", "", ""); !errors.Is(err, ErrBadName) {
+		t.Error("an invalid rename should be refused")
+	}
+}
+
+func TestSnapshotDescribesRoomFromCold(t *testing.T) {
+	s, ctx := newTest(t)
+	r := mustRoom(t, s, ctx, "lounge")
+	if err := s.Join(ctx, r.ID, human("alice")); err != nil {
+		t.Fatal(err)
+	}
+	last, err := s.Post(ctx, r.ID, human("alice"), "hello")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := s.Snapshot(ctx, r.ID, hlc.Stamp{}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Room.ID != r.ID || snap.Room.Name != "lounge" {
+		t.Errorf("room = %+v", snap.Room)
+	}
+	if len(snap.Participants) != 1 || snap.Participants[0].Name != "alice" {
+		t.Errorf("participants = %+v", snap.Participants)
+	}
+	if snap.Cursor != last.Cursor() {
+		t.Errorf("cursor = %q, want the newest message's %q", snap.Cursor, last.Cursor())
+	}
+	if snap.More {
+		t.Error("a short log should not report more pages")
+	}
+	// Resuming from the cursor yields nothing new.
+	after, _ := hlc.ParseStamp(snap.Cursor)
+	again, err := s.Snapshot(ctx, r.ID, after, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(again.Messages) != 0 {
+		t.Errorf("resuming from the cursor returned %d messages, want 0", len(again.Messages))
+	}
+}
+
+func TestDirectoryQualifiesAcrossNodes(t *testing.T) {
+	s, ctx := newTest(t)
+	r := mustRoom(t, s, ctx, "lounge")
+	if err := s.Join(ctx, r.ID, human("alice")); err != nil {
+		t.Fatal(err)
+	}
+	// A peer's alice, learned by replication.
+	if _, err := s.Store().UpsertNode(ctx, chat.Node{
+		ID: "node2", Name: "barn", LastSeen: time.Now(), Updated: hlc.Stamp{Wall: 1, Node: "node2"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Store().TouchParticipant(ctx, r.ID, chat.Participant{
+		Node: "node2", Name: "alice", Kind: chat.AuthorHuman, LastSeen: time.Now(),
+	}, ttl); err != nil {
+		t.Fatal(err)
+	}
+
+	m, err := s.Post(ctx, r.ID, human("alice"), "@alice@barn are you there")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(m.Mentions, []string{"alice@barn"}) {
+		t.Errorf("mentions = %v, want [alice@barn]", m.Mentions)
+	}
+}
+
+func TestPostToMissingRoom(t *testing.T) {
+	s, ctx := newTest(t)
+	if _, err := s.Post(ctx, "nope", human("alice"), "hello"); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("err = %v, want ErrNotFound", err)
+	}
+	if err := s.Join(ctx, "nope", human("alice")); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("join err = %v, want ErrNotFound", err)
+	}
+}

@@ -1,0 +1,733 @@
+openapi: 3.1.0
+
+info:
+  title: chatagents node API
+  version: 2.0.0
+  summary: One node of a federated chat cluster that hosts local LLM participants.
+  description: |
+    Every node runs the same binary, holds a full replica of every room, and
+    serves this API. Nodes federate over a separate `/peer/` protocol that is
+    not described here.
+
+    ## Identity and ordering
+
+    A message is identified by the pair `(node, seq)`: the node that authored
+    it, and that node's own monotonic counter. A node is the sole writer of its
+    own stream, so these pairs never collide and re-delivering a message is
+    free.
+
+    Messages are ordered by `stamp`, a hybrid logical clock reading of
+    `wall` milliseconds, a `logical` counter and the issuing `node`. Sorting by
+    `(wall, logical, node)` produces the same sequence on every node without
+    coordination, and a reply always sorts after the message it answers even
+    when the two machines' clocks disagree.
+
+    A `cursor` is a stamp rendered as `wall.logical.node`. Pass it as `after`
+    to resume reading. The empty string means "from the beginning".
+
+    Because the cluster is eventually consistent, a message replicated from a
+    node that was briefly unreachable can arrive with a stamp earlier than
+    messages already delivered. Clients should key messages by `(node, seq)`
+    and sort by `stamp` rather than appending in arrival order.
+
+    ## Names
+
+    A participant name is unique only on the node that issued it, so two
+    machines may each have an `alice`. The server qualifies colliding names as
+    `alice@barn` in the `mentions` it records and in presence; unqualified names
+    are unambiguous within the room. A bare `@alice` when two exist addresses
+    both.
+
+    ## Authentication
+
+    `POST /api/session` claims a name on this node and returns a bearer token.
+    Send it as `Authorization: Bearer <token>`, or as a `token` query parameter
+    where a header cannot be set, which is the case for `EventSource`. There are
+    no accounts: a token asserts a display name and nothing more.
+
+servers:
+  - url: http://localhost:8080
+    description: A node on this machine
+
+tags:
+  - name: session
+    description: Claiming a name on this node
+  - name: rooms
+    description: Reading and changing rooms
+  - name: messages
+    description: Posting and reading a room's log
+  - name: events
+    description: Live updates
+  - name: cluster
+    description: What this node knows of the cluster
+
+paths:
+  /api/session:
+    post:
+      tags: [session]
+      summary: Claim a name on this node and obtain a token
+      description: |
+        A name is held only while its session stays in contact. Any request
+        with the token refreshes it; left alone for ten minutes it lapses and
+        the name becomes available again.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name:
+                  $ref: '#/components/schemas/Name'
+      responses:
+        '200':
+          description: The session was opened.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [name, token, node, rooms]
+                properties:
+                  name:
+                    $ref: '#/components/schemas/Name'
+                  token:
+                    type: string
+                    description: Bearer token for subsequent requests.
+                    examples: ['9112a73f5c1e4b0a8d2f6e7c3b5a1d90']
+                  node:
+                    $ref: '#/components/schemas/Identity'
+                  rooms:
+                    type: array
+                    description: The rooms this node holds, so a client can show them at once.
+                    items:
+                      $ref: '#/components/schemas/Room'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          description: The name is in use by an active session on this node.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    delete:
+      tags: [session]
+      summary: Release the name immediately
+      description: |
+        Leaves every room the session is present in, announcing each departure,
+        then releases the name without waiting for the session to lapse.
+      responses:
+        '204':
+          description: The session was closed.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /api/cluster:
+    get:
+      tags: [cluster]
+      summary: This node's view of the cluster
+      security: []
+      responses:
+        '200':
+          description: The cluster as this node understands it.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [node, nodes]
+                properties:
+                  node:
+                    $ref: '#/components/schemas/Identity'
+                  nodes:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Node'
+
+  /api/rooms:
+    get:
+      tags: [rooms]
+      summary: List rooms
+      security: []
+      responses:
+        '200':
+          description: Every room this node holds.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [rooms]
+                properties:
+                  rooms:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Room'
+    post:
+      tags: [rooms]
+      summary: Create a room
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name:
+                  $ref: '#/components/schemas/Name'
+                topic:
+                  type: string
+                  maxLength: 500
+      responses:
+        '201':
+          description: The room was created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Room'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: A room with that name already exists.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/rooms/{id}:
+    parameters:
+      - $ref: '#/components/parameters/RoomID'
+    get:
+      tags: [rooms]
+      summary: Everything needed to render a room from cold
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/After'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: The room, a page of its log, and who is present.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Snapshot'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    patch:
+      tags: [rooms]
+      summary: Rename, re-topic, close, reopen or archive a room
+      description: |
+        Closing a room is reversible: a closed room refuses new messages but
+        keeps its history readable and can be reopened. Archiving is for
+        putting a finished conversation aside. A state change is announced in
+        the room as a notice naming whoever made it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: Omitted or empty fields are left unchanged.
+              properties:
+                name:
+                  $ref: '#/components/schemas/Name'
+                topic:
+                  type: string
+                  maxLength: 500
+                state:
+                  $ref: '#/components/schemas/RoomState'
+      responses:
+        '200':
+          description: The room as it now stands.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Room'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: The new name is already taken.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/rooms/{id}/messages:
+    parameters:
+      - $ref: '#/components/parameters/RoomID'
+    get:
+      tags: [messages]
+      summary: Read a page of a room's log
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/After'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Messages after the cursor, oldest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [messages, cursor, more]
+                properties:
+                  messages:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Message'
+                  cursor:
+                    $ref: '#/components/schemas/Cursor'
+                  more:
+                    type: boolean
+                    description: True when the page filled, so there may be more.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    post:
+      tags: [messages]
+      summary: Post a message
+      description: |
+        Mentions are extracted and resolved by the server against whoever is
+        present when the message is posted, so every client agrees on who a
+        message addresses without reimplementing the rules. Posting also
+        refreshes the sender's presence.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              properties:
+                text:
+                  type: string
+                  minLength: 1
+                  maxLength: 4000
+                  examples: ['@bob did you see the latest run?']
+      responses:
+        '201':
+          description: The message as stored.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Message'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/RoomNotOpen'
+
+  /api/rooms/{id}/actions:
+    parameters:
+      - $ref: '#/components/parameters/RoomID'
+    post:
+      tags: [messages]
+      summary: Announce something the caller did
+      description: |
+        Records a notice such as `marina waves @george`. The entry is authored
+        by the room rather than by the actor — `author_kind` stays with the
+        actor while `kind` is `action` — so "who said this" and "who did this"
+        remain distinct. The recipient is appended as a mention unless the text
+        already names them.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              properties:
+                text:
+                  type: string
+                  minLength: 1
+                  maxLength: 4000
+                  examples: ['hands a cup of tea to']
+                recipient:
+                  description: Who the action is directed at, without the leading @.
+                  oneOf:
+                    - $ref: '#/components/schemas/Name'
+                    - type: string
+                      maxLength: 0
+      responses:
+        '201':
+          description: The notice as stored.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Message'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/RoomNotOpen'
+
+  /api/rooms/{id}/join:
+    parameters:
+      - $ref: '#/components/parameters/RoomID'
+    post:
+      tags: [rooms]
+      summary: Enter a room
+      description: |
+        Records presence and announces an arrival the first time. Calling it
+        again is how presence is kept alive and announces nothing, so a client
+        may poll it safely.
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: The room as it now stands, as for GET.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Snapshot'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/rooms/{id}/leave:
+    parameters:
+      - $ref: '#/components/parameters/RoomID'
+    post:
+      tags: [rooms]
+      summary: Leave a room
+      responses:
+        '204':
+          description: Departed, and announced in the room.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/rooms/{id}/events:
+    parameters:
+      - $ref: '#/components/parameters/RoomID'
+    get:
+      tags: [events]
+      summary: Live event stream for a room
+      description: |
+        A `text/event-stream` of the room's activity. The stream opens by
+        replaying everything after the resume position, then stays open with
+        live events, so one connection is enough to render a room from cold and
+        keep it current.
+
+        Resume from `Last-Event-ID` — which browsers replay automatically on
+        reconnect — or from the `after` parameter. Each message event carries
+        its cursor as the SSE `id`.
+
+        Event types are `message`, `room`, `presence` and `resync`. A `resync`
+        event means this reader fell too far behind to be sent the events it
+        missed and should reload the room; the server closes the stream after
+        sending it. Comment lines beginning `:` are heartbeats and should be
+        ignored.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/After'
+        - name: token
+          in: query
+          required: false
+          description: Session token, since EventSource cannot set headers. Optional; the stream is readable without one.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The event stream.
+          content:
+            text/event-stream:
+              schema:
+                type: string
+              examples:
+                message:
+                  summary: A message event
+                  value: |
+                    retry: 2000
+
+                    id: 1764939199345.0.a1b2c3d4
+                    event: message
+                    data: {"kind":"message","room":"7f3a","cursor":"1764939199345.0.a1b2c3d4","message":{"node":"a1b2c3d4","seq":12,"room":"7f3a","stamp":{"wall":1764939199345,"logical":0,"node":"a1b2c3d4"},"kind":"chat","author":"alice","author_kind":"human","text":"@bob hello","mentions":["bob"]}}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /api/openapi.yaml:
+    get:
+      tags: [cluster]
+      summary: This specification
+      security: []
+      responses:
+        '200':
+          description: This document.
+          content:
+            application/yaml:
+              schema:
+                type: string
+
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      description: A token from POST /api/session.
+
+  parameters:
+    RoomID:
+      name: id
+      in: path
+      required: true
+      description: Room id.
+      schema:
+        type: string
+      examples:
+        room:
+          value: 7f3ad91c08b4e265
+    After:
+      name: after
+      in: query
+      required: false
+      description: Read only what sorts after this cursor. Omit for the whole log.
+      schema:
+        $ref: '#/components/schemas/Cursor'
+    Limit:
+      name: limit
+      in: query
+      required: false
+      description: Most messages to return. Capped at 500.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 500
+        default: 500
+
+  responses:
+    BadRequest:
+      description: The request was malformed.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Unauthorized:
+      description: No token, or a token that is unknown or has expired. Open a new session.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    NotFound:
+      description: No such room.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    RoomNotOpen:
+      description: The room is closed or archived and takes no new messages.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+      examples:
+        - error: 'the room is not open: it is closed'
+
+    Name:
+      type: string
+      minLength: 1
+      maxLength: 32
+      pattern: '^[A-Za-z0-9_.-]{1,32}$'
+      description: |
+        A participant or room name: letters, digits, `_`, `.` and `-`, compared
+        case-insensitively. Participant names are unique per node; where two
+        nodes collide, the server shows and records the qualified form
+        `name@node`.
+      examples: ['alice', 'marina', 'lounge']
+
+    Cursor:
+      type: string
+      description: |
+        A position in the log: a stamp rendered `wall.logical.node`. The empty
+        string means the beginning.
+      examples: ['', '1764939199345.0.a1b2c3d4']
+
+    Stamp:
+      type: object
+      description: |
+        A hybrid logical clock reading. Sorting by `(wall, logical, node)`
+        yields the same total order on every node.
+      required: [wall, logical, node]
+      properties:
+        wall:
+          type: integer
+          format: int64
+          description: Milliseconds since the Unix epoch. For display only.
+        logical:
+          type: integer
+          description: Breaks ties within a millisecond and absorbs clock skew.
+        node:
+          type: string
+          description: The node that issued the stamp. Always equals the message's node.
+
+    Identity:
+      type: object
+      required: [node_id, name]
+      properties:
+        node_id:
+          type: string
+          description: Permanent, minted on first run.
+        name:
+          type: string
+          description: Operator-facing label. May change; nothing keys off it.
+
+    Node:
+      type: object
+      required: [id, name, models, last_seen, updated]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        addr:
+          type: string
+          description: Where the node listens, as it advertises itself.
+        models:
+          type: array
+          description: Models available locally on that machine, for configuring an agent to run there.
+          items:
+            type: string
+        last_seen:
+          type: string
+          format: date-time
+        updated:
+          $ref: '#/components/schemas/Stamp'
+        self:
+          type: boolean
+          description: Present and true on the record for the node serving this request.
+
+    RoomState:
+      type: string
+      enum: [open, closed, archived]
+      description: |
+        `open` takes messages. `closed` refuses them but stays readable and can
+        be reopened. `archived` is a finished conversation put aside.
+
+    Room:
+      type: object
+      required: [id, name, state, created_by, created_at, updated]
+      properties:
+        id:
+          type: string
+        name:
+          $ref: '#/components/schemas/Name'
+        topic:
+          type: string
+        state:
+          $ref: '#/components/schemas/RoomState'
+        created_by:
+          type: string
+          description: Id of the node where the room was created.
+        created_at:
+          type: string
+          format: date-time
+        updated:
+          $ref: '#/components/schemas/Stamp'
+
+    Message:
+      type: object
+      required: [node, seq, room, stamp, kind, author, author_kind, text, mentions]
+      properties:
+        node:
+          type: string
+          description: The node that authored the message. With `seq`, its identity.
+        seq:
+          type: integer
+          format: int64
+          description: That node's own counter. Gapless per node.
+        room:
+          type: string
+        stamp:
+          $ref: '#/components/schemas/Stamp'
+        kind:
+          type: string
+          enum: [chat, action, notice]
+          description: |
+            `chat` is something a participant wrote. `action` is a notice that
+            one did something. `notice` is the room describing itself — joins,
+            departures, closures.
+        author:
+          type: string
+          description: Display name. For a notice, the reserved name `system`.
+        author_kind:
+          type: string
+          enum: [human, agent, system]
+          description: Lets a client style an agent differently from a person.
+        agent_id:
+          type: string
+          description: Present when an agent authored the message.
+        text:
+          type: string
+        mentions:
+          type: array
+          description: Who the message addresses, resolved by the server and qualified where names collide.
+          items:
+            type: string
+        recipient:
+          type: string
+          description: Present on an action aimed at someone.
+
+    Participant:
+      type: object
+      required: [node, name, kind, last_seen]
+      properties:
+        node:
+          type: string
+        name:
+          type: string
+          description: As shown in the room; qualified when two nodes share the name.
+        kind:
+          type: string
+          enum: [human, agent]
+        agent_id:
+          type: string
+        last_seen:
+          type: string
+          format: date-time
+
+    Snapshot:
+      type: object
+      required: [room, messages, participants, cursor, more]
+      properties:
+        room:
+          $ref: '#/components/schemas/Room'
+        messages:
+          type: array
+          items:
+            $ref: '#/components/schemas/Message'
+        participants:
+          type: array
+          items:
+            $ref: '#/components/schemas/Participant'
+        cursor:
+          $ref: '#/components/schemas/Cursor'
+        more:
+          type: boolean
+
+security:
+  - bearer: []

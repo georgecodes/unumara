@@ -1,0 +1,651 @@
+package api
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"chatagents/internal/assets"
+	"chatagents/internal/chat"
+	"chatagents/internal/room"
+	"chatagents/internal/store"
+)
+
+type harness struct {
+	t      *testing.T
+	svc    *room.Service
+	server *httptest.Server
+	client *http.Client
+	token  string
+}
+
+func newHarness(t *testing.T) *harness {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+	svc := room.New(st, chat.Identity{NodeID: "node1", Name: "studio"}, time.Minute, quiet)
+	srv := httptest.NewServer(New(svc, Options{
+		Spec: assets.Spec(), Web: assets.Web(), Log: quiet,
+	}))
+	t.Cleanup(srv.Close)
+
+	return &harness{t: t, svc: svc, server: srv, client: srv.Client()}
+}
+
+// do issues a request, attaching the session token when one has been claimed.
+func (h *harness) do(method, path string, body any) (*http.Response, []byte) {
+	h.t.Helper()
+	var reader io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			h.t.Fatal(err)
+		}
+		reader = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequest(method, h.server.URL+path, reader)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if h.token != "" {
+		req.Header.Set("Authorization", "Bearer "+h.token)
+	}
+	resp, err := h.client.Do(req)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	return resp, data
+}
+
+// expect asserts the status and unmarshals the body into out, if given.
+func (h *harness) expect(method, path string, body any, status int, out any) []byte {
+	h.t.Helper()
+	resp, data := h.do(method, path, body)
+	if resp.StatusCode != status {
+		h.t.Fatalf("%s %s: status %d, want %d: %s", method, path, resp.StatusCode, status, data)
+	}
+	if out != nil {
+		if err := json.Unmarshal(data, out); err != nil {
+			h.t.Fatalf("%s %s: decode %s: %v", method, path, data, err)
+		}
+	}
+	return data
+}
+
+func (h *harness) join(name string) {
+	h.t.Helper()
+	var res sessionResponse
+	h.expect(http.MethodPost, "/api/session", map[string]string{"name": name}, http.StatusOK, &res)
+	h.token = res.Token
+}
+
+// room creates a room and returns it.
+func (h *harness) room(name string) chat.Room {
+	h.t.Helper()
+	var rm chat.Room
+	h.expect(http.MethodPost, "/api/rooms", map[string]string{"name": name}, http.StatusCreated, &rm)
+	return rm
+}
+
+func TestSessionLifecycle(t *testing.T) {
+	h := newHarness(t)
+
+	var res sessionResponse
+	h.expect(http.MethodPost, "/api/session", map[string]string{"name": "alice"}, http.StatusOK, &res)
+	if res.Token == "" || res.Name != "alice" {
+		t.Fatalf("session = %+v", res)
+	}
+	if res.Node.NodeID != "node1" || res.Node.Name != "studio" {
+		t.Errorf("node = %+v, want this node's identity", res.Node)
+	}
+
+	// A second claim on the same name is refused while the first is active.
+	h.expect(http.MethodPost, "/api/session", map[string]string{"name": "ALICE"}, http.StatusConflict, nil)
+
+	// Closing releases it at once.
+	h.token = res.Token
+	h.expect(http.MethodDelete, "/api/session", nil, http.StatusNoContent, nil)
+	h.token = ""
+	h.expect(http.MethodPost, "/api/session", map[string]string{"name": "alice"}, http.StatusOK, nil)
+}
+
+func TestSessionRejectsBadNames(t *testing.T) {
+	h := newHarness(t)
+	for _, name := range []string{"", "   ", "not a name", "system", "SYSTEM", strings.Repeat("x", 33)} {
+		resp, data := h.do(http.MethodPost, "/api/session", map[string]string{"name": name})
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("name %q: status %d, want 400: %s", name, resp.StatusCode, data)
+		}
+	}
+}
+
+func TestUnknownFieldsAreRejected(t *testing.T) {
+	h := newHarness(t)
+	resp, _ := h.do(http.MethodPost, "/api/session", map[string]string{"name": "alice", "nonsense": "x"})
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("status %d, want 400 for an unknown field", resp.StatusCode)
+	}
+}
+
+func TestWritesRequireASession(t *testing.T) {
+	h := newHarness(t)
+	h.join("alice")
+	rm := h.room("lounge")
+
+	for _, tc := range []struct {
+		method, path string
+		body         any
+	}{
+		{http.MethodPost, "/api/rooms", map[string]string{"name": "other"}},
+		{http.MethodPost, "/api/rooms/" + rm.ID + "/messages", map[string]string{"text": "hi"}},
+		{http.MethodPost, "/api/rooms/" + rm.ID + "/actions", map[string]string{"text": "waves"}},
+		{http.MethodPost, "/api/rooms/" + rm.ID + "/join", nil},
+		{http.MethodPost, "/api/rooms/" + rm.ID + "/leave", nil},
+		{http.MethodPatch, "/api/rooms/" + rm.ID, map[string]string{"state": "closed"}},
+	} {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			saved := h.token
+			h.token = ""
+			resp, _ := h.do(tc.method, tc.path, tc.body)
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Errorf("without a token: status %d, want 401", resp.StatusCode)
+			}
+			h.token = "not-a-real-token"
+			resp, _ = h.do(tc.method, tc.path, tc.body)
+			if resp.StatusCode != http.StatusUnauthorized {
+				t.Errorf("with a bogus token: status %d, want 401", resp.StatusCode)
+			}
+			h.token = saved
+		})
+	}
+}
+
+func TestReadsDoNotRequireASession(t *testing.T) {
+	h := newHarness(t)
+	h.join("alice")
+	rm := h.room("lounge")
+	h.token = ""
+
+	for _, path := range []string{
+		"/api/rooms", "/api/cluster", "/api/openapi.yaml",
+		"/api/rooms/" + rm.ID, "/api/rooms/" + rm.ID + "/messages",
+	} {
+		resp, data := h.do(http.MethodGet, path, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("GET %s: status %d, want 200: %s", path, resp.StatusCode, data)
+		}
+	}
+}
+
+func TestRoomCreateListAndSnapshot(t *testing.T) {
+	h := newHarness(t)
+	h.join("alice")
+
+	rm := h.room("lounge")
+	if rm.Name != "lounge" || rm.State != chat.RoomOpen || rm.ID == "" {
+		t.Fatalf("room = %+v", rm)
+	}
+	h.expect(http.MethodPost, "/api/rooms", map[string]string{"name": "lounge"}, http.StatusConflict, nil)
+	h.expect(http.MethodPost, "/api/rooms", map[string]string{"name": "not a name"}, http.StatusBadRequest, nil)
+
+	var list struct{ Rooms []chat.Room }
+	h.expect(http.MethodGet, "/api/rooms", nil, http.StatusOK, &list)
+	if len(list.Rooms) != 1 || list.Rooms[0].ID != rm.ID {
+		t.Errorf("rooms = %+v", list.Rooms)
+	}
+
+	var snap room.Snapshot
+	h.expect(http.MethodGet, "/api/rooms/"+rm.ID, nil, http.StatusOK, &snap)
+	if snap.Room.ID != rm.ID {
+		t.Errorf("snapshot room = %+v", snap.Room)
+	}
+	h.expect(http.MethodGet, "/api/rooms/nope", nil, http.StatusNotFound, nil)
+}
+
+func TestPostAndReadMessages(t *testing.T) {
+	h := newHarness(t)
+	h.join("alice")
+	rm := h.room("lounge")
+	h.expect(http.MethodPost, "/api/rooms/"+rm.ID+"/join", nil, http.StatusOK, nil)
+
+	var m chat.Message
+	h.expect(http.MethodPost, "/api/rooms/"+rm.ID+"/messages",
+		map[string]string{"text": "hello room"}, http.StatusCreated, &m)
+	if m.Text != "hello room" || m.Author != "alice" || m.AuthorKind != chat.AuthorHuman {
+		t.Fatalf("message = %+v", m)
+	}
+	if m.Node != "node1" || m.Seq == 0 {
+		t.Errorf("message identity = %s/%d", m.Node, m.Seq)
+	}
+
+	var page struct {
+		Messages []chat.Message `json:"messages"`
+		Cursor   string         `json:"cursor"`
+		More     bool           `json:"more"`
+	}
+	h.expect(http.MethodGet, "/api/rooms/"+rm.ID+"/messages", nil, http.StatusOK, &page)
+	if len(page.Messages) == 0 {
+		t.Fatal("no messages returned")
+	}
+	if page.More {
+		t.Error("a short log should not report more pages")
+	}
+	if page.Cursor != page.Messages[len(page.Messages)-1].Cursor() {
+		t.Errorf("cursor = %q, want the last message's", page.Cursor)
+	}
+
+	// Resuming from the cursor yields nothing, then just the next message.
+	var empty struct {
+		Messages []chat.Message `json:"messages"`
+	}
+	h.expect(http.MethodGet, "/api/rooms/"+rm.ID+"/messages?after="+page.Cursor, nil, http.StatusOK, &empty)
+	if len(empty.Messages) != 0 {
+		t.Fatalf("resuming returned %d messages, want 0", len(empty.Messages))
+	}
+	h.expect(http.MethodPost, "/api/rooms/"+rm.ID+"/messages",
+		map[string]string{"text": "and another"}, http.StatusCreated, nil)
+	h.expect(http.MethodGet, "/api/rooms/"+rm.ID+"/messages?after="+page.Cursor, nil, http.StatusOK, &empty)
+	if len(empty.Messages) != 1 || empty.Messages[0].Text != "and another" {
+		t.Errorf("resuming returned %+v, want just the new message", empty.Messages)
+	}
+
+	h.expect(http.MethodGet, "/api/rooms/"+rm.ID+"/messages?after=garbage", nil, http.StatusBadRequest, nil)
+}
+
+func TestPostRejectsEmptyAndOverlong(t *testing.T) {
+	h := newHarness(t)
+	h.join("alice")
+	rm := h.room("lounge")
+
+	h.expect(http.MethodPost, "/api/rooms/"+rm.ID+"/messages",
+		map[string]string{"text": "  "}, http.StatusBadRequest, nil)
+	h.expect(http.MethodPost, "/api/rooms/"+rm.ID+"/messages",
+		map[string]string{"text": strings.Repeat("x", chat.MaxTextRunes+1)}, http.StatusBadRequest, nil)
+	h.expect(http.MethodPost, "/api/rooms/nope/messages",
+		map[string]string{"text": "hi"}, http.StatusNotFound, nil)
+}
+
+func TestActionsAndMentions(t *testing.T) {
+	h := newHarness(t)
+	h.join("marina")
+	rm := h.room("lounge")
+	h.expect(http.MethodPost, "/api/rooms/"+rm.ID+"/join", nil, http.StatusOK, nil)
+
+	// A second participant, so a mention has someone to resolve to.
+	second := newSession(t, h, "george")
+	h.expect(http.MethodPost, "/api/rooms/"+rm.ID+"/join", nil, http.StatusOK, nil)
+	_ = second
+
+	var m chat.Message
+	h.token = second
+	h.expect(http.MethodPost, "/api/rooms/"+rm.ID+"/actions",
+		map[string]string{"text": "waves", "recipient": "MARINA"}, http.StatusCreated, &m)
+	if m.Text != "george waves @marina" {
+		t.Errorf("notice = %q", m.Text)
+	}
+	if m.Kind != chat.KindAction || m.Recipient != "marina" {
+		t.Errorf("kind/recipient = %q/%q", m.Kind, m.Recipient)
+	}
+	if len(m.Mentions) != 1 || m.Mentions[0] != "marina" {
+		t.Errorf("mentions = %v", m.Mentions)
+	}
+
+	h.expect(http.MethodPost, "/api/rooms/"+rm.ID+"/actions",
+		map[string]string{"text": "  "}, http.StatusBadRequest, nil)
+}
+
+// newSession claims another name and returns its token, leaving h.token set to
+// the new one.
+func newSession(t *testing.T, h *harness, name string) string {
+	t.Helper()
+	saved := h.token
+	h.token = ""
+	var res sessionResponse
+	h.expect(http.MethodPost, "/api/session", map[string]string{"name": name}, http.StatusOK, &res)
+	h.token = saved
+	return res.Token
+}
+
+func TestRoomStateChangesAreAnnouncedAndReversible(t *testing.T) {
+	h := newHarness(t)
+	h.join("alice")
+	rm := h.room("lounge")
+
+	var closed chat.Room
+	h.expect(http.MethodPatch, "/api/rooms/"+rm.ID,
+		map[string]string{"state": "closed"}, http.StatusOK, &closed)
+	if closed.State != chat.RoomClosed {
+		t.Fatalf("state = %q", closed.State)
+	}
+
+	// Posting is refused, reading is not.
+	h.expect(http.MethodPost, "/api/rooms/"+rm.ID+"/messages",
+		map[string]string{"text": "anyone?"}, http.StatusConflict, nil)
+	h.expect(http.MethodGet, "/api/rooms/"+rm.ID, nil, http.StatusOK, nil)
+
+	// The closure is explained in the room, naming who did it.
+	var page struct {
+		Messages []chat.Message `json:"messages"`
+	}
+	h.expect(http.MethodGet, "/api/rooms/"+rm.ID+"/messages", nil, http.StatusOK, &page)
+	last := page.Messages[len(page.Messages)-1]
+	if last.Kind != chat.KindNotice || last.Text != "alice closed the room" {
+		t.Errorf("last entry = %q (%s)", last.Text, last.Kind)
+	}
+
+	// And it can be undone — the whole point of replacing the old switch.
+	h.expect(http.MethodPatch, "/api/rooms/"+rm.ID,
+		map[string]string{"state": "open"}, http.StatusOK, nil)
+	h.expect(http.MethodPost, "/api/rooms/"+rm.ID+"/messages",
+		map[string]string{"text": "back"}, http.StatusCreated, nil)
+
+	h.expect(http.MethodPatch, "/api/rooms/"+rm.ID,
+		map[string]string{"state": "nonsense"}, http.StatusBadRequest, nil)
+}
+
+func TestJoinAndLeave(t *testing.T) {
+	h := newHarness(t)
+	h.join("alice")
+	rm := h.room("lounge")
+
+	var snap room.Snapshot
+	h.expect(http.MethodPost, "/api/rooms/"+rm.ID+"/join", nil, http.StatusOK, &snap)
+	if len(snap.Participants) != 1 || snap.Participants[0].Name != "alice" {
+		t.Fatalf("participants = %+v", snap.Participants)
+	}
+	if snap.Participants[0].Node != "node1" {
+		t.Errorf("participant node = %q", snap.Participants[0].Node)
+	}
+
+	h.expect(http.MethodPost, "/api/rooms/"+rm.ID+"/leave", nil, http.StatusNoContent, nil)
+	h.expect(http.MethodGet, "/api/rooms/"+rm.ID, nil, http.StatusOK, &snap)
+	if len(snap.Participants) != 0 {
+		t.Errorf("still present after leaving: %+v", snap.Participants)
+	}
+}
+
+func TestClusterView(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	if _, err := h.svc.Store().UpsertNode(ctx, chat.Node{
+		ID: "node1", Name: "studio", LastSeen: time.Now(), Updated: h.svc.Clock().Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.svc.Store().UpsertNode(ctx, chat.Node{
+		ID: "node2", Name: "barn", Models: []string{"qwen3.5:4b"},
+		LastSeen: time.Now(), Updated: h.svc.Clock().Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var res clusterResponse
+	h.expect(http.MethodGet, "/api/cluster", nil, http.StatusOK, &res)
+	if res.Node.NodeID != "node1" {
+		t.Errorf("self = %+v", res.Node)
+	}
+	if len(res.Nodes) != 2 {
+		t.Fatalf("nodes = %+v", res.Nodes)
+	}
+	var sawSelf bool
+	for _, n := range res.Nodes {
+		if n.ID == "node1" && n.Self {
+			sawSelf = true
+		}
+		if n.ID == "node2" && n.Self {
+			t.Error("another node is flagged as self")
+		}
+	}
+	if !sawSelf {
+		t.Error("this node's own record is not flagged")
+	}
+}
+
+func TestMethodNotAllowedAndNotFound(t *testing.T) {
+	h := newHarness(t)
+	h.join("alice")
+	rm := h.room("lounge")
+
+	resp, _ := h.do(http.MethodGet, "/api/session", nil)
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Errorf("GET /api/session: status %d, want 405", resp.StatusCode)
+	}
+	if allow := resp.Header.Get("Allow"); !strings.Contains(allow, "POST") {
+		t.Errorf("Allow = %q, want it to name POST", allow)
+	}
+	resp, _ = h.do(http.MethodDelete, "/api/rooms/"+rm.ID+"/messages", nil)
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Errorf("DELETE on a room endpoint: status %d, want 405", resp.StatusCode)
+	}
+	resp, _ = h.do(http.MethodGet, "/api/nonsense", nil)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("unknown endpoint: status %d, want 404", resp.StatusCode)
+	}
+}
+
+func TestSpecAndWebClientAreServed(t *testing.T) {
+	h := newHarness(t)
+
+	resp, data := h.do(http.MethodGet, "/api/openapi.yaml", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("spec status %d", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/yaml") {
+		t.Errorf("spec content type = %q", ct)
+	}
+	if !bytes.Contains(data, []byte("openapi: 3.1.0")) {
+		t.Error("spec does not look like an OpenAPI document")
+	}
+
+	for _, path := range []string{"/", "/app.js", "/log.js", "/stream.js", "/api.js", "/style.css"} {
+		resp, body := h.do(http.MethodGet, path, nil)
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("GET %s: status %d", path, resp.StatusCode)
+		}
+		if len(body) == 0 {
+			t.Errorf("GET %s: empty", path)
+		}
+	}
+}
+
+// --- event stream -----------------------------------------------------------
+
+type frame struct {
+	id, event, data string
+}
+
+// readFrames reads SSE frames until n have arrived or the deadline passes.
+func readFrames(t *testing.T, body io.Reader, n int) []frame {
+	t.Helper()
+	var frames []frame
+	var cur frame
+	scanner := bufio.NewScanner(body)
+	for scanner.Scan() {
+		line := scanner.Text()
+		switch {
+		case line == "":
+			if cur.event != "" {
+				frames = append(frames, cur)
+				if len(frames) >= n {
+					return frames
+				}
+			}
+			cur = frame{}
+		case strings.HasPrefix(line, "id: "):
+			cur.id = strings.TrimPrefix(line, "id: ")
+		case strings.HasPrefix(line, "event: "):
+			cur.event = strings.TrimPrefix(line, "event: ")
+		case strings.HasPrefix(line, "data: "):
+			cur.data = strings.TrimPrefix(line, "data: ")
+		}
+	}
+	return frames
+}
+
+// openStream starts an event stream and returns its body plus a cancel.
+func (h *harness) openStream(path string, header http.Header) (io.ReadCloser, func()) {
+	h.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.server.URL+path, nil)
+	if err != nil {
+		cancel()
+		h.t.Fatal(err)
+	}
+	for k, vs := range header {
+		for _, v := range vs {
+			req.Header.Add(k, v)
+		}
+	}
+	resp, err := h.client.Do(req)
+	if err != nil {
+		cancel()
+		h.t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		cancel()
+		h.t.Fatalf("stream status %d", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+		resp.Body.Close()
+		cancel()
+		h.t.Fatalf("stream content type = %q", ct)
+	}
+	return resp.Body, func() { resp.Body.Close(); cancel() }
+}
+
+func TestEventStreamReplaysThenGoesLive(t *testing.T) {
+	h := newHarness(t)
+	h.join("alice")
+	rm := h.room("lounge")
+	h.expect(http.MethodPost, "/api/rooms/"+rm.ID+"/join", nil, http.StatusOK, nil)
+	h.expect(http.MethodPost, "/api/rooms/"+rm.ID+"/messages",
+		map[string]string{"text": "before the stream"}, http.StatusCreated, nil)
+
+	body, done := h.openStream("/api/rooms/"+rm.ID+"/events", nil)
+	defer done()
+
+	// The backfill carries the join notice and the earlier message, then a
+	// presence snapshot, so one connection renders the room from cold.
+	frames := readFrames(t, body, 3)
+	if len(frames) < 3 {
+		t.Fatalf("got %d frames, want at least 3: %+v", len(frames), frames)
+	}
+	var sawMessage, sawPresence bool
+	for _, f := range frames {
+		switch f.event {
+		case "message":
+			sawMessage = true
+			if f.id == "" {
+				t.Error("a message frame carries no id, so a reconnect could not resume")
+			}
+			if strings.Contains(f.data, "before the stream") && !strings.Contains(f.data, `"kind":"message"`) {
+				t.Errorf("message frame shape: %s", f.data)
+			}
+		case "presence":
+			sawPresence = true
+			if !strings.Contains(f.data, "alice") {
+				t.Errorf("presence frame omits the participant: %s", f.data)
+			}
+		}
+	}
+	if !sawMessage || !sawPresence {
+		t.Fatalf("backfill lacked a message or presence frame: %+v", frames)
+	}
+
+	// Something posted now arrives live on the same connection.
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		h.expect(http.MethodPost, "/api/rooms/"+rm.ID+"/messages",
+			map[string]string{"text": "live one"}, http.StatusCreated, nil)
+	}()
+	live := readFrames(t, body, 1)
+	if len(live) == 0 || !strings.Contains(live[0].data, "live one") {
+		t.Fatalf("live frame = %+v", live)
+	}
+}
+
+func TestEventStreamResumesFromLastEventID(t *testing.T) {
+	h := newHarness(t)
+	h.join("alice")
+	rm := h.room("lounge")
+
+	var first chat.Message
+	h.expect(http.MethodPost, "/api/rooms/"+rm.ID+"/messages",
+		map[string]string{"text": "one"}, http.StatusCreated, &first)
+	h.expect(http.MethodPost, "/api/rooms/"+rm.ID+"/messages",
+		map[string]string{"text": "two"}, http.StatusCreated, nil)
+
+	// Resuming from the first message's cursor must not replay it.
+	header := http.Header{"Last-Event-ID": []string{first.Cursor()}}
+	body, done := h.openStream("/api/rooms/"+rm.ID+"/events", header)
+	defer done()
+
+	frames := readFrames(t, body, 2)
+	for _, f := range frames {
+		if f.event == "message" && strings.Contains(f.data, `"text":"one"`) {
+			t.Errorf("resuming replayed an already-seen message: %s", f.data)
+		}
+	}
+	var sawTwo bool
+	for _, f := range frames {
+		if f.event == "message" && strings.Contains(f.data, `"text":"two"`) {
+			sawTwo = true
+		}
+	}
+	if !sawTwo {
+		t.Errorf("resuming did not deliver the unseen message: %+v", frames)
+	}
+}
+
+func TestEventStreamQueryCursorAndBadCursor(t *testing.T) {
+	h := newHarness(t)
+	h.join("alice")
+	rm := h.room("lounge")
+	var m chat.Message
+	h.expect(http.MethodPost, "/api/rooms/"+rm.ID+"/messages",
+		map[string]string{"text": "one"}, http.StatusCreated, &m)
+
+	// The after parameter is the explicit form of the same resume.
+	body, done := h.openStream(
+		fmt.Sprintf("/api/rooms/%s/events?after=%s", rm.ID, m.Cursor()), nil)
+	frames := readFrames(t, body, 1)
+	done()
+	for _, f := range frames {
+		if f.event == "message" {
+			t.Errorf("after= replayed a seen message: %s", f.data)
+		}
+	}
+
+	resp, _ := h.do(http.MethodGet, "/api/rooms/"+rm.ID+"/events?after=garbage", nil)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("bad cursor: status %d, want 400", resp.StatusCode)
+	}
+	resp, _ = h.do(http.MethodGet, "/api/rooms/nope/events", nil)
+	if resp.StatusCode != http.StatusNotFound {
+		t.Errorf("stream for a missing room: status %d, want 404", resp.StatusCode)
+	}
+}

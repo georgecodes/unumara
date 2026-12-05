@@ -1,0 +1,421 @@
+// The web client. Vue 3 from the vendored global build, logic in ES modules,
+// no build step: the whole thing is served by the node that holds the room.
+
+import { api, ApiError, session } from './api.js';
+import { MessageLog, segments, formatTime, stampToCursor } from './log.js';
+import { openStream } from './stream.js';
+
+const { createApp, ref, computed, nextTick, onBeforeUnmount } = Vue;
+
+// How often to refresh presence. Comfortably inside the server's TTL so an
+// idle tab does not drop out of the room.
+const PRESENCE_MS = 30_000;
+const BASE_TITLE = document.title;
+
+createApp({
+  setup() {
+    const name = ref(session.name);
+    const joined = ref(false);
+    const busy = ref(false);
+    const error = ref('');
+    const notice = ref('');
+
+    const node = ref({ node_id: '', name: '' });
+    const nodes = ref([]);
+    const rooms = ref([]);
+    const roomID = ref('');
+    const room = ref(null);
+    const participants = ref([]);
+    const status = ref('offline');
+
+    const log = new MessageLog();
+    const messages = ref(log.items);
+    const draft = ref('');
+    const logEl = ref(null);
+    const draftEl = ref(null);
+
+    const suggestions = ref([]);
+    const suggestIndex = ref(0);
+
+    const showNewRoom = ref(false);
+    const newRoomName = ref('');
+    const newRoomTopic = ref('');
+    const showRoomMenu = ref(false);
+
+    let stream = null;
+    let presenceTimer = null;
+    let unread = 0;
+
+    // --- identity helpers ---------------------------------------------------
+
+    // A name may be shown qualified as "alice@barn" when two nodes share it,
+    // so "is this me" has to allow for either spelling.
+    const isMe = (who) => {
+      if (!who || !name.value) return false;
+      const mine = name.value.toLowerCase();
+      const theirs = who.toLowerCase();
+      return theirs === mine || theirs === `${mine}@${node.value.name.toLowerCase()}`;
+    };
+    const mentionsMe = (m) => (m.mentions || []).some(isMe);
+    const isAgent = (m) => m.author_kind === 'agent';
+    const nodeName = (id) => (nodes.value.find((n) => n.id === id) || {}).name || id;
+
+    const canPost = computed(() => joined.value && room.value && room.value.state === 'open');
+    const roomList = computed(() =>
+      [...rooms.value].sort((a, b) => a.name.localeCompare(b.name)),
+    );
+
+    // --- errors -------------------------------------------------------------
+
+    // Any expired session lands here, wherever it was noticed, so there is one
+    // recovery path rather than one per call site.
+    function handle(err) {
+      if (err instanceof ApiError && err.expired) {
+        teardown();
+        session.forget();
+        joined.value = false;
+        error.value = 'Your session expired. Join again to carry on.';
+        return;
+      }
+      error.value = err.message || String(err);
+    }
+
+    // --- unread badge -------------------------------------------------------
+
+    function bumpUnread(m) {
+      if (!document.hidden || isMe(m.author) || !mentionsMe(m)) return;
+      unread += 1;
+      document.title = `(${unread}) ${BASE_TITLE}`;
+    }
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) return;
+      unread = 0;
+      document.title = BASE_TITLE;
+    });
+
+    // --- joining ------------------------------------------------------------
+
+    async function join() {
+      if (!name.value || busy.value) return;
+      busy.value = true;
+      error.value = '';
+      try {
+        const res = await api.openSession(name.value);
+        session.save(res.name, res.token);
+        name.value = res.name;
+        node.value = res.node;
+        rooms.value = res.rooms || [];
+        joined.value = true;
+        await loadCluster();
+        // openRoom starts the presence timer; nothing to do here.
+        await openRoom(rooms.value[0] ? rooms.value[0].id : '');
+      } catch (err) {
+        handle(err);
+      } finally {
+        busy.value = false;
+      }
+    }
+
+    async function leave() {
+      teardown();
+      try {
+        await api.closeSession();
+      } catch {
+        // Already gone or expired; nothing to do.
+      }
+      session.forget();
+      joined.value = false;
+      room.value = null;
+      roomID.value = '';
+      log.clear();
+      error.value = '';
+    }
+
+    function teardown() {
+      if (stream) stream.close();
+      stream = null;
+      if (presenceTimer) clearInterval(presenceTimer);
+      presenceTimer = null;
+      status.value = 'offline';
+      suggestions.value = [];
+    }
+
+    async function keepPresence() {
+      if (!roomID.value) return;
+      try {
+        await api.join(roomID.value);
+      } catch (err) {
+        handle(err);
+      }
+    }
+
+    async function loadCluster() {
+      try {
+        const res = await api.cluster();
+        node.value = res.node;
+        nodes.value = res.nodes || [];
+      } catch (err) {
+        handle(err);
+      }
+    }
+
+    // --- rooms --------------------------------------------------------------
+
+    async function openRoom(id) {
+      if (!id) {
+        room.value = null;
+        roomID.value = '';
+        return;
+      }
+      teardown();
+      roomID.value = id;
+      log.clear();
+      messages.value = log.items;
+      error.value = '';
+
+      try {
+        // join returns the same shape as a plain read, so entering a room and
+        // rendering it are one request.
+        const snap = await api.join(id);
+        applySnapshot(snap);
+        connect();
+        presenceTimer = setInterval(keepPresence, PRESENCE_MS);
+        scrollToBottom();
+        focusDraft();
+      } catch (err) {
+        handle(err);
+      }
+    }
+
+    function applySnapshot(snap) {
+      room.value = snap.room;
+      participants.value = snap.participants || [];
+      log.addAll(snap.messages);
+      messages.value = log.items;
+      // Keep the room list in step: its state may have changed since we last
+      // listed, and the room may be one we had not seen at all.
+      const i = rooms.value.findIndex((r) => r.id === snap.room.id);
+      if (i >= 0) rooms.value[i] = snap.room;
+      else rooms.value.push(snap.room);
+    }
+
+    function connect() {
+      stream = openStream(roomID.value, log.cursor, {
+        onMessage(message) {
+          if (!log.add(message)) return;
+          messages.value = log.items;
+          bumpUnread(message);
+          scrollToBottom();
+        },
+        onPresence(people) {
+          participants.value = people;
+          if (suggestions.value.length) updateSuggestions();
+        },
+        onRoom(info) {
+          if (!info) return;
+          if (info.id === roomID.value) room.value = info;
+          const i = rooms.value.findIndex((r) => r.id === info.id);
+          if (i >= 0) rooms.value[i] = info;
+          else rooms.value.push(info);
+        },
+        onResync() {
+          notice.value = 'Reconnected after falling behind; reloading the room.';
+          reload();
+        },
+        onStatus(next) {
+          status.value = next;
+        },
+      });
+    }
+
+    // reload re-reads the room from cold. Used after a resync, where the
+    // client cannot know what it missed.
+    async function reload() {
+      const id = roomID.value;
+      if (!id) return;
+      teardown();
+      log.clear();
+      try {
+        applySnapshot(await api.room(id));
+        messages.value = log.items;
+        connect();
+        presenceTimer = setInterval(keepPresence, PRESENCE_MS);
+      } catch (err) {
+        handle(err);
+      }
+    }
+
+    async function createRoom() {
+      const roomName = newRoomName.value.trim();
+      if (!roomName || busy.value) return;
+      busy.value = true;
+      try {
+        const created = await api.createRoom(roomName, newRoomTopic.value.trim());
+        rooms.value.push(created);
+        showNewRoom.value = false;
+        newRoomName.value = '';
+        newRoomTopic.value = '';
+        await openRoom(created.id);
+      } catch (err) {
+        handle(err);
+      } finally {
+        busy.value = false;
+      }
+    }
+
+    async function setState(state) {
+      showRoomMenu.value = false;
+      if (!room.value) return;
+      try {
+        room.value = await api.patchRoom(roomID.value, { state });
+      } catch (err) {
+        handle(err);
+      }
+    }
+
+    // --- composing ----------------------------------------------------------
+
+    async function send() {
+      const text = draft.value.trim();
+      if (!text || busy.value || !canPost.value) return;
+      draft.value = '';
+      suggestions.value = [];
+      busy.value = true;
+      try {
+        // "/me waves at @bob" posts an action instead of a message, taking the
+        // first mention as its recipient.
+        const action = /^\/me\s+(.+)$/s.exec(text);
+        if (action) {
+          const body = action[1].trim();
+          const first = /(?:^|[^A-Za-z0-9_.@-])@([A-Za-z0-9_.-]{1,32}(?:@[A-Za-z0-9_.-]{1,32})?)/.exec(body);
+          await api.action(roomID.value, body, first ? first[1].replace(/[.-]+$/, '') : '');
+        } else {
+          await api.post(roomID.value, text);
+        }
+      } catch (err) {
+        // Put the text back rather than lose what was typed.
+        draft.value = text;
+        handle(err);
+      } finally {
+        busy.value = false;
+        focusDraft();
+      }
+    }
+
+    // --- @ autocomplete -----------------------------------------------------
+
+    function mentionPrefix() {
+      const el = draftEl.value;
+      if (!el) return null;
+      const upto = draft.value.slice(0, el.selectionStart);
+      const m = /(^|[^A-Za-z0-9_.@-])@([A-Za-z0-9_.-]*)$/.exec(upto);
+      return m ? { start: upto.length - m[2].length - 1, partial: m[2] } : null;
+    }
+
+    function updateSuggestions() {
+      const ctx = mentionPrefix();
+      if (!ctx) {
+        suggestions.value = [];
+        return;
+      }
+      const partial = ctx.partial.toLowerCase();
+      suggestions.value = participants.value
+        .filter((p) => !isMe(p.name) && p.name.toLowerCase().startsWith(partial))
+        .slice(0, 8);
+      suggestIndex.value = 0;
+    }
+
+    function pickSuggestion(who) {
+      const ctx = mentionPrefix();
+      const el = draftEl.value;
+      if (!ctx || !el) return;
+      const before = draft.value.slice(0, ctx.start);
+      const after = draft.value.slice(el.selectionStart);
+      const insert = `@${who.name}${after.startsWith(' ') ? '' : ' '}`;
+      draft.value = before + insert + after;
+      suggestions.value = [];
+      const caret = before.length + insert.length;
+      nextTick(() => {
+        el.focus();
+        el.setSelectionRange(caret, caret);
+      });
+    }
+
+    function onDraftKey(e) {
+      if (!suggestions.value.length) return;
+      const n = suggestions.value.length;
+      switch (e.key) {
+        case 'ArrowDown':
+          suggestIndex.value = (suggestIndex.value + 1) % n;
+          break;
+        case 'ArrowUp':
+          suggestIndex.value = (suggestIndex.value - 1 + n) % n;
+          break;
+        case 'Tab':
+        case 'Enter':
+          pickSuggestion(suggestions.value[suggestIndex.value]);
+          break;
+        case 'Escape':
+          suggestions.value = [];
+          break;
+        default:
+          return;
+      }
+      e.preventDefault();
+    }
+
+    function insertMention(who) {
+      if (!who || isMe(who) || !canPost.value) return;
+      const el = draftEl.value;
+      const caret = el ? el.selectionStart : draft.value.length;
+      const before = draft.value.slice(0, caret);
+      const after = draft.value.slice(caret);
+      const pad = before && !/\s$/.test(before) ? ' ' : '';
+      const insert = `${pad}@${who} `;
+      draft.value = before + insert + after;
+      suggestions.value = [];
+      nextTick(() => {
+        if (!el) return;
+        el.focus();
+        const at = before.length + insert.length;
+        el.setSelectionRange(at, at);
+      });
+    }
+
+    // --- view plumbing ------------------------------------------------------
+
+    function scrollToBottom() {
+      const el = logEl.value;
+      if (!el) return;
+      // Leave the view alone if the reader has scrolled up to look at
+      // something; jumping them to the end mid-read is maddening.
+      const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+      nextTick(() => {
+        if (atBottom) el.scrollTop = el.scrollHeight;
+      });
+    }
+
+    const focusDraft = () => nextTick(() => draftEl.value && draftEl.value.focus());
+
+    onBeforeUnmount(teardown);
+    window.addEventListener('beforeunload', () => {
+      if (joined.value && navigator.sendBeacon) {
+        // A best-effort goodbye so the name is released at once rather than
+        // lapsing; sendBeacon survives the page going away.
+        navigator.sendBeacon(`/api/rooms/${encodeURIComponent(roomID.value)}/leave?token=${session.token}`);
+      }
+    });
+
+    // Rejoin automatically when a token is already in hand.
+    if (session.token && session.name) join();
+
+    return {
+      name, joined, busy, error, notice, node, nodes, rooms, roomList, roomID, room,
+      participants, status, messages, draft, logEl, draftEl, suggestions, suggestIndex,
+      showNewRoom, newRoomName, newRoomTopic, showRoomMenu, canPost,
+      join, leave, openRoom, createRoom, setState, send, reload,
+      updateSuggestions, pickSuggestion, onDraftKey, insertMention,
+      isMe, mentionsMe, isAgent, nodeName, segments, formatTime, stampToCursor,
+    };
+  },
+}).mount('#app');

@@ -145,3 +145,11 @@ type Node struct {
 	// Self marks this node's own record.
 	Self bool `json:"self,omitempty"`
 }
+
+// Identity is a node's own name and permanent id. The id is minted on first
+// run and never changes; the name is the operator-facing label and may be
+// changed freely, since nothing in the cluster keys off it.
+type Identity struct {
+	NodeID string `json:"node_id"`
+	Name   string `json:"name"`
+}

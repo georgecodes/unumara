@@ -1,0 +1,393 @@
+// Package room is the live layer over the replica: it owns this node's clock,
+// enforces the rules about what may be posted, and fans every change out to
+// whoever is watching — browsers over SSE, local agents, and peer nodes.
+//
+// Everything that appends to a room goes through here, so there is one place
+// that stamps a message, resolves its mentions and publishes it. A caller that
+// reached around to the store directly would produce a message no subscriber
+// ever hears about.
+package room
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"chatagents/internal/chat"
+	"chatagents/internal/hlc"
+	"chatagents/internal/store"
+)
+
+// Errors a caller is expected to handle. Everything else is internal.
+var (
+	// ErrClosed is returned when posting to a room that is not open.
+	ErrClosed = errors.New("the room is not open")
+	// ErrEmpty is returned when a message has no text.
+	ErrEmpty = errors.New("message is empty")
+	// ErrTooLong is returned when a message exceeds chat.MaxTextRunes.
+	ErrTooLong = errors.New("message is too long")
+	// ErrBadName is returned for a malformed room or participant name.
+	ErrBadName = errors.New("name must be 1-32 characters of letters, digits, '_', '.' or '-'")
+	// ErrInvalid wraps every other rejection of a caller's input, so the API
+	// can map validation failures to 400 without enumerating each one.
+	ErrInvalid = errors.New("invalid request")
+)
+
+// Author is who is posting. Name is the display name as the room knows it.
+type Author struct {
+	Name    string
+	Kind    chat.AuthorKind
+	AgentID string
+}
+
+// Service is a node's live view of every room it holds.
+type Service struct {
+	store *store.Store
+	clock *hlc.Clock
+	id    chat.Identity
+	ttl   time.Duration
+	log   *slog.Logger
+
+	mu      sync.Mutex
+	subs    map[int64]*Subscriber
+	nextSub int64
+}
+
+// New returns a service for the given replica and identity. ttl is how long a
+// participant's presence survives without a refresh.
+func New(st *store.Store, id chat.Identity, ttl time.Duration, log *slog.Logger) *Service {
+	if log == nil {
+		log = slog.Default()
+	}
+	return &Service{
+		store: st,
+		clock: hlc.New(id.NodeID),
+		id:    id,
+		ttl:   ttl,
+		log:   log,
+		subs:  map[int64]*Subscriber{},
+	}
+}
+
+// Identity returns this node's identity.
+func (s *Service) Identity() chat.Identity { return s.id }
+
+// Clock exposes this node's clock, for the peer layer.
+func (s *Service) Clock() *hlc.Clock { return s.clock }
+
+// Store exposes the replica, for the peer and agent layers.
+func (s *Service) Store() *store.Store { return s.store }
+
+// TTL is how long presence survives without a refresh.
+func (s *Service) TTL() time.Duration { return s.ttl }
+
+// --- rooms ------------------------------------------------------------------
+
+// CreateRoom makes a room and announces it.
+func (s *Service) CreateRoom(ctx context.Context, name, topic string) (chat.Room, error) {
+	name = strings.TrimSpace(name)
+	if !chat.ValidName(name) {
+		return chat.Room{}, ErrBadName
+	}
+	if utf8.RuneCountInString(topic) > chat.MaxTopicRunes {
+		return chat.Room{}, fmt.Errorf("%w: topic is longer than %d characters", ErrInvalid, chat.MaxTopicRunes)
+	}
+	r, err := s.store.CreateRoom(ctx, name, strings.TrimSpace(topic), s.id.NodeID, s.clock.Now())
+	if err != nil {
+		return chat.Room{}, err
+	}
+	s.log.Info("room created", "room", r.ID, "name", r.Name)
+	s.publish(Event{Kind: EventRoom, Room: r.ID, RoomInfo: &r})
+	return r, nil
+}
+
+// Rooms lists every room this node holds.
+func (s *Service) Rooms(ctx context.Context) ([]chat.Room, error) { return s.store.Rooms(ctx) }
+
+// Room returns one room by id.
+func (s *Service) Room(ctx context.Context, id string) (chat.Room, error) {
+	return s.store.Room(ctx, id)
+}
+
+// SetRoomMeta renames, re-topics or changes the state of a room, announcing the
+// result. Unlike the switch it replaces, closing is reversible: a closed room
+// refuses posts but keeps its history readable and can be reopened.
+func (s *Service) SetRoomMeta(ctx context.Context, id, name, topic string, state chat.RoomState) (chat.Room, error) {
+	if name != "" && !chat.ValidName(name) {
+		return chat.Room{}, ErrBadName
+	}
+	if state != "" && !state.Valid() {
+		return chat.Room{}, fmt.Errorf("%w: unknown room state %q", ErrInvalid, state)
+	}
+	if utf8.RuneCountInString(topic) > chat.MaxTopicRunes {
+		return chat.Room{}, fmt.Errorf("%w: topic is longer than %d characters", ErrInvalid, chat.MaxTopicRunes)
+	}
+	r, err := s.store.SetRoomMeta(ctx, id, strings.TrimSpace(name), strings.TrimSpace(topic), state, s.clock.Now())
+	if err != nil {
+		return chat.Room{}, err
+	}
+	s.log.Info("room changed", "room", r.ID, "name", r.Name, "state", r.State)
+	s.publish(Event{Kind: EventRoom, Room: r.ID, RoomInfo: &r})
+	return r, nil
+}
+
+// --- presence ---------------------------------------------------------------
+
+// Join records a participant in a room and announces an arrival the first time.
+// Calling it repeatedly is how presence is kept alive, so only a genuine
+// arrival produces a notice.
+func (s *Service) Join(ctx context.Context, roomID string, a Author) error {
+	if _, err := s.store.Room(ctx, roomID); err != nil {
+		return err
+	}
+	p := chat.Participant{
+		Node: s.id.NodeID, Name: a.Name, Kind: a.Kind,
+		AgentID: a.AgentID, LastSeen: time.Now(),
+	}
+	arrived, err := s.store.TouchParticipant(ctx, roomID, p, s.ttl)
+	if err != nil {
+		return err
+	}
+	if arrived {
+		if _, err := s.notice(ctx, roomID, a.Name+" joined"); err != nil {
+			return err
+		}
+	}
+	s.publishPresence(ctx, roomID)
+	return nil
+}
+
+// Leave removes a participant and announces it.
+func (s *Service) Leave(ctx context.Context, roomID string, a Author) error {
+	if err := s.store.RemoveParticipant(ctx, roomID, s.id.NodeID, a.Name); err != nil {
+		return err
+	}
+	if _, err := s.notice(ctx, roomID, a.Name+" left"); err != nil {
+		return err
+	}
+	s.publishPresence(ctx, roomID)
+	return nil
+}
+
+// Touch refreshes presence without announcing anything.
+func (s *Service) Touch(ctx context.Context, roomID string, a Author) error {
+	_, err := s.store.TouchParticipant(ctx, roomID, chat.Participant{
+		Node: s.id.NodeID, Name: a.Name, Kind: a.Kind,
+		AgentID: a.AgentID, LastSeen: time.Now(),
+	}, s.ttl)
+	return err
+}
+
+// Participants lists who is present in a room.
+func (s *Service) Participants(ctx context.Context, roomID string) ([]chat.Participant, error) {
+	return s.store.Participants(ctx, roomID, s.ttl)
+}
+
+// Directory builds the mention directory for a room: who is present, and how
+// their names should be spelled when two nodes collide.
+func (s *Service) Directory(ctx context.Context, roomID string) (*chat.Directory, error) {
+	participants, err := s.store.Participants(ctx, roomID, s.ttl)
+	if err != nil {
+		return nil, err
+	}
+	names, err := s.store.NodeNames(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if names[s.id.NodeID] == "" {
+		names[s.id.NodeID] = s.id.Name
+	}
+	return chat.NewDirectory(participants, names), nil
+}
+
+// --- posting ----------------------------------------------------------------
+
+// Post appends a chat message from author, resolving its mentions against who
+// is present, and publishes it.
+func (s *Service) Post(ctx context.Context, roomID string, a Author, text string) (chat.Message, error) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return chat.Message{}, ErrEmpty
+	}
+	if utf8.RuneCountInString(text) > chat.MaxTextRunes {
+		return chat.Message{}, ErrTooLong
+	}
+	if err := s.requireOpen(ctx, roomID); err != nil {
+		return chat.Message{}, err
+	}
+	dir, err := s.Directory(ctx, roomID)
+	if err != nil {
+		return chat.Message{}, err
+	}
+	return s.append(ctx, chat.Message{
+		Room: roomID, Kind: chat.KindChat,
+		Author: a.Name, AuthorKind: a.Kind, AgentID: a.AgentID,
+		Text: text, Mentions: chat.ExtractMentions(text, dir),
+	})
+}
+
+// PostAction records something a participant did, as in "marina waves @george".
+//
+// The notice is authored by the room rather than by the actor, so "who said
+// this" and "who did this" stay distinct; the actor is kept in Author with
+// Kind action. recipient is optional and is appended as a mention unless the
+// text already names them.
+func (s *Service) PostAction(ctx context.Context, roomID string, a Author, text, recipient string) (chat.Message, error) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return chat.Message{}, ErrEmpty
+	}
+	if utf8.RuneCountInString(text) > chat.MaxTextRunes {
+		return chat.Message{}, ErrTooLong
+	}
+	recipient = strings.TrimSpace(strings.TrimPrefix(recipient, "@"))
+	if err := s.requireOpen(ctx, roomID); err != nil {
+		return chat.Message{}, err
+	}
+	dir, err := s.Directory(ctx, roomID)
+	if err != nil {
+		return chat.Message{}, err
+	}
+
+	notice := a.Name + " " + text
+	mentions := chat.ExtractMentions(notice, dir)
+	if recipient != "" {
+		// Resolve the recipient to the spelling the room uses, then make sure
+		// they are mentioned exactly once and first.
+		resolved := recipient
+		if names, ok := dir.Lookup(recipient); ok && len(names) == 1 {
+			resolved = names[0]
+		}
+		if !containsFold(mentions, resolved) {
+			notice += " @" + resolved
+		}
+		recipient = resolved
+		mentions = append([]string{resolved}, without(mentions, resolved)...)
+	}
+	return s.append(ctx, chat.Message{
+		Room: roomID, Kind: chat.KindAction,
+		Author: a.Name, AuthorKind: a.Kind, AgentID: a.AgentID,
+		Text: notice, Mentions: mentions, Recipient: recipient,
+	})
+}
+
+// Notice records something the room itself has to say. Notices are exempt from
+// the open check so that a closure can be announced in the room it closes.
+func (s *Service) Notice(ctx context.Context, roomID, text string) (chat.Message, error) {
+	return s.notice(ctx, roomID, text)
+}
+
+func (s *Service) notice(ctx context.Context, roomID, text string) (chat.Message, error) {
+	return s.append(ctx, chat.Message{
+		Room: roomID, Kind: chat.KindNotice,
+		Author: chat.SystemAuthor, AuthorKind: chat.AuthorSystem,
+		Text: strings.TrimSpace(text), Mentions: []string{},
+	})
+}
+
+// append stamps, stores and publishes a message authored by this node.
+func (s *Service) append(ctx context.Context, m chat.Message) (chat.Message, error) {
+	m.Node = s.id.NodeID
+	m.Stamp = s.clock.Now()
+	stored, err := s.store.AppendLocal(ctx, m)
+	if err != nil {
+		return chat.Message{}, err
+	}
+	s.publish(Event{Kind: EventMessage, Room: stored.Room, Message: &stored, Cursor: stored.Cursor()})
+	return stored, nil
+}
+
+// ApplyRemote folds a message replicated from a peer into this replica: it
+// advances the clock past the remote stamp, stores the message idempotently,
+// and publishes it only if it was new. Re-delivery is silent, which is what
+// lets peers forward each other's traffic without coordinating.
+func (s *Service) ApplyRemote(ctx context.Context, m chat.Message) (bool, error) {
+	if _, err := s.clock.Observe(m.Stamp); err != nil {
+		// A peer with a wild clock is worth complaining about, but its
+		// messages are still the room's history.
+		s.log.Warn("peer clock drift", "peer", m.Stamp.Node, "err", err)
+	}
+	isNew, err := s.store.InsertRemote(ctx, m)
+	if err != nil || !isNew {
+		return false, err
+	}
+	s.publish(Event{Kind: EventMessage, Room: m.Room, Message: &m, Cursor: m.Cursor()})
+	return true, nil
+}
+
+func (s *Service) requireOpen(ctx context.Context, roomID string) error {
+	r, err := s.store.Room(ctx, roomID)
+	if err != nil {
+		return err
+	}
+	if !r.State.Accepts() {
+		return fmt.Errorf("%w: it is %s", ErrClosed, r.State)
+	}
+	return nil
+}
+
+// --- reading ----------------------------------------------------------------
+
+// Messages returns a page of a room's log after the given cursor.
+func (s *Service) Messages(ctx context.Context, roomID string, after hlc.Stamp, limit int) ([]chat.Message, error) {
+	return s.store.Messages(ctx, roomID, after, limit)
+}
+
+// Snapshot is everything a client needs to render a room from cold.
+type Snapshot struct {
+	Room         chat.Room          `json:"room"`
+	Messages     []chat.Message     `json:"messages"`
+	Participants []chat.Participant `json:"participants"`
+	// Cursor is where to resume the event stream from.
+	Cursor string `json:"cursor"`
+	// More is true when the page did not reach the start of the log.
+	More bool `json:"more"`
+}
+
+// Snapshot loads a room, its recent messages and who is present.
+func (s *Service) Snapshot(ctx context.Context, roomID string, after hlc.Stamp, limit int) (Snapshot, error) {
+	r, err := s.store.Room(ctx, roomID)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	msgs, err := s.store.Messages(ctx, roomID, after, limit)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	participants, err := s.store.Participants(ctx, roomID, s.ttl)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	cursor := after
+	if len(msgs) > 0 {
+		cursor = msgs[len(msgs)-1].Stamp
+	}
+	return Snapshot{
+		Room: r, Messages: msgs, Participants: participants,
+		Cursor: cursor.String(), More: len(msgs) == chat.PageSize,
+	}, nil
+}
+
+func containsFold(list []string, want string) bool {
+	for _, s := range list {
+		if strings.EqualFold(s, want) {
+			return true
+		}
+	}
+	return false
+}
+
+func without(list []string, drop string) []string {
+	out := make([]string, 0, len(list))
+	for _, s := range list {
+		if !strings.EqualFold(s, drop) {
+			out = append(out, s)
+		}
+	}
+	return out
+}

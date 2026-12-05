@@ -12,16 +12,42 @@ import (
 // TouchParticipant records that someone is present in a room, inserting them
 // or refreshing their last-seen time. Presence is replicated, so this is called
 // both for local participants and for those learned from a peer.
-func (s *Store) TouchParticipant(ctx context.Context, roomID string, p chat.Participant) error {
-	_, err := s.db.ExecContext(ctx, `
+//
+// It reports whether the participant was absent beforehand — either never seen
+// or lapsed past ttl — which is what distinguishes an arrival worth announcing
+// from the steady drip of presence refreshes.
+func (s *Store) TouchParticipant(ctx context.Context, roomID string, p chat.Participant, ttl time.Duration) (bool, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	var lastSeen int64
+	err = tx.QueryRowContext(ctx,
+		`SELECT last_seen FROM participants WHERE room_id = ? AND node_id = ? AND name = ?`,
+		roomID, p.Node, p.Name).Scan(&lastSeen)
+	arrived := false
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		arrived = true
+	case err != nil:
+		return false, err
+	default:
+		arrived = s.now().Sub(time.UnixMilli(lastSeen)) >= ttl
+	}
+
+	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO participants (room_id, node_id, name, kind, agent_id, last_seen)
 		VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT(room_id, node_id, name) DO UPDATE SET
 			kind = excluded.kind,
 			agent_id = excluded.agent_id,
 			last_seen = max(participants.last_seen, excluded.last_seen)`,
-		roomID, p.Node, p.Name, string(p.Kind), p.AgentID, p.LastSeen.UnixMilli())
-	return err
+		roomID, p.Node, p.Name, string(p.Kind), p.AgentID, p.LastSeen.UnixMilli()); err != nil {
+		return false, err
+	}
+	return arrived, tx.Commit()
 }
 
 // RemoveParticipant drops someone from a room immediately, rather than waiting

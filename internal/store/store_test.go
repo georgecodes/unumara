@@ -694,8 +694,10 @@ func TestParticipantsLapseRatherThanLinger(t *testing.T) {
 		here("n2", "alice", chat.AuthorHuman, epoch),
 		here("n1", "marina", chat.AuthorAgent, epoch),
 	} {
-		if err := s.TouchParticipant(ctx, "r1", p); err != nil {
+		if arrived, err := s.TouchParticipant(ctx, "r1", p, ttl); err != nil {
 			t.Fatal(err)
+		} else if !arrived {
+			t.Errorf("%s/%s should be reported as newly arrived", p.Node, p.Name)
 		}
 	}
 
@@ -716,8 +718,10 @@ func TestParticipantsLapseRatherThanLinger(t *testing.T) {
 
 	// One of them keeps checking in; the others go quiet.
 	now = epoch.Add(ttl - time.Second)
-	if err := s.TouchParticipant(ctx, "r1", here("n1", "alice", chat.AuthorHuman, now)); err != nil {
+	if arrived, err := s.TouchParticipant(ctx, "r1", here("n1", "alice", chat.AuthorHuman, now), ttl); err != nil {
 		t.Fatal(err)
+	} else if arrived {
+		t.Error("refreshing a live participant should not read as an arrival")
 	}
 	now = epoch.Add(ttl + time.Second)
 	got, err = s.Participants(ctx, "r1", ttl)
@@ -730,7 +734,7 @@ func TestParticipantsLapseRatherThanLinger(t *testing.T) {
 
 	// Touching must never move last_seen backwards: a late-arriving
 	// replicated presence record is older news than what we already hold.
-	if err := s.TouchParticipant(ctx, "r1", here("n1", "alice", chat.AuthorHuman, epoch)); err != nil {
+	if _, err := s.TouchParticipant(ctx, "r1", here("n1", "alice", chat.AuthorHuman, epoch), ttl); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := s.Participants(ctx, "r1", ttl); err != nil || len(got) != 1 {
@@ -744,9 +748,9 @@ func TestRemoveAndPruneParticipants(t *testing.T) {
 	s.SetClock(func() time.Time { return now })
 
 	for _, room := range []string{"r1", "r2"} {
-		if err := s.TouchParticipant(ctx, room, chat.Participant{
+		if _, err := s.TouchParticipant(ctx, room, chat.Participant{
 			Node: "n1", Name: "alice", Kind: chat.AuthorHuman, LastSeen: epoch,
-		}); err != nil {
+		}, time.Minute); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -16,6 +16,8 @@ import (
 	"fmt"
 	"time"
 
+	"chatagents/internal/chat"
+
 	_ "modernc.org/sqlite"
 )
 
@@ -107,43 +109,37 @@ func applyMigrations(db *sql.DB) error {
 	return nil
 }
 
-// Identity is this node's own name and id.
-type Identity struct {
-	NodeID string `json:"node_id"`
-	Name   string `json:"name"`
-}
-
 // Identity returns this node's identity, minting and persisting one on first
 // run. The id is random and permanent; name is the operator-facing label and is
 // updated to match whatever the node was started with.
-func (s *Store) Identity(ctx context.Context, name string) (Identity, error) {
+func (s *Store) Identity(ctx context.Context, name string) (chat.Identity, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return Identity{}, err
+		return chat.Identity{}, err
 	}
 	defer tx.Rollback()
 
-	var id Identity
+	var id chat.Identity
 	err = tx.QueryRowContext(ctx, `SELECT node_id, node_name FROM local WHERE id = 1`).
 		Scan(&id.NodeID, &id.Name)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		nodeID, err := newID()
 		if err != nil {
-			return Identity{}, err
+			return chat.Identity{}, err
 		}
-		id = Identity{NodeID: nodeID, Name: name}
+		id = chat.Identity{NodeID: nodeID, Name: name}
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO local (id, node_id, node_name, created_at) VALUES (1, ?, ?, ?)`,
 			id.NodeID, id.Name, s.now().UnixMilli()); err != nil {
-			return Identity{}, err
+			return chat.Identity{}, err
 		}
 	case err != nil:
-		return Identity{}, err
+		return chat.Identity{}, err
 	case name != "" && name != id.Name:
 		// Renaming a node is allowed; its id is what the cluster tracks.
 		if _, err := tx.ExecContext(ctx, `UPDATE local SET node_name = ? WHERE id = 1`, name); err != nil {
-			return Identity{}, err
+			return chat.Identity{}, err
 		}
 		id.Name = name
 	}
