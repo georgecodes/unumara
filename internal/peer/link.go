@@ -250,8 +250,9 @@ func (l *Link) hello(ctx context.Context) (Hello, error) {
 	if err != nil {
 		return Hello{}, err
 	}
+	models, loaded := l.mgr.Inventory()
 	mine := Hello{
-		Node:    l.mgr.svc.SelfNode(reqCtx, l.mgr.addr, l.mgr.Models()),
+		Node:    l.mgr.svc.SelfNode(reqCtx, l.mgr.addr, models, loaded),
 		Peers:   l.mgr.Known(),
 		Rooms:   rooms,
 		Streams: streams,

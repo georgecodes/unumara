@@ -5,7 +5,7 @@ import { api, ApiError, session } from './api.js';
 import { MessageLog, segments, formatTime, stampToCursor } from './log.js';
 import { openStream } from './stream.js';
 import {
-  MODES, blankAgent, formFor, specFrom, stateLabel, modelsByNode,
+  MODES, blankAgent, formFor, specFrom, stateLabel, modelsByNode, inMemory, modelSummary,
   fillFromTemplate, templateSpecFrom,
 } from './agents.js';
 
@@ -125,6 +125,43 @@ createApp({
       if (!link) return 'unknown';
       return link.connected ? 'linked' : 'offline';
     };
+
+    // --- models in memory ---------------------------------------------------
+    //
+    // Each node's model list folds out of its row in the cluster panel, with
+    // what is in memory marked and a button to load or drop each. Loading is
+    // done by the node that has the model, so a click here works for any
+    // machine in the cluster and fails plainly if that machine is unreachable.
+
+    const openModels = ref({}); // node id → true while its models are shown
+    const modelBusy = ref(''); // "node/model" while a load or unload is in flight
+    const modelError = ref('');
+    const toggleModels = (id) => {
+      openModels.value = { ...openModels.value, [id]: !openModels.value[id] };
+    };
+    const showingModels = (id) => !!openModels.value[id];
+    const modelKey = (n, m) => `${n.id}/${m}`;
+    const nodeFor = (id) => nodes.value.find((n) => n.id === id);
+    const modelInMemory = (nodeID, model) => inMemory(nodeFor(nodeID), model);
+
+    async function setLoaded(n, model, load) {
+      modelBusy.value = modelKey(n, model);
+      modelError.value = '';
+      try {
+        const res = load ? await api.loadModel(n.id, model) : await api.unloadModel(n.id, model);
+        // The answer is that node's record as it stands now. Taking it here,
+        // rather than waiting for the next poll, is what makes the badge
+        // change under the click. The self flag is ours to set, not theirs.
+        if (res && res.node) {
+          nodes.value = nodes.value.map((x) => (x.id === res.node.id ? { ...res.node, self: x.self } : x));
+        }
+      } catch (err) {
+        if (err instanceof ApiError && err.expired) handle(err);
+        else modelError.value = err.message || String(err);
+      } finally {
+        modelBusy.value = '';
+      }
+    }
 
     // Anything that writes needs a session. Observing has none, so the whole
     // write surface is off rather than failing with a 401 when touched.
@@ -804,6 +841,8 @@ createApp({
       updateSuggestions, pickSuggestion, onDraftKey, insertMention,
       isMe, mentionsMe, isAgent, nodeName, nodeState, nodeLink,
       segments, formatTime, stampToCursor, loadCluster,
+      openModels, modelBusy, modelError, toggleModels, showingModels, modelKey,
+      inMemory, modelSummary, modelInMemory, setLoaded,
       agents, agentsInRoom, agentRoomChoices, agentMoving, showAgents, agentForm, agentError, hostsAgents,
       modelChoices, modelsForHome, MODES, stateLabel,
       nodeSkewed, anySkew, ourSchema, anyPlaintextLink,

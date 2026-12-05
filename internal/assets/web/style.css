@@ -425,6 +425,13 @@ input:focus-visible, button:focus-visible {
 .node-self .dot { background: var(--accent); }
 .node-state { margin-left: auto; }
 
+.models-toggle { text-align: left; justify-self: start; }
+.models { list-style: none; margin: 0.25rem 0 0.15rem; padding: 0 0 0 0.8rem; display: grid; gap: 0.15rem; }
+.models li { display: flex; align-items: center; gap: 0.4rem; font-size: 0.8rem; }
+.models .model-name { font-family: var(--mono); font-size: 0.78rem; overflow-wrap: anywhere; }
+.models .model-action { margin-left: auto; color: var(--accent); }
+.badge.loaded-badge { background: color-mix(in srgb, var(--ok) 14%, transparent); color: var(--ok); white-space: nowrap; }
+
 .links { list-style: none; margin: 0.4rem 0 0; padding: 0; }
 .links li { display: flex; gap: 0.4rem; align-items: baseline; font-size: 0.78rem; }
 .links li.bad .addr { color: var(--danger); }

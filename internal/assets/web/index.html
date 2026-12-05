@@ -89,11 +89,29 @@
                       :title="'This node is running schema ' + n.schema + ' (' + (n.version || 'unknown') + '); we are on ' + ourSchema + '. Update both machines.'">old build</span>
                 <span class="muted small node-state">{{ n.self ? 'this node' : nodeState(n) }}</span>
               </span>
-              <span class="muted small" :title="(n.models || []).join(', ')">
-                {{ n.models && n.models.length ? n.models.length + ' model(s)' : 'no models' }}
-              </span>
+              <button v-if="n.models && n.models.length" type="button" class="link muted small models-toggle"
+                      :aria-expanded="showingModels(n.id) ? 'true' : 'false'"
+                      :title="showingModels(n.id) ? 'Hide this node\'s models' : 'Show this node\'s models'"
+                      @click="toggleModels(n.id)">
+                {{ modelSummary(n) }} {{ showingModels(n.id) ? '&#9652;' : '&#9662;' }}
+              </button>
+              <span v-else class="muted small">no models</span>
+              <ul v-if="showingModels(n.id) && n.models && n.models.length" class="models">
+                <li v-for="m in n.models" :key="m" :class="{ loaded: inMemory(n, m) }">
+                  <span class="model-name">{{ m }}</span>
+                  <span v-if="inMemory(n, m)" class="badge loaded-badge"
+                        title="Loaded in memory on this machine; the next agent to use it starts at once">in memory</span>
+                  <button v-if="canWrite" type="button" class="link small model-action"
+                          :disabled="modelBusy !== ''"
+                          :title="inMemory(n, m) ? 'Drop it from memory now rather than at Ollama\'s idle timeout' : 'Read it into memory now, so an agent using it starts at once'"
+                          @click="setLoaded(n, m, !inMemory(n, m))">
+                    {{ modelBusy === modelKey(n, m) ? (inMemory(n, m) ? 'unloading…' : 'loading…') : (inMemory(n, m) ? 'Unload' : 'Load') }}
+                  </button>
+                </li>
+              </ul>
             </li>
           </ul>
+          <p v-if="modelError" class="error small" role="alert">{{ modelError }}</p>
           <p v-if="links.length === 0 && nodes.length < 2" class="muted small">
             Standalone. Start another node with the same cluster key and point them at each other.
           </p>
@@ -194,6 +212,8 @@
                 <strong>{{ a.agent.name }}</strong>
                 <span class="badge agent-badge">{{ stateLabel(a) }}</span>
                 <span class="muted small">{{ a.agent.model }}</span>
+                <span v-if="modelInMemory(a.agent.home, a.agent.model)" class="badge loaded-badge"
+                      title="The model is loaded in memory on its node">in memory</span>
                 <span class="muted small">on {{ nodeName(a.agent.home) }}</span>
                 <span class="muted small">{{ a.agent.mode }}</span>
                 <span v-if="a.turns" class="muted small">{{ a.turns }} turn(s)</span>
@@ -292,7 +312,9 @@
                 Model
                 <select v-model="agentForm.model" :disabled="busy">
                   <option value="" disabled>Choose a model…</option>
-                  <option v-for="m in modelsForHome" :key="m" :value="m">{{ m }}</option>
+                  <option v-for="m in modelsForHome" :key="m" :value="m">
+                    {{ m }}{{ modelInMemory(agentForm.home, m) ? ' — in memory' : '' }}
+                  </option>
                 </select>
               </label>
 

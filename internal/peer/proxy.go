@@ -71,21 +71,96 @@ func (e *RemoteError) Error() string { return e.Message }
 // WriteAgentAt asks the node that runs an agent to make a change, and returns
 // the record it wrote.
 func (m *Manager) WriteAgentAt(ctx context.Context, nodeID string, req AgentWrite) (chat.Agent, error) {
+	var res agentWriteResult
+	if err := m.postTo(ctx, nodeID, "/peer/agents", req, &res); err != nil {
+		return chat.Agent{}, err
+	}
+	if res.Error != "" {
+		return chat.Agent{}, remoteError(res.Status, res.Error)
+	}
+	if res.Agent == nil {
+		return chat.Agent{}, nil // a delete returns no record
+	}
+	return *res.Agent, nil
+}
+
+// Models in memory are managed the same way as agent records, and for the
+// same reason: only the machine with the hardware can load a model into it.
+// A request to warm a model up on another node, or drop it, is carried to
+// that node and fails plainly if it cannot be reached.
+
+// ModelOp is which change a proxied model write makes.
+type ModelOp string
+
+const (
+	OpLoad   ModelOp = "load"
+	OpUnload ModelOp = "unload"
+)
+
+// ModelWrite is a request to load or unload a model, carried to the node
+// whose Ollama holds it.
+type ModelWrite struct {
+	Op    ModelOp `json:"op"`
+	Model string  `json:"model"`
+}
+
+// modelWriteResult is the home node's answer: its node record as it stands
+// after the change, so the requesting node can show what is now in memory
+// without waiting for the record to replicate.
+type modelWriteResult struct {
+	Node   *chat.Node `json:"node,omitempty"`
+	Error  string     `json:"error,omitempty"`
+	Status int        `json:"status,omitempty"`
+}
+
+// ModelHost loads and unloads models on this machine's Ollama. The agent
+// supervisor implements it; the peer layer only carries requests to it.
+type ModelHost interface {
+	LoadModel(ctx context.Context, model string) error
+	UnloadModel(ctx context.Context, model string) error
+	// NodeRecord is this node's record after the change, for the answer.
+	NodeRecord(ctx context.Context) (chat.Node, error)
+}
+
+// ErrNoModelHost is returned for a model write on a node that hosts none.
+var ErrNoModelHost = errors.New("this node hosts no models")
+
+// WriteModelAt asks the node whose Ollama holds a model to load or unload it,
+// and returns that node's record afterwards.
+func (m *Manager) WriteModelAt(ctx context.Context, nodeID string, req ModelWrite) (chat.Node, error) {
+	var res modelWriteResult
+	if err := m.postTo(ctx, nodeID, "/peer/models", req, &res); err != nil {
+		return chat.Node{}, err
+	}
+	if res.Error != "" {
+		return chat.Node{}, remoteError(res.Status, res.Error)
+	}
+	if res.Node == nil {
+		return chat.Node{}, fmt.Errorf("node %s answered without its record", nodeID)
+	}
+	return *res.Node, nil
+}
+
+// postTo sends a proxied write to the link serving a node and decodes the
+// answer into res. It is the transport the proxied writes share: the same
+// mutually authenticated connection as everything else, the same errors for a
+// node that is not linked or refuses the key.
+func (m *Manager) postTo(ctx context.Context, nodeID, path string, req, res any) error {
 	if m == nil {
-		return chat.Agent{}, fmt.Errorf("%w: this node is running standalone", ErrNoRoute)
+		return fmt.Errorf("%w: this node is running standalone", ErrNoRoute)
 	}
 	addr, ok := m.addrFor(nodeID)
 	if !ok {
-		return chat.Agent{}, fmt.Errorf("%w: no link to node %s", ErrNoRoute, nodeID)
+		return fmt.Errorf("%w: no link to node %s", ErrNoRoute, nodeID)
 	}
 
 	raw, err := json.Marshal(req)
 	if err != nil {
-		return chat.Agent{}, err
+		return err
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, addr+"/peer/agents", strings.NewReader(string(raw)))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, addr+path, strings.NewReader(string(raw)))
 	if err != nil {
-		return chat.Agent{}, err
+		return err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Authorization", "Bearer "+m.key)
@@ -95,32 +170,29 @@ func (m *Manager) WriteAgentAt(ctx context.Context, nodeID string, req AgentWrit
 	// authenticated connection as everything else rather than in the clear.
 	resp, err := m.client.Do(httpReq)
 	if err != nil {
-		return chat.Agent{}, fmt.Errorf("reaching node %s at %s: %w", nodeID, addr, err)
+		return fmt.Errorf("reaching node %s at %s: %w", nodeID, addr, err)
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return chat.Agent{}, err
+		return err
 	}
 	if resp.StatusCode == http.StatusForbidden {
-		return chat.Agent{}, fmt.Errorf("node %s refused the cluster key", nodeID)
+		return fmt.Errorf("node %s refused the cluster key", nodeID)
 	}
+	if err := json.Unmarshal(data, res); err != nil {
+		return fmt.Errorf("node %s: %s: %s", nodeID, resp.Status, strings.TrimSpace(string(data)))
+	}
+	return nil
+}
 
-	var res agentWriteResult
-	if err := json.Unmarshal(data, &res); err != nil {
-		return chat.Agent{}, fmt.Errorf("node %s: %s: %s", nodeID, resp.Status, strings.TrimSpace(string(data)))
+// remoteError wraps a failure the home node reported, defaulting the status
+// when an older build sent none.
+func remoteError(status int, msg string) error {
+	if status == 0 {
+		status = http.StatusBadGateway
 	}
-	if res.Error != "" {
-		status := res.Status
-		if status == 0 {
-			status = http.StatusBadGateway
-		}
-		return chat.Agent{}, &RemoteError{Status: status, Message: res.Error}
-	}
-	if res.Agent == nil {
-		return chat.Agent{}, nil // a delete returns no record
-	}
-	return *res.Agent, nil
+	return &RemoteError{Status: status, Message: msg}
 }
 
 // addrFor returns the address of the link serving a node.
@@ -178,6 +250,63 @@ func (h *Handler) handleAgentWrite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, agentWriteResult{Agent: &agent})
+}
+
+// handleModelWrite loads or unloads a model on this node's Ollama. The node
+// that took the operator's request has already decided the model lives here.
+func (h *Handler) handleModelWrite(w http.ResponseWriter, r *http.Request) {
+	var req ModelWrite
+	if !decode(w, r, &req) {
+		return
+	}
+	h.log.Info("model write from peer", "op", req.Op, "model", req.Model, "peer", peerID(r))
+
+	host := h.peers.modelHost()
+	if host == nil {
+		writeJSON(w, modelWriteResult{Error: ErrNoModelHost.Error(), Status: ModelWriteStatus(ErrNoModelHost)})
+		return
+	}
+	var err error
+	switch req.Op {
+	case OpLoad:
+		err = host.LoadModel(r.Context(), req.Model)
+	case OpUnload:
+		err = host.UnloadModel(r.Context(), req.Model)
+	default:
+		writeJSON(w, modelWriteResult{
+			Error: fmt.Sprintf("unknown model operation %q", req.Op), Status: http.StatusBadRequest,
+		})
+		return
+	}
+	if err != nil {
+		writeJSON(w, modelWriteResult{Error: err.Error(), Status: ModelWriteStatus(err)})
+		return
+	}
+	node, err := host.NodeRecord(r.Context())
+	if err != nil {
+		writeJSON(w, modelWriteResult{Error: err.Error(), Status: http.StatusInternalServerError})
+		return
+	}
+	// Self is meaningful only to whoever is reading; the requesting node
+	// must not be told that our record is its own.
+	node.Self = false
+	writeJSON(w, modelWriteResult{Node: &node})
+}
+
+// ModelWriteStatus maps a model-write error to the status a client should see,
+// so the local and the proxied path answer alike. A failure from Ollama
+// itself is the one case left unmapped: it is reported as a bad gateway, with
+// Ollama's message, because the operator's next step is on that machine.
+func ModelWriteStatus(err error) int {
+	switch {
+	case err == nil:
+		return http.StatusOK
+	case errors.Is(err, ErrNoModelHost):
+		return http.StatusConflict
+	case errors.Is(err, chat.ErrUnknownModel):
+		return http.StatusNotFound
+	}
+	return http.StatusBadGateway
 }
 
 // AgentWriteStatus maps a room-service error to the status a client should

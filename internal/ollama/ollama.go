@@ -1,5 +1,6 @@
 // Package ollama is a minimal client for the Ollama HTTP API: the model
-// inventory, a model's capabilities, and one-shot chat completions.
+// inventory, what is loaded in memory, a model's capabilities, and one-shot
+// chat completions.
 //
 // It is deliberately small. Only what the agent runtime needs is here, so
 // there is nothing to keep in step with the rest of Ollama's surface.
@@ -120,6 +121,109 @@ func (c *Client) Models(ctx context.Context) ([]string, error) {
 	}
 	slices.Sort(names)
 	return names, nil
+}
+
+// Loaded lists the models currently held in memory, sorted by name.
+//
+// A model is loaded on first use and dropped again after Ollama's idle timeout
+// (five minutes unless OLLAMA_KEEP_ALIVE says otherwise), so this changes
+// without anyone asking it to: an agent's first turn loads one, a quiet quarter
+// of an hour unloads it.
+func (c *Client) Loaded(ctx context.Context) ([]string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+"/api/ps", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("ollama unreachable at %s: %w", c.base, err)
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("ollama: /api/ps: %s: %s", resp.Status, strings.TrimSpace(string(data)))
+	}
+	var out struct {
+		Models []struct {
+			Name string `json:"name"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(out.Models))
+	for _, m := range out.Models {
+		if m.Name != "" {
+			names = append(names, m.Name)
+		}
+	}
+	slices.Sort(names)
+	return names, nil
+}
+
+// Load reads a model into memory and keeps it there, returning once it is
+// resident, so an agent's first turn need not pay for the load.
+//
+// The model is pinned: Ollama's idle timeout does not apply until something
+// uses it. Loading is an operator's deliberate act — "warm the 70B up while I
+// write the persona" — and the default five minutes would quietly undo it
+// before the agent existed. The pin lasts only until the first request, which
+// carries no keep_alive and so reinstates the idle timeout; after that the
+// model expires as it always has, or is unloaded here.
+func (c *Client) Load(ctx context.Context, model string) error {
+	return c.keepAlive(ctx, model, -1)
+}
+
+// Unload drops a model from memory now rather than at its idle timeout. A
+// model that is not loaded is left as it is.
+func (c *Client) Unload(ctx context.Context, model string) error {
+	return c.keepAlive(ctx, model, 0)
+}
+
+// keepAlive is how Ollama exposes loading and unloading: a generate request
+// with no prompt does no generation and only sets how long the model stays
+// resident afterwards. -1 is indefinitely, 0 is "not at all", which unloads.
+func (c *Client) keepAlive(ctx context.Context, model string, keep int) error {
+	body, err := json.Marshal(map[string]any{
+		"model": model, "keep_alive": keep, "stream": false,
+	})
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+"/api/generate", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("ollama unreachable at %s: %w", c.base, err)
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("ollama: model %q: %s", model, ollamaError(resp, data))
+	}
+	return nil
+}
+
+// ollamaError reads the message out of an error reply, falling back to the
+// raw body and then the status, so the operator sees "model 'x' not found"
+// rather than a JSON object or a bare 404.
+func ollamaError(resp *http.Response, data []byte) string {
+	var body struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(data, &body) == nil && body.Error != "" {
+		return body.Error
+	}
+	if msg := strings.TrimSpace(string(data)); msg != "" {
+		return msg
+	}
+	return resp.Status
 }
 
 // Capabilities reports what a model supports, asking Ollama once per model.

@@ -568,7 +568,8 @@ func TestUpsertNodeKeepsNewestRecordButAlwaysNotesContact(t *testing.T) {
 	s, ctx := openTest(t)
 	n := chat.Node{
 		ID: "n2", Name: "barn", Addr: "barn:8080",
-		Models: []string{"qwen3.5:4b"}, LastSeen: epoch, Updated: stamp("n2", 10, 0),
+		Models: []string{"qwen3.5:4b", "llama3.3:70b"}, Loaded: []string{"qwen3.5:4b"},
+		LastSeen: epoch, Updated: stamp("n2", 10, 0),
 	}
 	if isNew, err := s.UpsertNode(ctx, n); err != nil || !isNew {
 		t.Fatalf("first upsert: new=%v err=%v", isNew, err)
@@ -591,8 +592,11 @@ func TestUpsertNodeKeepsNewestRecordButAlwaysNotesContact(t *testing.T) {
 		t.Fatalf("got %d nodes, want 1", len(nodes))
 	}
 	got := nodes[0]
-	if got.Name != "barn" || len(got.Models) != 1 {
+	if got.Name != "barn" || len(got.Models) != 2 {
 		t.Errorf("stale record was applied: %+v", got)
+	}
+	if len(got.Loaded) != 1 || got.Loaded[0] != "qwen3.5:4b" {
+		t.Errorf("loaded = %v, want what was stored", got.Loaded)
 	}
 	// Hearing from a node is news even when its record is not.
 	if !got.LastSeen.Equal(epoch.Add(time.Minute)) {
@@ -930,5 +934,22 @@ func TestUpsertRoomSettlesEveryField(t *testing.T) {
 	if got.Name != "renamed" || got.Topic != "theirs" ||
 		got.State != chat.RoomClosed || got.CreatedBy != "n2" {
 		t.Errorf("settled record = %+v, want every field from the newer copy", got)
+	}
+}
+
+// A record from a build that predates the column, or from a node with no
+// Ollama, reads back with an empty list rather than nil, so JSON says [] and
+// a client need not special-case it.
+func TestNodeWithNothingLoadedReadsAsEmptyLists(t *testing.T) {
+	s, ctx := openTest(t)
+	if _, err := s.UpsertNode(ctx, chat.Node{ID: "n3", Name: "attic", Updated: stamp("n3", 1, 0)}); err != nil {
+		t.Fatal(err)
+	}
+	nodes, err := s.Nodes(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes) != 1 || nodes[0].Models == nil || nodes[0].Loaded == nil {
+		t.Errorf("nodes = %+v, want empty, non-nil lists", nodes)
 	}
 }

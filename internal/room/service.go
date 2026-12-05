@@ -450,19 +450,19 @@ func (s *Service) LocalPresence(ctx context.Context, roomID string) ([]chat.Part
 
 // SelfNode returns this node's own record, for announcing to peers. models is
 // the local inventory, which the agent layer supplies.
-func (s *Service) SelfNode(ctx context.Context, addr string, models []string) chat.Node {
+func (s *Service) SelfNode(ctx context.Context, addr string, models, loaded []string) chat.Node {
 	return chat.Node{
-		ID: s.id.NodeID, Name: s.id.Name, Addr: addr, Models: models,
+		ID: s.id.NodeID, Name: s.id.Name, Addr: addr, Models: models, Loaded: loaded,
 		Schema: store.SchemaVersion(), Version: chat.Version(),
 		LastSeen: time.Now(), Updated: s.clock.Now(), Self: true,
 	}
 }
 
 // PublishSelf records this node's own details and announces them, so a change
-// — most usefully a new model having been pulled — reaches the cluster at once
-// rather than at whatever point a peer next greets us.
-func (s *Service) PublishSelf(ctx context.Context, addr string, models []string) error {
-	n := s.SelfNode(ctx, addr, models)
+// — most usefully a new model having been pulled or loaded — reaches the
+// cluster at once rather than at whatever point a peer next greets us.
+func (s *Service) PublishSelf(ctx context.Context, addr string, models, loaded []string) error {
+	n := s.SelfNode(ctx, addr, models, loaded)
 	if _, err := s.store.UpsertNode(ctx, n); err != nil {
 		return err
 	}

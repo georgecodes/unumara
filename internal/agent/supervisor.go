@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"slices"
 	"sort"
@@ -18,9 +19,12 @@ const (
 	// this catches anything missed — a replicated record that landed while we
 	// were starting, say — without needing to be reliable itself.
 	sweepEvery = 30 * time.Second
-	// inventoryEvery is how often the local model list is re-read. Models are
-	// pulled and removed by hand, so this need not be quick.
-	inventoryEvery = 60 * time.Second
+	// inventoryEvery is how often the local model list, and which of them are
+	// in memory, is re-read. Models are pulled and removed by hand, so that
+	// side need not be quick; but a model is loaded by an agent's first turn
+	// and dropped by Ollama's idle timeout, with nobody telling us, and an
+	// operator watching for either wants to see it within a few seconds.
+	inventoryEvery = 15 * time.Second
 )
 
 // Supervisor runs the agents this node is responsible for and keeps them in
@@ -53,7 +57,15 @@ type Supervisor struct {
 	mu      sync.Mutex
 	runners map[string]*Runner
 	models  []string
-	modeler func([]string) // notified when the inventory changes
+	loaded  []string
+	modeler func(Inventory) // notified when the inventory changes
+}
+
+// Inventory is what a node's Ollama has: the models installed, and the subset
+// of them held in memory right now.
+type Inventory struct {
+	Models []string
+	Loaded []string
 }
 
 // Options configures a Supervisor.
@@ -65,10 +77,11 @@ type Options struct {
 	// Floor is the room arbitration policy. The zero value means
 	// DefaultFloor.
 	Floor Floor
-	// OnModels is called with the local model inventory whenever it changes,
-	// so the peer layer can publish it to the cluster.
-	OnModels func([]string)
-	Log      *slog.Logger
+	// OnInventory is called with the local models, and which are in memory,
+	// whenever either changes, so the peer layer can publish it to the
+	// cluster.
+	OnInventory func(Inventory)
+	Log         *slog.Logger
 }
 
 // NewSupervisor returns a supervisor for this node's agents.
@@ -91,7 +104,7 @@ func NewSupervisor(svc *room.Service, llm *ollama.Client, opts Options) *Supervi
 		debug:   opts.DebugPrompts,
 		floor:   floor,
 		runners: map[string]*Runner{},
-		modeler: opts.OnModels,
+		modeler: opts.OnInventory,
 	}
 }
 
@@ -104,7 +117,7 @@ func (s *Supervisor) Run(ctx context.Context) {
 	sub := s.svc.SubscribeBuffered("", 64)
 	defer sub.Close()
 
-	s.refreshModels(ctx)
+	s.refreshInventory(ctx)
 	s.reconcile(ctx)
 
 	sweep := time.NewTicker(sweepEvery)
@@ -133,7 +146,7 @@ func (s *Supervisor) Run(ctx context.Context) {
 		case <-sweep.C:
 			s.reconcile(ctx)
 		case <-inventory.C:
-			s.refreshModels(ctx)
+			s.refreshInventory(ctx)
 		}
 	}
 }
@@ -251,8 +264,16 @@ func (s *Supervisor) Models() []string {
 	return append([]string(nil), s.models...)
 }
 
-// refreshModels re-reads the local inventory and publishes it if it changed.
-func (s *Supervisor) refreshModels(ctx context.Context) {
+// Loaded returns which local models are in memory, as of the last look.
+func (s *Supervisor) Loaded() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.loaded...)
+}
+
+// refreshInventory re-reads what Ollama has installed and what it holds in
+// memory, and publishes the pair if either changed.
+func (s *Supervisor) refreshInventory(ctx context.Context) {
 	models, err := s.llm.Models(ctx)
 	if err != nil {
 		// Not fatal: a node with no Ollama is still a perfectly good chat
@@ -260,11 +281,19 @@ func (s *Supervisor) refreshModels(ctx context.Context) {
 		s.log.Warn("reading the local model inventory", "endpoint", s.llm.Endpoint(), "err", err)
 		return
 	}
+	loaded, err := s.llm.Loaded(ctx)
+	if err != nil {
+		// Keep the last answer rather than claim nothing is loaded: the
+		// inventory call just worked, so this is a hiccup, not an absence.
+		s.log.Warn("reading which models are in memory", "endpoint", s.llm.Endpoint(), "err", err)
+		loaded = s.Loaded()
+	}
 
 	s.mu.Lock()
-	changed := !slices.Equal(s.models, models)
+	changed := !slices.Equal(s.models, models) || !slices.Equal(s.loaded, loaded)
 	if changed {
 		s.models = models
+		s.loaded = loaded
 	}
 	notify := s.modeler
 	s.mu.Unlock()
@@ -273,10 +302,73 @@ func (s *Supervisor) refreshModels(ctx context.Context) {
 		return
 	}
 	sort.Strings(models)
-	s.log.Info("local models", "count", len(models))
+	s.log.Info("local models", "count", len(models), "loaded", loaded)
 	if notify != nil {
-		notify(models)
+		notify(Inventory{Models: models, Loaded: loaded})
 	}
+}
+
+// Loading and unloading go through the supervisor rather than straight to the
+// Ollama client so the published inventory is refreshed in the same breath:
+// the operator who clicked sees the result at once, on every node, instead of
+// at the next sweep.
+
+// LoadModel reads a model this node has into memory and keeps it there until
+// something uses it; see ollama.Client.Load for why it is pinned.
+func (s *Supervisor) LoadModel(ctx context.Context, model string) error {
+	if err := s.requireModel(ctx, model); err != nil {
+		return err
+	}
+	if err := s.llm.Load(ctx, model); err != nil {
+		return err
+	}
+	s.log.Info("model loaded on request", "model", model)
+	s.refreshInventory(ctx)
+	return nil
+}
+
+// UnloadModel drops a model from memory now.
+func (s *Supervisor) UnloadModel(ctx context.Context, model string) error {
+	if err := s.requireModel(ctx, model); err != nil {
+		return err
+	}
+	if err := s.llm.Unload(ctx, model); err != nil {
+		return err
+	}
+	s.log.Info("model unloaded on request", "model", model)
+	s.refreshInventory(ctx)
+	return nil
+}
+
+// requireModel checks the model is installed here, refreshing the inventory
+// first if it is not known: a model pulled a moment ago is a likelier
+// explanation than a typo, and this is the one place the sweep is too slow.
+func (s *Supervisor) requireModel(ctx context.Context, model string) error {
+	if !slices.Contains(s.Models(), model) {
+		s.refreshInventory(ctx)
+	}
+	if !slices.Contains(s.Models(), model) {
+		return fmt.Errorf("%w: %s", chat.ErrUnknownModel, model)
+	}
+	return nil
+}
+
+// NodeRecord is this node's own record as the replica holds it, which after
+// LoadModel or UnloadModel already shows the change, since publishing the
+// inventory writes it there.
+func (s *Supervisor) NodeRecord(ctx context.Context) (chat.Node, error) {
+	nodes, err := s.svc.Store().Nodes(ctx)
+	if err != nil {
+		return chat.Node{}, err
+	}
+	self := s.svc.Identity().NodeID
+	for _, n := range nodes {
+		if n.ID == self {
+			n.Self = true
+			return n, nil
+		}
+	}
+	return chat.Node{}, fmt.Errorf("this node has no record of itself")
 }
 
 func (s *Supervisor) stopAll() {
