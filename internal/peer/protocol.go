@@ -33,6 +33,9 @@ const (
 	// KindPresence is the complete set of participants one node has in one
 	// room, which replaces rather than merges.
 	KindPresence EnvelopeKind = "presence"
+	// KindAgent is an agent's configuration, settled like a room. Only its
+	// home node writes one, so the rule only ever discards a stale copy.
+	KindAgent EnvelopeKind = "agent"
 )
 
 // Envelope is one unit of replicated state. Exactly one field is set.
@@ -42,6 +45,7 @@ type Envelope struct {
 	Room     *chat.Room     `json:"room,omitempty"`
 	Node     *chat.Node     `json:"node,omitempty"`
 	Presence *PresenceState `json:"presence,omitempty"`
+	Agent    *chat.Agent    `json:"agent,omitempty"`
 }
 
 // PresenceState is who a node has in a room, as that node sees it.

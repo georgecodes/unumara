@@ -1,0 +1,273 @@
+package room
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"chatagents/internal/chat"
+	"chatagents/internal/store"
+)
+
+// Errors about agent configuration.
+var (
+	// ErrNotHome is returned when this node is asked to write an agent record
+	// it is not responsible for. The caller should proxy the write to the
+	// agent's home node instead.
+	ErrNotHome = errors.New("this node does not run that agent")
+	// ErrAgentDeleted is returned for an agent that has been removed.
+	ErrAgentDeleted = errors.New("that agent has been deleted")
+)
+
+// MaxPersonaRunes caps the personality text. Generous: this is the one field
+// an operator writes at length, and the model's own context is the real limit.
+const MaxPersonaRunes = 8000
+
+// AgentSpec is a requested agent configuration. Empty fields mean "leave
+// alone" on an update and "use the default" on a create, so one shape serves
+// both and a client need not resend everything to change one thing.
+type AgentSpec struct {
+	Home    string            `json:"home"`
+	Room    string            `json:"room"`
+	Name    string            `json:"name"`
+	Model   string            `json:"model"`
+	Persona *string           `json:"persona"`
+	Mode    chat.AgentMode    `json:"mode"`
+	Enabled *bool             `json:"enabled"`
+	Params  *chat.AgentParams `json:"params"`
+}
+
+// Agents lists the cluster's agents.
+func (s *Service) Agents(ctx context.Context) ([]chat.Agent, error) {
+	return s.store.Agents(ctx)
+}
+
+// Agent returns one agent by id.
+func (s *Service) Agent(ctx context.Context, id string) (chat.Agent, error) {
+	a, err := s.store.Agent(ctx, id)
+	if err != nil {
+		return chat.Agent{}, err
+	}
+	if a.Deleted {
+		return chat.Agent{}, ErrAgentDeleted
+	}
+	return a, nil
+}
+
+// AgentRecord returns an agent including a tombstone, so a caller that needs
+// to know where a deleted agent lived — to route a repeat delete, say — can
+// still find out. Use Agent for anything that should treat a deletion as
+// absence.
+func (s *Service) AgentRecord(ctx context.Context, id string) (chat.Agent, error) {
+	return s.store.Agent(ctx, id)
+}
+
+// AgentsHere lists the agents this node is responsible for running.
+func (s *Service) AgentsHere(ctx context.Context) ([]chat.Agent, error) {
+	return s.store.AgentsHomedAt(ctx, s.id.NodeID)
+}
+
+// CreateAgent writes a new agent record. The caller must already have
+// established that this node is the agent's home: a node will not write a
+// record for hardware it does not have.
+func (s *Service) CreateAgent(ctx context.Context, spec AgentSpec) (chat.Agent, error) {
+	if spec.Home == "" {
+		spec.Home = s.id.NodeID
+	}
+	if spec.Home != s.id.NodeID {
+		return chat.Agent{}, fmt.Errorf("%w: it is homed at %q", ErrNotHome, spec.Home)
+	}
+	if _, err := s.store.Room(ctx, spec.Room); err != nil {
+		return chat.Agent{}, err
+	}
+
+	a := chat.Agent{
+		Home:    s.id.NodeID,
+		Room:    spec.Room,
+		Mode:    chat.ModePassive,
+		Params:  chat.DefaultAgentParams(),
+		Enabled: true,
+	}
+	if err := applySpec(&a, spec); err != nil {
+		return chat.Agent{}, err
+	}
+	if a.Model == "" {
+		return chat.Agent{}, fmt.Errorf("%w: a model is required", ErrInvalid)
+	}
+	if a.Name == "" {
+		return chat.Agent{}, fmt.Errorf("%w: a name is required", ErrInvalid)
+	}
+
+	free, err := s.store.AgentNameAvailable(ctx, s.id.NodeID, a.Name, "", s.ttl)
+	if err != nil {
+		return chat.Agent{}, err
+	}
+	if !free {
+		return chat.Agent{}, store.ErrAgentNameTaken
+	}
+
+	id, err := store.NewAgentID()
+	if err != nil {
+		return chat.Agent{}, err
+	}
+	a.ID = id
+	a.CreatedAt = time.Now()
+	a.Updated = s.clock.Now()
+	if err := s.store.PutAgent(ctx, a); err != nil {
+		return chat.Agent{}, err
+	}
+	s.log.Info("agent created", "agent", a.ID, "name", a.Name, "model", a.Model, "room", a.Room)
+	s.publish(Event{Kind: EventAgent, Room: a.Room, AgentInfo: &a})
+	return a, nil
+}
+
+// UpdateAgent changes an existing agent. Only its home node may write it.
+func (s *Service) UpdateAgent(ctx context.Context, id string, spec AgentSpec) (chat.Agent, error) {
+	a, err := s.store.Agent(ctx, id)
+	if err != nil {
+		return chat.Agent{}, err
+	}
+	if a.Deleted {
+		return chat.Agent{}, ErrAgentDeleted
+	}
+	if a.Home != s.id.NodeID {
+		return chat.Agent{}, fmt.Errorf("%w: it is homed at %q", ErrNotHome, a.Home)
+	}
+	// Moving an agent between machines is a create-and-delete, not an edit:
+	// the record would have to be written by a node that does not own it.
+	if spec.Home != "" && spec.Home != a.Home {
+		return chat.Agent{}, fmt.Errorf("%w: delete it and create it on %q instead", ErrInvalid, spec.Home)
+	}
+	if spec.Room != "" && spec.Room != a.Room {
+		if _, err := s.store.Room(ctx, spec.Room); err != nil {
+			return chat.Agent{}, err
+		}
+	}
+
+	before := a.Name
+	if err := applySpec(&a, spec); err != nil {
+		return chat.Agent{}, err
+	}
+	if !strings.EqualFold(before, a.Name) {
+		free, err := s.store.AgentNameAvailable(ctx, s.id.NodeID, a.Name, a.ID, s.ttl)
+		if err != nil {
+			return chat.Agent{}, err
+		}
+		if !free {
+			return chat.Agent{}, store.ErrAgentNameTaken
+		}
+	}
+
+	a.Updated = s.clock.Now()
+	if err := s.store.PutAgent(ctx, a); err != nil {
+		return chat.Agent{}, err
+	}
+	s.log.Info("agent changed", "agent", a.ID, "name", a.Name, "model", a.Model, "enabled", a.Enabled)
+	s.publish(Event{Kind: EventAgent, Room: a.Room, AgentInfo: &a})
+	return a, nil
+}
+
+// DeleteAgent tombstones an agent. Only its home node may do so.
+func (s *Service) DeleteAgent(ctx context.Context, id string) error {
+	a, err := s.store.Agent(ctx, id)
+	if err != nil {
+		return err
+	}
+	if a.Home != s.id.NodeID {
+		return fmt.Errorf("%w: it is homed at %q", ErrNotHome, a.Home)
+	}
+	if a.Deleted {
+		return nil // already gone; saying so twice is not an error
+	}
+	a.Deleted = true
+	a.Enabled = false
+	a.Updated = s.clock.Now()
+	if err := s.store.PutAgent(ctx, a); err != nil {
+		return err
+	}
+	// Take the name out of the room at once rather than let it lapse.
+	if err := s.store.RemoveParticipant(ctx, a.Room, s.id.NodeID, a.Name); err != nil {
+		s.log.Warn("removing a deleted agent from its room", "agent", a.ID, "err", err)
+	}
+	s.log.Info("agent deleted", "agent", a.ID, "name", a.Name)
+	s.publish(Event{Kind: EventAgent, Room: a.Room, AgentInfo: &a})
+	s.publishPresence(ctx, a.Room)
+	return nil
+}
+
+// ApplyAgent folds an agent record replicated from a peer into this replica,
+// settling by last-writer-wins on its stamp.
+func (s *Service) ApplyAgent(ctx context.Context, a chat.Agent, from string) (bool, error) {
+	if a.Home == s.id.NodeID {
+		// Only this node writes records for agents it runs; a peer's copy is
+		// at best stale and would fight with our own supervisor.
+		return false, nil
+	}
+	if _, err := s.clock.Observe(a.Updated); err != nil {
+		s.log.Warn("peer clock drift", "peer", a.Updated.Node, "err", err)
+	}
+	changed, err := s.store.UpsertAgent(ctx, a)
+	if err != nil || !changed {
+		return false, err
+	}
+	s.publish(Event{Kind: EventAgent, Room: a.Room, AgentInfo: &a, From: from})
+	return true, nil
+}
+
+// applySpec folds a spec onto an agent, validating as it goes.
+func applySpec(a *chat.Agent, spec AgentSpec) error {
+	if spec.Room != "" {
+		a.Room = spec.Room
+	}
+	if spec.Name != "" {
+		name := strings.TrimSpace(spec.Name)
+		if !chat.ValidName(name) {
+			return ErrBadName
+		}
+		if strings.EqualFold(name, chat.SystemAuthor) {
+			return fmt.Errorf("%w: %q is reserved for the room itself", ErrInvalid, chat.SystemAuthor)
+		}
+		a.Name = name
+	}
+	if spec.Model != "" {
+		a.Model = strings.TrimSpace(spec.Model)
+	}
+	if spec.Persona != nil {
+		if utf8.RuneCountInString(*spec.Persona) > MaxPersonaRunes {
+			return fmt.Errorf("%w: personality is longer than %d characters", ErrInvalid, MaxPersonaRunes)
+		}
+		a.Persona = strings.TrimSpace(*spec.Persona)
+	}
+	if spec.Mode != "" {
+		if !spec.Mode.Valid() {
+			return fmt.Errorf("%w: unknown mode %q; want passive or assertive", ErrInvalid, spec.Mode)
+		}
+		a.Mode = spec.Mode
+	}
+	if spec.Enabled != nil {
+		a.Enabled = *spec.Enabled
+	}
+	if spec.Params != nil {
+		p := *spec.Params
+		if p.Temperature < 0 || p.Temperature > 2 {
+			return fmt.Errorf("%w: temperature must be between 0 and 2", ErrInvalid)
+		}
+		if p.History < 1 || p.History > 500 {
+			return fmt.Errorf("%w: history must be between 1 and 500 messages", ErrInvalid)
+		}
+		if p.CooldownSeconds < 0 || p.CooldownSeconds > 3600 {
+			return fmt.Errorf("%w: cooldown must be between 0 and 3600 seconds", ErrInvalid)
+		}
+		if p.SilenceSeconds < 1 || p.SilenceSeconds > 86400 {
+			return fmt.Errorf("%w: silence must be between 1 and 86400 seconds", ErrInvalid)
+		}
+		if p.MaxFollowups < 0 || p.MaxFollowups > 100 {
+			return fmt.Errorf("%w: max followups must be between 0 and 100", ErrInvalid)
+		}
+		a.Params = p
+	}
+	return nil
+}

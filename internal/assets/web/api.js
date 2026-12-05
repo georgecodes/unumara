@@ -84,6 +84,14 @@ export const api = {
   join: (id) => request('POST', `/api/rooms/${encodeURIComponent(id)}/join`),
   leave: (id) => request('POST', `/api/rooms/${encodeURIComponent(id)}/leave`),
 
+  // Agents are read from whichever node serves this page, because every node
+  // holds the whole fleet's configuration. Writes go to the same place and are
+  // forwarded to the agent's home node by the server.
+  agents: () => request('GET', '/api/agents'),
+  createAgent: (spec) => request('POST', '/api/agents', spec),
+  patchAgent: (id, spec) => request('PATCH', `/api/agents/${encodeURIComponent(id)}`, spec),
+  deleteAgent: (id) => request('DELETE', `/api/agents/${encodeURIComponent(id)}`),
+
   // eventsURL is handed to EventSource, which cannot set an Authorization
   // header, so the token travels as a parameter instead. `after` is an
   // arrival number, not a message cursor — see log.js.

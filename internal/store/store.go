@@ -157,6 +157,9 @@ func newID() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
+// NewAgentID returns an id for a new agent.
+func NewAgentID() (string, error) { return newID() }
+
 // NewToken returns an opaque session token.
 func NewToken() (string, error) {
 	b := make([]byte, 16)

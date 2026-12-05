@@ -9,6 +9,11 @@ info:
     serves this API. Nodes federate over a separate `/peer/` protocol that is
     not described here.
 
+    Each node can also run LLM participants — agents — on its own hardware,
+    using the models installed there. Their configuration is replicated like
+    everything else, so an operator at any node can see and change the whole
+    fleet; the write is forwarded to the node that runs the agent.
+
     ## Identity and ordering
 
     A message is identified by the pair `(node, seq)`: the node that authored
@@ -60,6 +65,8 @@ tags:
     description: Live updates
   - name: cluster
     description: What this node knows of the cluster
+  - name: agents
+    description: Configuring the LLM participants
 
 paths:
   /api/session:
@@ -490,6 +497,155 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
 
+  /api/agents:
+    get:
+      tags: [agents]
+      summary: Every agent in the cluster, with live state for local ones
+      description: |
+        Configuration is replicated, so any node can list the whole fleet.
+        Live state is not: it changes every few seconds and only a watching
+        operator cares, so an agent homed on another node is reported with
+        state `remote` rather than guessed at. Ask that node for its detail.
+      security: []
+      responses:
+        '200':
+          description: The fleet.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [agents]
+                properties:
+                  agents:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/AgentStatus'
+    post:
+      tags: [agents]
+      summary: Create an agent
+      description: |
+        `home` is the node that will run the agent, and defaults to the node
+        serving this request. If it is another node, the request is forwarded
+        there — only the node that runs an agent writes its record, which keeps
+        authority where the hardware is. A `503` means that node could not be
+        reached and nothing was changed.
+
+        The model must be one that node actually has; see `models` on each
+        entry in `GET /api/cluster`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AgentSpec'
+      responses:
+        '201':
+          description: The agent as written by its home node.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: No such room.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: The name is already in use on that node, by another agent or an active person.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/HomeUnreachable'
+
+  /api/agents/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Agent id.
+        schema:
+          type: string
+    patch:
+      tags: [agents]
+      summary: Change an agent
+      description: |
+        Omitted fields are left alone, so changing one setting does not mean
+        resending the rest. Forwarded to the agent's home node as for a create.
+
+        Every change restarts the agent: its model, name, room, personality and
+        behaviour are all baked into a running agent's prompt and its identity
+        in the room, so applying them in place would leave it half-changed. It
+        leaves and rejoins, which the room sees.
+
+        `home` cannot be changed — moving an agent to another machine means
+        deleting it and creating it there, since the new record could only be
+        written by the node that would run it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AgentSpec'
+      responses:
+        '200':
+          description: The agent as it now stands.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Agent'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: No such agent.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: The new name is taken.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '410':
+          description: That agent has been deleted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/HomeUnreachable'
+    delete:
+      tags: [agents]
+      summary: Delete an agent
+      description: |
+        The agent stops and leaves the room; its messages stay in the
+        transcript. The record becomes a tombstone rather than being removed,
+        because a deleted row would be handed straight back by the next peer
+        that still held it.
+      responses:
+        '204':
+          description: Deleted.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: No such agent.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/HomeUnreachable'
+
   /api/openapi.yaml:
     get:
       tags: [cluster]
@@ -560,6 +716,15 @@ components:
             $ref: '#/components/schemas/Error'
     RoomNotOpen:
       description: The room is closed or archived and takes no new messages.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    HomeUnreachable:
+      description: |
+        The node that runs this agent could not be reached, so nothing was
+        changed. Agent writes are not queued: a change that cannot be applied
+        is reported rather than accepted and lost.
       content:
         application/json:
           schema:
@@ -704,7 +869,10 @@ components:
         author_kind:
           type: string
           enum: [human, agent, system]
-          description: Lets a client style an agent differently from a person.
+          description: |
+            Lets a client style an agent differently from a person. An agent's
+            messages also carry `agent_id`, so a client can show which
+            configuration produced them.
         agent_id:
           type: string
           description: Present when an agent authored the message.
@@ -752,6 +920,137 @@ components:
         last_error:
           type: string
           description: Why the link last failed, if it has.
+
+    AgentMode:
+      type: string
+      enum: [passive, assertive]
+      description: |
+        `passive` replies when spoken to and lets a conversation end.
+        `assertive` pursues its point and may follow up unprompted after a
+        stretch of silence. Neither will speak into an empty room.
+
+    AgentParams:
+      type: object
+      description: Behaviour knobs. Durations are seconds, so the value sent is the value stored.
+      properties:
+        temperature:
+          type: number
+          minimum: 0
+          maximum: 2
+          default: 0.8
+        cooldown_seconds:
+          type: integer
+          minimum: 0
+          maximum: 3600
+          default: 4
+          description: Least time between the agent's own messages.
+        history:
+          type: integer
+          minimum: 1
+          maximum: 500
+          default: 40
+          description: Recent messages given to the model as context.
+        silence_seconds:
+          type: integer
+          minimum: 1
+          maximum: 86400
+          default: 45
+          description: >-
+            Assertive only: how long the room must be quiet before an
+            unprompted follow-up.
+        max_followups:
+          type: integer
+          minimum: 0
+          maximum: 100
+          default: 2
+          description: Consecutive unprompted turns before the agent waits for somebody else.
+        greet:
+          type: boolean
+          default: true
+          description: Say hello on joining.
+
+    AgentSpec:
+      type: object
+      description: A requested configuration. Omitted fields are left alone on an update and defaulted on a create.
+      properties:
+        home:
+          type: string
+          description: Node that runs the agent. Create only; defaults to the node serving the request.
+        room:
+          type: string
+        name:
+          $ref: '#/components/schemas/Name'
+        model:
+          type: string
+          description: Must be installed on the home node.
+          examples: ['qwen3.5:4b']
+        persona:
+          type: string
+          maxLength: 8000
+          description: Personality text, appended to the built-in system prompt.
+        mode:
+          $ref: '#/components/schemas/AgentMode'
+        enabled:
+          type: boolean
+          description: Whether the agent should be running. Setting it false stops the agent and takes it out of the room.
+        params:
+          $ref: '#/components/schemas/AgentParams'
+
+    Agent:
+      type: object
+      required: [id, home, room, name, model, mode, enabled, params, created_at, updated]
+      properties:
+        id:
+          type: string
+        home:
+          type: string
+          description: The node that runs this agent, and the only node that writes this record.
+        room:
+          type: string
+        name:
+          $ref: '#/components/schemas/Name'
+        model:
+          type: string
+        persona:
+          type: string
+        mode:
+          $ref: '#/components/schemas/AgentMode'
+        enabled:
+          type: boolean
+        params:
+          $ref: '#/components/schemas/AgentParams'
+        deleted:
+          type: boolean
+          description: A tombstone. Deleted agents are not listed, but the record persists so a peer cannot resurrect them.
+        created_at:
+          type: string
+          format: date-time
+        updated:
+          $ref: '#/components/schemas/Stamp'
+
+    AgentStatus:
+      type: object
+      required: [agent, state, turns]
+      properties:
+        agent:
+          $ref: '#/components/schemas/Agent'
+        state:
+          type: string
+          enum: [stopped, idle, thinking, error, remote]
+          description: |
+            `idle` is listening with nothing to say, `thinking` is generating,
+            `stopped` is configured but not running, `error` means the last
+            attempt failed and it keeps trying, and `remote` means the agent
+            runs on another node which does not publish its live state.
+        last_error:
+          type: string
+          description: The most recent failure, kept so a bad model or an unreachable Ollama is visible rather than silent.
+        last_spoke:
+          type: string
+          format: date-time
+        turns:
+          type: integer
+          description: How many times the agent has spoken since it started.
 
     Snapshot:
       type: object

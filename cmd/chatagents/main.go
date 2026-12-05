@@ -20,8 +20,10 @@ import (
 	"syscall"
 	"time"
 
+	"chatagents/internal/agent"
 	"chatagents/internal/api"
 	"chatagents/internal/assets"
+	"chatagents/internal/ollama"
 	"chatagents/internal/peer"
 	"chatagents/internal/room"
 	"chatagents/internal/store"
@@ -55,6 +57,9 @@ func run() error {
 		ttl      = flag.Duration("presence-ttl", 90*time.Second, "how long a participant stays listed without contact")
 		logLevel = flag.String("log", "info", "log level: debug, info, warn or error")
 		room0    = flag.String("initial-room", "lounge", "room to create on first run; empty to create none")
+
+		ollamaURL   = flag.String("ollama", "http://localhost:11434", "Ollama base URL; empty to host no agents on this node")
+		concurrency = flag.Int("agent-concurrency", 1, "how many of this node's agents may generate at once")
 
 		advertise  = flag.String("advertise", "", "address other nodes should reach this one on (default: -addr)")
 		clusterKey = flag.String("cluster-key", "", "shared secret authenticating peer links; every node in a cluster needs the same one")
@@ -101,7 +106,7 @@ func run() error {
 
 	// Publish our own node record so that other nodes — and our own cluster
 	// view — know this machine exists and what it is called.
-	if _, err := st.UpsertNode(ctx, svc.SelfNode(ctx, self, nil)); err != nil {
+	if err := svc.PublishSelf(ctx, self, nil); err != nil {
 		return fmt.Errorf("publish node record: %w", err)
 	}
 
@@ -121,11 +126,36 @@ func run() error {
 		log.Info("running standalone (no -cluster-key, so no peer links)")
 	}
 
+	// A node without Ollama is still a perfectly good chat node; it just
+	// cannot host agents, and says so rather than failing to start.
+	var supervisor *agent.Supervisor
+	if *ollamaURL != "" {
+		llm := ollama.New(*ollamaURL)
+		supervisor = agent.NewSupervisor(svc, llm, agent.Options{
+			Concurrency: *concurrency,
+			OnModels: func(models []string) {
+				if mgr != nil {
+					mgr.SetModels(models)
+				}
+				// Republish our node record so the new inventory reaches the
+				// cluster, and our own UI, without waiting for a reconnect.
+				if err := svc.PublishSelf(ctx, self, models); err != nil {
+					log.Warn("publishing the model inventory", "err", err)
+				}
+			},
+			Log: log,
+		})
+		go supervisor.Run(ctx)
+		log.Info("agent hosting enabled", "ollama", *ollamaURL, "concurrency", *concurrency)
+	} else {
+		log.Info("agent hosting disabled (-ollama is empty)")
+	}
+
 	srv := &http.Server{
 		Addr: *addr,
 		Handler: api.New(svc, api.Options{
 			Spec: assets.Spec(), Web: assets.Web(), Peers: peerHandler,
-			Links: mgr, Log: log,
+			Links: mgr, Agents: supervisor, Log: log,
 		}),
 		// No write timeout: event streams are long-lived by design and a
 		// deadline would sever them mid-conversation.

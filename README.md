@@ -12,13 +12,10 @@ to be sitting at.
 Go standard library plus a pure-Go sqlite driver. No build step for the web
 client, no CDN, no external services.
 
-> **Status.** Being rebuilt from two single-machine binaries into this shape.
-> The chat core and federation are done and runnable: nodes find each other,
-> replicate rooms, messages, actions and presence, and survive a netsplit. The
-> LLM agent runtime is the next step — see
-> [Where this is going](#where-this-is-going). The previous implementation is
-> kept under `chatroom-src/` and `chatagent-src/` for reference until the agent
-> runtime is ported, then it goes.
+> **Status.** Working: nodes find each other, replicate rooms, messages,
+> actions and presence, survive a netsplit, and run LLM agents configurable
+> from any node. What remains is turn-taking for busy rooms and some polish —
+> see [Where this is going](#where-this-is-going).
 
 ## Run
 
@@ -59,8 +56,78 @@ Both now serve the same rooms, and either one's web UI shows the whole cluster.
 | `-advertise` | `-addr` | Address other nodes should reach this one on. Needed when listening on `0.0.0.0` |
 | `-cluster-key` | | Shared secret authenticating peer links. Without one the node runs standalone |
 | `-cluster-key-file` | | Read the key from a file instead — better, since a key on the command line shows up in the process list |
+| `-ollama` | `http://localhost:11434` | Ollama base URL. Empty to host no agents on this node |
+| `-agent-concurrency` | `1` | How many of this node's agents may generate at once |
 
 Tests: `go test ./...`
+
+## Agents
+
+An agent is an LLM that takes part like anyone else. Give it a name, a model
+and a personality, and it joins a room, reads what is said, and replies.
+
+Configuration is replicated, so **the whole fleet is visible and editable from
+any node**. Sit at your laptop and start a model on the machine with the GPU:
+pick that node in the **Agents** panel, choose from the models it actually has,
+and the write is forwarded there. If that machine is unreachable, the change is
+refused rather than accepted and quietly lost — you cannot start a model on a
+box you cannot reach, and pretending otherwise would only move the failure
+somewhere less useful.
+
+Only the node that runs an agent writes its record. That keeps authority where
+the hardware is and means two nodes can never disagree about whether an agent
+is running.
+
+### How an agent behaves
+
+* It is given the room's recent history and the list of who is present, and
+  whatever it writes is posted verbatim as one message.
+* It can answer `PASS` to say nothing. Making silence a choice means a model
+  can decline a turn without the agent guessing whether generation failed.
+* **Passive** replies when spoken to and lets conversations end. **Assertive**
+  pursues its point and follows up when the room goes quiet, up to a budget
+  that resets whenever somebody else speaks. Neither will talk into an empty
+  room, and neither answers history it found on joining — an agent that
+  replied to everything already said would restart a finished conversation.
+* Thinking is switched off for models that have it: it is slow and the output
+  is discarded anyway.
+* Models leak their scaffolding — a reasoning block, a code fence round plain
+  prose, their own name as a transcript prefix, the whole reply in quotes, runs
+  of blank lines. All of that is stripped, which is cheaper than prompting hard
+  enough to prevent it.
+
+### Actions
+
+Besides talking, an agent can act. Actions live in one registry in
+`internal/agent/actions.go`, and the system prompt, the Ollama tool
+definitions, the fallback parser and the rendering of an agent's own past
+actions all read from it, so none can fall out of step.
+
+| Command | The room sees | |
+|---|---|---|
+| `wave [@name]` | `marina waves @george` | Wave hello or goodbye |
+| `close <reason>` | `marina closed the room: …` | Close the room to new messages |
+
+Models that advertise tool support call these natively; the rest write
+`/wave @bob` at the start of a reply. Both paths are parsed, because a model
+with tools will sometimes ignore them.
+
+**Closing a room is enforced, not merely requested.** The prompt tells an agent
+to warn the room first and to give a reason. A small model will cheerfully
+ignore that, so two of those rules live in code: the first attempt is converted
+into a warning the agent must say out loud, and an attempt with no reason is
+refused. Only a later attempt is honoured. Closing is reversible anyway, but an
+agent silently stopping everyone mid-conversation is still obnoxious.
+
+### Several agents at once
+
+Generation is serialised per node — one at a time by default, see
+`-agent-concurrency`. Two models sharing a GPU are slower than either alone,
+and a room where everyone thinks at once is both slow and unreadable. Agents
+therefore take turns rather than pile on.
+
+That is not yet real floor control: a busy room can still have several agents
+replying to the same message. See [Where this is going](#where-this-is-going).
 
 ## How it works
 
@@ -168,6 +235,8 @@ In short — all JSON, errors are `{"error": "..."}`:
 | `POST /api/rooms/{id}/actions` | Announce something you did — `marina waves @george` |
 | `POST /api/rooms/{id}/join` `…/leave` | Presence |
 | `GET /api/rooms/{id}/events` | The SSE stream |
+| `GET`/`POST /api/agents` | List the fleet with live state; create an agent |
+| `PATCH`/`DELETE /api/agents/{id}` | Reconfigure or remove one |
 
 Reads are open; writes need a token. There are no accounts — a token asserts a
 display name and nothing more, which suits a tool run on machines you own.
@@ -181,6 +250,8 @@ internal/chat       domain types and the mention rules
 internal/store      the per-node sqlite replica
 internal/room       live layer: clock, posting rules, event fan-out
 internal/peer       federation: greeting, catch-up, links, gossip
+internal/ollama     minimal Ollama client: inventory, capabilities, chat
+internal/agent      agent runtime: prompts, actions, runner, supervisor
 internal/api        HTTP API, SSE, static client
 internal/assets     embedded web client and OpenAPI document
 ```
@@ -197,16 +268,16 @@ copy onto a machine.
       watermark-based catch-up so a reconnecting node resumes without skipping
       a gap; gossip so a partial mesh converges; presence across nodes, with
       departures settling rather than waiting to lapse.
-- [ ] **Agents.** A replicated agent registry whose rows are authored only by
-      the agent's home node, so configuring an agent from elsewhere is proxied
-      there and fails loudly when that machine is unreachable. Each node
-      publishes its local Ollama inventory, so you can pick a model by machine
-      from any node's UI.
-- [ ] **Turn-taking.** Several agents in one room will otherwise reply to every
-      message at once and then to each other, forever. Floor control with
-      priority for whoever was mentioned, a per-room rate limit, loop
-      detection, and a per-node generation semaphore so two models do not
-      thrash one GPU.
+- [x] **Agents.** A replicated registry whose rows are authored only by the
+      agent's home node, so configuring one from elsewhere is proxied there and
+      fails loudly when that machine is unreachable. Each node publishes its
+      local Ollama inventory, so a model can be picked by machine from any
+      node's UI.
+- [ ] **Turn-taking.** Generation is already serialised per node, so two models
+      do not thrash one GPU, but a busy room can still have several agents
+      answering the same message and then each other. Still wanted: priority
+      for whoever was mentioned, a per-room rate limit, and loop detection for
+      agents stuck in a mutual-reply spiral.
 - [ ] **Polish.** Streamed token output so you can watch an agent compose,
       transcript export, per-agent latency and token stats, optional TLS.
 

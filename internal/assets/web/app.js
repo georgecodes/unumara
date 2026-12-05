@@ -4,6 +4,9 @@
 import { api, ApiError, session } from './api.js';
 import { MessageLog, segments, formatTime, stampToCursor } from './log.js';
 import { openStream } from './stream.js';
+import {
+  MODES, blankAgent, formFor, specFrom, stateLabel, modelsByNode,
+} from './agents.js';
 
 const { createApp, ref, computed, nextTick, onBeforeUnmount } = Vue;
 
@@ -13,6 +16,10 @@ const PRESENCE_MS = 30_000;
 // How often to re-read the cluster view. Node records and link health arrive
 // by replication, not through the room's event stream, so this is a poll.
 const CLUSTER_MS = 15_000;
+// How often to re-read agent status while the panel is open. Live state is not
+// replicated — it changes every few seconds and only a watching operator cares
+// — so it is polled rather than pushed.
+const AGENTS_MS = 3_000;
 const BASE_TITLE = document.title;
 
 createApp({
@@ -45,6 +52,12 @@ createApp({
     const suggestions = ref([]);
     const suggestIndex = ref(0);
 
+    const agents = ref([]);
+    const showAgents = ref(false);
+    const agentForm = ref(null);
+    const agentError = ref('');
+    const hostsAgents = ref(false);
+
     const showNewRoom = ref(false);
     const newRoomName = ref('');
     const newRoomTopic = ref('');
@@ -53,6 +66,7 @@ createApp({
     let stream = null;
     let presenceTimer = null;
     let clusterTimer = null;
+    let agentTimer = null;
     let unread = 0;
 
     // --- identity helpers ---------------------------------------------------
@@ -140,6 +154,9 @@ createApp({
     async function leave() {
       if (clusterTimer) clearInterval(clusterTimer);
       clusterTimer = null;
+      if (agentTimer) clearInterval(agentTimer);
+      agentTimer = null;
+      showAgents.value = false;
       teardown();
       try {
         await api.closeSession();
@@ -178,6 +195,7 @@ createApp({
         node.value = res.node;
         nodes.value = res.nodes || [];
         links.value = res.links || [];
+        hostsAgents.value = !!res.hosts_agents;
         // A room created on another node reaches us by replication rather than
         // through this room's event stream, so the list is refreshed here too.
         const list = await api.rooms();
@@ -416,6 +434,101 @@ createApp({
       });
     }
 
+    // --- agents -------------------------------------------------------------
+
+    const modelChoices = computed(() => modelsByNode(nodes.value));
+    const agentsInRoom = computed(() =>
+      agents.value.filter((a) => !roomID.value || a.agent.room === roomID.value),
+    );
+    // Which models the chosen home node has. Picking a model from a machine
+    // that does not have it would fail only once the agent tried to start, so
+    // the form narrows the list instead.
+    const modelsForHome = computed(() => {
+      const home = agentForm.value && agentForm.value.home;
+      const node = modelChoices.value.find((n) => n.id === home);
+      return node ? node.models : [];
+    });
+
+    async function loadAgents() {
+      try {
+        const res = await api.agents();
+        agents.value = res.agents || [];
+      } catch (err) {
+        handle(err);
+      }
+    }
+
+    function toggleAgents() {
+      showAgents.value = !showAgents.value;
+      if (!showAgents.value) {
+        if (agentTimer) clearInterval(agentTimer);
+        agentTimer = null;
+        agentForm.value = null;
+        return;
+      }
+      loadAgents();
+      agentTimer = setInterval(loadAgents, AGENTS_MS);
+    }
+
+    function newAgent() {
+      agentError.value = '';
+      // Default to this node, which is the one whose models we can be sure of.
+      const self = nodes.value.find((n) => n.self);
+      agentForm.value = blankAgent(roomID.value, self ? self.id : node.value.node_id);
+    }
+
+    function editAgent(status) {
+      agentError.value = '';
+      agentForm.value = formFor(status.agent);
+    }
+
+    function cancelAgentForm() {
+      agentForm.value = null;
+      agentError.value = '';
+    }
+
+    async function saveAgent() {
+      const form = agentForm.value;
+      if (!form || busy.value) return;
+      const creating = !form.id;
+      busy.value = true;
+      agentError.value = '';
+      try {
+        const spec = specFrom(form, { creating });
+        if (creating) await api.createAgent(spec);
+        else await api.patchAgent(form.id, spec);
+        agentForm.value = null;
+        await loadAgents();
+      } catch (err) {
+        if (err instanceof ApiError && err.expired) handle(err);
+        else agentError.value = err.message || String(err);
+      } finally {
+        busy.value = false;
+      }
+    }
+
+    async function setAgentEnabled(status, enabled) {
+      try {
+        await api.patchAgent(status.agent.id, { enabled });
+        await loadAgents();
+      } catch (err) {
+        if (err instanceof ApiError && err.expired) handle(err);
+        else agentError.value = err.message || String(err);
+      }
+    }
+
+    async function removeAgent(status) {
+      if (!window.confirm(`Delete the agent "${status.agent.name}"? Its messages stay in the room.`)) return;
+      try {
+        await api.deleteAgent(status.agent.id);
+        if (agentForm.value && agentForm.value.id === status.agent.id) agentForm.value = null;
+        await loadAgents();
+      } catch (err) {
+        if (err instanceof ApiError && err.expired) handle(err);
+        else agentError.value = err.message || String(err);
+      }
+    }
+
     // --- view plumbing ------------------------------------------------------
 
     function scrollToBottom() {
@@ -433,6 +546,7 @@ createApp({
 
     onBeforeUnmount(() => {
       if (clusterTimer) clearInterval(clusterTimer);
+      if (agentTimer) clearInterval(agentTimer);
       teardown();
     });
     window.addEventListener('beforeunload', () => {
@@ -454,6 +568,10 @@ createApp({
       updateSuggestions, pickSuggestion, onDraftKey, insertMention,
       isMe, mentionsMe, isAgent, nodeName, nodeState, nodeLink,
       segments, formatTime, stampToCursor, loadCluster,
+      agents, agentsInRoom, showAgents, agentForm, agentError, hostsAgents,
+      modelChoices, modelsForHome, MODES, stateLabel,
+      toggleAgents, newAgent, editAgent, cancelAgentForm, saveAgent,
+      setAgentEnabled, removeAgent, loadAgents,
     };
   },
 }).mount('#app');

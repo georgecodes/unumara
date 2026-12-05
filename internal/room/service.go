@@ -404,6 +404,22 @@ func (s *Service) SelfNode(ctx context.Context, addr string, models []string) ch
 	}
 }
 
+// PublishSelf records this node's own details and announces them, so a change
+// — most usefully a new model having been pulled — reaches the cluster at once
+// rather than at whatever point a peer next greets us.
+func (s *Service) PublishSelf(ctx context.Context, addr string, models []string) error {
+	n := s.SelfNode(ctx, addr, models)
+	if _, err := s.store.UpsertNode(ctx, n); err != nil {
+		return err
+	}
+	// Self is meaningful only to whoever is reading; a peer must not be told
+	// that our record is its own.
+	out := n
+	out.Self = false
+	s.publish(Event{Kind: EventNode, NodeInfo: &out})
+	return nil
+}
+
 func (s *Service) requireOpen(ctx context.Context, roomID string) error {
 	r, err := s.store.Room(ctx, roomID)
 	if err != nil {

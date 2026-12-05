@@ -720,3 +720,254 @@ func TestEventStreamQueryCursorAndBadCursor(t *testing.T) {
 		t.Errorf("stream for a missing room: status %d, want 404", resp.StatusCode)
 	}
 }
+
+// --- agents -----------------------------------------------------------------
+
+func TestAgentEndpointsCreateListPatchDelete(t *testing.T) {
+	h := newHarness(t)
+	h.join("george")
+	rm := h.room("lounge")
+
+	var created chat.Agent
+	h.expect(http.MethodPost, "/api/agents", map[string]any{
+		"room": rm.ID, "name": "marina", "model": "qwen3.5:4b",
+		"persona": "A grumpy lighthouse keeper.",
+	}, http.StatusCreated, &created)
+	if created.ID == "" || created.Name != "marina" || created.Model != "qwen3.5:4b" {
+		t.Fatalf("created = %+v", created)
+	}
+	if created.Home != "node1" {
+		t.Errorf("home = %q, want this node by default", created.Home)
+	}
+	if !created.Enabled || created.Mode != chat.ModePassive {
+		t.Errorf("defaults = enabled %v mode %q", created.Enabled, created.Mode)
+	}
+	if created.Params.History == 0 {
+		t.Error("params were not defaulted")
+	}
+
+	// Listing. Without a supervisor this node cannot report live state, and
+	// says so rather than inventing one.
+	var list struct {
+		Agents []chat.AgentStatus `json:"agents"`
+	}
+	h.expect(http.MethodGet, "/api/agents", nil, http.StatusOK, &list)
+	if len(list.Agents) != 1 || list.Agents[0].Agent.ID != created.ID {
+		t.Fatalf("agents = %+v", list.Agents)
+	}
+
+	// Patching one field leaves the rest alone.
+	var patched chat.Agent
+	h.expect(http.MethodPatch, "/api/agents/"+created.ID,
+		map[string]any{"mode": "assertive"}, http.StatusOK, &patched)
+	if patched.Mode != chat.ModeAssertive {
+		t.Errorf("mode = %q", patched.Mode)
+	}
+	if patched.Name != "marina" || patched.Model != "qwen3.5:4b" ||
+		patched.Persona != "A grumpy lighthouse keeper." {
+		t.Errorf("patching mode changed something else: %+v", patched)
+	}
+	if !patched.Updated.Time().After(created.Updated.Time().Add(-time.Second)) {
+		t.Error("the record's stamp did not advance")
+	}
+
+	// Deleting hides it but keeps the tombstone, so a peer cannot resurrect it.
+	h.expect(http.MethodDelete, "/api/agents/"+created.ID, nil, http.StatusNoContent, nil)
+	h.expect(http.MethodGet, "/api/agents", nil, http.StatusOK, &list)
+	if len(list.Agents) != 0 {
+		t.Errorf("a deleted agent is still listed: %+v", list.Agents)
+	}
+	// Further writes to it are gone, not merely missing.
+	h.expect(http.MethodPatch, "/api/agents/"+created.ID,
+		map[string]any{"mode": "passive"}, http.StatusGone, nil)
+	// Deleting twice is not an error.
+	h.expect(http.MethodDelete, "/api/agents/"+created.ID, nil, http.StatusNoContent, nil)
+}
+
+func TestAgentCreateValidates(t *testing.T) {
+	h := newHarness(t)
+	h.join("george")
+	rm := h.room("lounge")
+
+	for _, tc := range []struct {
+		name string
+		body map[string]any
+		want int
+	}{
+		{"no model", map[string]any{"room": rm.ID, "name": "marina"}, http.StatusBadRequest},
+		{"no name", map[string]any{"room": rm.ID, "model": "m"}, http.StatusBadRequest},
+		{"bad name", map[string]any{"room": rm.ID, "name": "not a name", "model": "m"}, http.StatusBadRequest},
+		{"reserved name", map[string]any{"room": rm.ID, "name": "system", "model": "m"}, http.StatusBadRequest},
+		{"unknown room", map[string]any{"room": "nope", "name": "marina", "model": "m"}, http.StatusNotFound},
+		{"bad mode", map[string]any{"room": rm.ID, "name": "marina", "model": "m", "mode": "sulky"}, http.StatusBadRequest},
+		{"silly temperature", map[string]any{"room": rm.ID, "name": "marina", "model": "m",
+			"params": map[string]any{"temperature": 9, "history": 10, "silence_seconds": 10}}, http.StatusBadRequest},
+		{"silly history", map[string]any{"room": rm.ID, "name": "marina", "model": "m",
+			"params": map[string]any{"temperature": 0.5, "history": 0, "silence_seconds": 10}}, http.StatusBadRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, data := h.do(http.MethodPost, "/api/agents", tc.body)
+			if resp.StatusCode != tc.want {
+				t.Errorf("status %d, want %d: %s", resp.StatusCode, tc.want, data)
+			}
+		})
+	}
+}
+
+// An agent shares the room with people, so it shares their namespace: two
+// participants called "marina" could not be told apart in a mention.
+func TestAgentNameClashesWithAgentsAndPeople(t *testing.T) {
+	h := newHarness(t)
+	h.join("george")
+	rm := h.room("lounge")
+
+	h.expect(http.MethodPost, "/api/agents", map[string]any{
+		"room": rm.ID, "name": "marina", "model": "m",
+	}, http.StatusCreated, nil)
+	h.expect(http.MethodPost, "/api/agents", map[string]any{
+		"room": rm.ID, "name": "MARINA", "model": "m",
+	}, http.StatusConflict, nil)
+
+	// And it cannot take the name of somebody with an active session.
+	h.expect(http.MethodPost, "/api/agents", map[string]any{
+		"room": rm.ID, "name": "george", "model": "m",
+	}, http.StatusConflict, nil)
+
+	// Renaming an agent to the name it already has is not a clash with
+	// itself, which is easy to get wrong when checking availability.
+	var list struct {
+		Agents []chat.AgentStatus `json:"agents"`
+	}
+	h.expect(http.MethodGet, "/api/agents", nil, http.StatusOK, &list)
+	var same chat.Agent
+	h.expect(http.MethodPatch, "/api/agents/"+list.Agents[0].Agent.ID,
+		map[string]any{"name": "marina"}, http.StatusOK, &same)
+	if same.Name != "marina" {
+		t.Errorf("renaming an agent to its own name failed: %+v", same)
+	}
+}
+
+func TestAgentWritesRequireASession(t *testing.T) {
+	h := newHarness(t)
+	h.join("george")
+	rm := h.room("lounge")
+	var created chat.Agent
+	h.expect(http.MethodPost, "/api/agents", map[string]any{
+		"room": rm.ID, "name": "marina", "model": "m",
+	}, http.StatusCreated, &created)
+
+	for _, tc := range []struct {
+		method, path string
+		body         any
+	}{
+		{http.MethodPost, "/api/agents", map[string]any{"room": rm.ID, "name": "ada", "model": "m"}},
+		{http.MethodPatch, "/api/agents/" + created.ID, map[string]any{"mode": "assertive"}},
+		{http.MethodDelete, "/api/agents/" + created.ID, nil},
+	} {
+		saved := h.token
+		h.token = ""
+		resp, _ := h.do(tc.method, tc.path, tc.body)
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Errorf("%s %s without a token: status %d, want 401", tc.method, tc.path, resp.StatusCode)
+		}
+		h.token = saved
+	}
+	// Reading is open, as everywhere else.
+	h.token = ""
+	h.expect(http.MethodGet, "/api/agents", nil, http.StatusOK, nil)
+}
+
+func TestAgentNotFound(t *testing.T) {
+	h := newHarness(t)
+	h.join("george")
+	h.expect(http.MethodPatch, "/api/agents/nope", map[string]any{"mode": "passive"}, http.StatusNotFound, nil)
+	h.expect(http.MethodDelete, "/api/agents/nope", nil, http.StatusNotFound, nil)
+}
+
+// A change for a machine this node cannot reach must be refused, not accepted
+// and lost. On a standalone node every other node is unreachable.
+func TestAgentWriteForAnotherNodeFailsWithoutALink(t *testing.T) {
+	h := newHarness(t)
+	h.join("george")
+	rm := h.room("lounge")
+
+	resp, data := h.do(http.MethodPost, "/api/agents", map[string]any{
+		"home": "some-other-node", "room": rm.ID, "name": "marina", "model": "m",
+	})
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("status %d, want 503: %s", resp.StatusCode, data)
+	}
+	if !bytes.Contains(data, []byte("not reachable")) {
+		t.Errorf("error does not explain the problem: %s", data)
+	}
+	// And nothing was written locally.
+	var list struct {
+		Agents []chat.AgentStatus `json:"agents"`
+	}
+	h.expect(http.MethodGet, "/api/agents", nil, http.StatusOK, &list)
+	if len(list.Agents) != 0 {
+		t.Errorf("a refused write left a record behind: %+v", list.Agents)
+	}
+}
+
+func TestAgentMethodNotAllowed(t *testing.T) {
+	h := newHarness(t)
+	resp, _ := h.do(http.MethodPut, "/api/agents", nil)
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Errorf("PUT /api/agents: status %d, want 405", resp.StatusCode)
+	}
+	if allow := resp.Header.Get("Allow"); !strings.Contains(allow, "POST") {
+		t.Errorf("Allow = %q", allow)
+	}
+	resp, _ = h.do(http.MethodPut, "/api/agents/anything", nil)
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Errorf("PUT /api/agents/{id}: status %d, want 405", resp.StatusCode)
+	}
+}
+
+// An agent in a room shows up as a participant like anyone else, flagged so a
+// client can style it differently.
+func TestAgentAppearsAsAParticipant(t *testing.T) {
+	h := newHarness(t)
+	h.join("george")
+	rm := h.room("lounge")
+	var created chat.Agent
+	h.expect(http.MethodPost, "/api/agents", map[string]any{
+		"room": rm.ID, "name": "marina", "model": "m",
+	}, http.StatusCreated, &created)
+
+	// No supervisor here, so put it in the room the way a runner would.
+	if err := h.svc.Join(context.Background(), rm.ID, room.Author{
+		Name: created.Name, Kind: chat.AuthorAgent, AgentID: created.ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var snap room.Snapshot
+	h.expect(http.MethodGet, "/api/rooms/"+rm.ID, nil, http.StatusOK, &snap)
+	var found bool
+	for _, p := range snap.Participants {
+		if p.Name == "marina" {
+			found = true
+			if p.Kind != chat.AuthorAgent {
+				t.Errorf("kind = %q, want agent", p.Kind)
+			}
+			if p.AgentID != created.ID {
+				t.Errorf("agent_id = %q, want %q", p.AgentID, created.ID)
+			}
+		}
+	}
+	if !found {
+		t.Errorf("the agent is not listed as present: %+v", snap.Participants)
+	}
+}
+
+func TestClusterSaysWhetherItHostsAgents(t *testing.T) {
+	h := newHarness(t)
+	var res clusterResponse
+	h.expect(http.MethodGet, "/api/cluster", nil, http.StatusOK, &res)
+	// This harness has no supervisor, so it must not claim it can host.
+	if res.HostsAgents {
+		t.Error("a node with no supervisor reports that it hosts agents")
+	}
+}

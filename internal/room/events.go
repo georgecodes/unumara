@@ -18,6 +18,15 @@ const (
 	EventRoom EventKind = "room"
 	// EventPresence carries the room's current participant list.
 	EventPresence EventKind = "presence"
+	// EventAgent carries a changed agent record. The supervisor watches for
+	// these so a configuration change takes effect at once rather than at the
+	// next sweep — including one made on another node.
+	EventAgent EventKind = "agent"
+	// EventNode carries a changed node record: its name, address or local
+	// model inventory. Without this, a node's models would only reach its
+	// peers at the next greeting, and a model picker on another machine would
+	// sit empty until something reconnected.
+	EventNode EventKind = "node"
 )
 
 // Event is one change, as delivered to browsers over SSE and to local agents.
@@ -35,6 +44,8 @@ type Event struct {
 	Arrived      int64              `json:"-"`
 	Message      *chat.Message      `json:"message,omitempty"`
 	RoomInfo     *chat.Room         `json:"room_info,omitempty"`
+	AgentInfo    *chat.Agent        `json:"agent_info,omitempty"`
+	NodeInfo     *chat.Node         `json:"node_info,omitempty"`
 	Participants []chat.Participant `json:"participants,omitempty"`
 	// From is the id of the peer node this change was learned from, empty when
 	// it originated here. A peer link skips what it would be sending straight

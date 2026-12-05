@@ -2,6 +2,7 @@ package peer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -9,6 +10,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,8 +33,9 @@ type node struct {
 	server  *httptest.Server
 	// reachable gates the peer handler, simulating a netsplit without taking
 	// the listener down, so the address stays valid and peers reconnect to
-	// the same place once it heals.
-	reachable bool
+	// the same place once it heals. Atomic because the test goroutine flips it
+	// while the server's goroutines are reading it.
+	reachable atomic.Bool
 }
 
 // sever makes a node unreachable to peers and drops the connections it is
@@ -40,11 +43,11 @@ type node struct {
 // stream opened beforehand would keep delivering, which is exactly the
 // mistake that made the first version of this test pass for the wrong reason.
 func (n *node) sever() {
-	n.reachable = false
+	n.reachable.Store(false)
 	n.server.CloseClientConnections()
 }
 
-func (n *node) heal() { n.reachable = true }
+func (n *node) heal() { n.reachable.Store(true) }
 
 func newNode(t *testing.T, name string) *node {
 	t.Helper()
@@ -61,14 +64,15 @@ func newNode(t *testing.T, name string) *node {
 	quiet := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
 	svc := room.New(st, id, time.Minute, quiet)
 
-	n := &node{t: t, name: name, svc: svc, reachable: true}
+	n := &node{t: t, name: name, svc: svc}
+	n.reachable.Store(true)
 	n.mgr = NewManager(svc, key, "", quiet)
 
 	// The gate sits in front of the peer handler so a test can sever the link
 	// while leaving the address intact.
 	mux := http.NewServeMux()
 	mux.Handle("/peer/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !n.reachable {
+		if !n.reachable.Load() {
 			http.Error(w, "unreachable", http.StatusServiceUnavailable)
 			return
 		}
@@ -94,6 +98,21 @@ func (n *node) start(ctx context.Context, peers ...*node) {
 }
 
 func (n *node) nodeID() string { return n.svc.Identity().NodeID }
+
+// modelsFor returns the models this node believes another node has.
+func (n *node) modelsFor(nodeID string) []string {
+	n.t.Helper()
+	nodes, err := n.svc.Store().Nodes(context.Background())
+	if err != nil {
+		n.t.Fatal(err)
+	}
+	for _, rec := range nodes {
+		if rec.ID == nodeID {
+			return rec.Models
+		}
+	}
+	return nil
+}
 
 // texts returns the chat messages a node holds for a room, in transcript order.
 func (n *node) texts(roomID string) []string {
@@ -410,17 +429,42 @@ func TestModelInventoryReachesOtherNodes(t *testing.T) {
 	barn.start(ctx, studio)
 
 	eventually(t, "studio to learn barn's models", func() bool {
-		nodes, err := studio.svc.Store().Nodes(ctx)
-		if err != nil {
-			return false
-		}
-		for _, n := range nodes {
-			if n.ID == barn.nodeID() {
-				return slices.Equal(n.Models, []string{"qwen3.5:4b", "llama3.3:70b"})
-			}
-		}
-		return false
+		return slices.Equal(studio.modelsFor(barn.nodeID()), []string{"qwen3.5:4b", "llama3.3:70b"})
 	})
+}
+
+// Pulling a model on one machine must show up in the other's picker without
+// waiting for a reconnect, or an operator would configure an agent against a
+// stale list.
+func TestNewModelsReachOtherNodesWhileLinked(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	studio, barn := newNode(t, "studio"), newNode(t, "barn")
+	studio.start(ctx, barn)
+	barn.start(ctx, studio)
+	eventually(t, "the cluster to form", func() bool {
+		return len(studio.mgr.Status()) > 0 && studio.mgr.Status()[0].Connected
+	})
+
+	// barn learns about a model only after the link is already up.
+	if err := barn.svc.PublishSelf(ctx, barn.server.URL, []string{"freshly-pulled:7b"}); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "studio to see the new model", func() bool {
+		return slices.Contains(studio.modelsFor(barn.nodeID()), "freshly-pulled:7b")
+	})
+
+	// And our own record is not overwritten by a peer's older copy of it.
+	if err := studio.svc.PublishSelf(ctx, studio.server.URL, []string{"ours:1b"}); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "barn to see studio's model", func() bool {
+		return slices.Contains(barn.modelsFor(studio.nodeID()), "ours:1b")
+	})
+	if got := studio.modelsFor(studio.nodeID()); !slices.Equal(got, []string{"ours:1b"}) {
+		t.Errorf("our own model list came back as %v", got)
+	}
 }
 
 func TestWrongClusterKeyIsRefused(t *testing.T) {
@@ -669,5 +713,192 @@ func TestPresenceRefreshIsSilent(t *testing.T) {
 	}
 	if len(people) != 1 {
 		t.Errorf("participants = %+v, want george still listed", people)
+	}
+}
+
+// Configuring an agent from the other node is the point of the whole exercise:
+// sit at one machine, start a model on another.
+func TestAgentConfigReplicatesAndWritesProxyToHome(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	studio, barn := newNode(t, "studio"), newNode(t, "barn")
+	rm, _ := studio.svc.CreateRoom(ctx, "lounge", "")
+	studio.start(ctx, barn)
+	barn.start(ctx, studio)
+	eventually(t, "the cluster to form", func() bool {
+		_, err := barn.svc.Room(ctx, rm.ID)
+		return err == nil
+	})
+
+	// barn creates an agent it will run itself.
+	created, err := barn.svc.CreateAgent(ctx, room.AgentSpec{
+		Room: rm.ID, Name: "marina", Model: "qwen3.5:4b",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// studio learns about it by replication.
+	eventually(t, "studio to learn of the agent", func() bool {
+		got, err := studio.svc.Agent(ctx, created.ID)
+		return err == nil && got.Name == "marina" && got.Home == barn.nodeID()
+	})
+
+	// studio must not write a record for hardware it does not have.
+	if _, err := studio.svc.UpdateAgent(ctx, created.ID, room.AgentSpec{Name: "renamed"}); !errors.Is(err, room.ErrNotHome) {
+		t.Errorf("studio updating barn's agent: err = %v, want ErrNotHome", err)
+	}
+
+	// Routed through the link, the same change succeeds.
+	persona := "A grumpy lighthouse keeper."
+	updated, err := studio.mgr.WriteAgentAt(ctx, barn.nodeID(), AgentWrite{
+		Op: OpUpdate, ID: created.ID,
+		Spec: room.AgentSpec{Name: "marina2", Persona: &persona},
+	})
+	if err != nil {
+		t.Fatalf("proxying an update to the home node: %v", err)
+	}
+	if updated.Name != "marina2" || updated.Persona != persona {
+		t.Errorf("updated agent = %+v", updated)
+	}
+
+	// And barn, the authority, holds that change.
+	eventually(t, "barn to hold the update", func() bool {
+		got, err := barn.svc.Agent(ctx, created.ID)
+		return err == nil && got.Name == "marina2" && got.Persona == persona
+	})
+	// As does studio, by replication rather than by writing it itself.
+	eventually(t, "studio to see the update replicated back", func() bool {
+		got, err := studio.svc.Agent(ctx, created.ID)
+		return err == nil && got.Name == "marina2"
+	})
+
+	// Creating an agent on the far node works the same way.
+	remote, err := studio.mgr.WriteAgentAt(ctx, barn.nodeID(), AgentWrite{
+		Op:   OpCreate,
+		Spec: room.AgentSpec{Room: rm.ID, Name: "ada", Model: "gemma4:latest"},
+	})
+	if err != nil {
+		t.Fatalf("proxying a create: %v", err)
+	}
+	if remote.Home != barn.nodeID() {
+		t.Errorf("created agent is homed at %q, want barn", remote.Home)
+	}
+
+	// A refusal from the home node comes back with its own meaning intact,
+	// not flattened into a generic failure.
+	if _, err := studio.mgr.WriteAgentAt(ctx, barn.nodeID(), AgentWrite{
+		Op:   OpCreate,
+		Spec: room.AgentSpec{Room: rm.ID, Name: "ada", Model: "gemma4:latest"},
+	}); err == nil {
+		t.Error("creating a duplicate name was accepted")
+	} else {
+		var remoteErr *RemoteError
+		if !errors.As(err, &remoteErr) || remoteErr.Status != 409 {
+			t.Errorf("duplicate name err = %v, want a 409 from the home node", err)
+		}
+	}
+}
+
+// A deleted agent must stay deleted: a tombstone, not a missing row that the
+// next peer hands straight back.
+func TestDeletedAgentIsNotResurrected(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	studio, barn := newNode(t, "studio"), newNode(t, "barn")
+	rm, _ := studio.svc.CreateRoom(ctx, "lounge", "")
+	studio.start(ctx, barn)
+	barn.start(ctx, studio)
+	eventually(t, "the cluster to form", func() bool {
+		_, err := barn.svc.Room(ctx, rm.ID)
+		return err == nil
+	})
+
+	created, err := barn.svc.CreateAgent(ctx, room.AgentSpec{
+		Room: rm.ID, Name: "marina", Model: "m",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "studio to learn of the agent", func() bool {
+		_, err := studio.svc.Agent(ctx, created.ID)
+		return err == nil
+	})
+
+	if err := barn.svc.DeleteAgent(ctx, created.ID); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "studio to see the deletion", func() bool {
+		_, err := studio.svc.Agent(ctx, created.ID)
+		return errors.Is(err, room.ErrAgentDeleted)
+	})
+
+	// Force a fresh catch-up in both directions and confirm it stays gone.
+	studio.sever()
+	barn.sever()
+	time.Sleep(150 * time.Millisecond)
+	studio.heal()
+	barn.heal()
+	time.Sleep(900 * time.Millisecond)
+
+	for _, n := range []*node{studio, barn} {
+		if _, err := n.svc.Agent(ctx, created.ID); !errors.Is(err, room.ErrAgentDeleted) {
+			t.Errorf("%s resurrected a deleted agent: err = %v", n.name, err)
+		}
+		agents, err := n.svc.Agents(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, a := range agents {
+			if a.ID == created.ID {
+				t.Errorf("%s lists the deleted agent: %+v", n.name, a)
+			}
+		}
+	}
+}
+
+// Writing to an agent whose home is unreachable must fail plainly rather than
+// be accepted and lost.
+func TestProxiedWriteFailsWhenHomeIsUnreachable(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	studio, barn := newNode(t, "studio"), newNode(t, "barn")
+	rm, _ := studio.svc.CreateRoom(ctx, "lounge", "")
+	studio.start(ctx, barn)
+	barn.start(ctx, studio)
+	eventually(t, "the cluster to form", func() bool {
+		_, err := barn.svc.Room(ctx, rm.ID)
+		return err == nil
+	})
+	created, err := barn.svc.CreateAgent(ctx, room.AgentSpec{
+		Room: rm.ID, Name: "marina", Model: "m",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "studio to learn of the agent", func() bool {
+		_, err := studio.svc.Agent(ctx, created.ID)
+		return err == nil
+	})
+
+	barn.sever()
+	enabled := false
+	_, err = studio.mgr.WriteAgentAt(ctx, barn.nodeID(), AgentWrite{
+		Op: OpUpdate, ID: created.ID, Spec: room.AgentSpec{Enabled: &enabled},
+	})
+	if err == nil {
+		t.Fatal("a write to an unreachable home node was accepted")
+	}
+	// And barn's own record is untouched, so nothing was half-applied.
+	barn.heal()
+	got, err := barn.svc.Agent(ctx, created.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Enabled {
+		t.Error("the failed write was applied anyway")
 	}
 }

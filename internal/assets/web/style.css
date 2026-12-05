@@ -415,3 +415,89 @@ input:focus-visible, button:focus-visible {
 .links li { display: flex; gap: 0.4rem; align-items: baseline; font-size: 0.78rem; }
 .links li.bad .addr { color: var(--danger); }
 .links .addr { font-family: var(--mono); overflow-wrap: anywhere; }
+
+/* --- agents panel --------------------------------------------------------- */
+
+button.ghost.on { border-color: var(--accent); color: var(--accent); }
+.count-chip {
+  margin-left: 0.35em;
+  padding: 0 0.35em;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 0.75rem;
+}
+
+.agents-panel {
+  padding: 0.85rem 1rem;
+  background: var(--panel-2);
+  border-bottom: 1px solid var(--line);
+  max-height: 60vh;
+  overflow-y: auto;
+}
+.agents-panel > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 0.6rem;
+}
+.agents-panel h3 { margin: 0; font-size: 0.95rem; }
+
+.agent-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.5rem; }
+.agent-list > li {
+  padding: 0.5rem 0.7rem;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+.agent-head { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+.agent-head .dot { width: 0.5rem; height: 0.5rem; border-radius: 50%; background: var(--ink-soft); flex: none; }
+.agent-idle .dot { background: var(--ok); }
+.agent-thinking .dot { background: var(--accent); animation: pulse 1.2s ease-in-out infinite; }
+.agent-error .dot { background: var(--danger); }
+.agent-stopped .dot { background: var(--ink-soft); }
+.agent-remote .dot { background: var(--warn); }
+@keyframes pulse { 50% { opacity: 0.3; } }
+
+.agent-err { margin: 0.3rem 0 0; }
+.persona {
+  margin: 0.3rem 0 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  border-left: 2px solid var(--line);
+  padding-left: 0.5rem;
+}
+.agent-actions { display: flex; gap: 0.4rem; margin-top: 0.5rem; flex-wrap: wrap; }
+.agent-actions .danger { color: var(--danger); }
+
+.agent-form {
+  margin-top: 0.75rem;
+  padding: 0.85rem;
+  display: grid;
+  gap: 0.7rem;
+  background: var(--panel);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius);
+}
+.agent-form .grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr));
+  gap: 0.7rem;
+}
+.agent-form label { display: grid; gap: 0.2rem; font-size: 0.85rem; color: var(--ink-soft); }
+.agent-form label.check { display: flex; align-items: center; gap: 0.4rem; }
+.agent-form label.check input { width: auto; }
+.agent-form .row { display: flex; gap: 0.5rem; }
+
+select, textarea {
+  font: inherit;
+  color: var(--ink);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 0.45em 0.6em;
+  width: 100%;
+}
+textarea { resize: vertical; }
+.tuning summary { cursor: pointer; font-size: 0.85rem; color: var(--ink-soft); }
+.tuning .grid { margin-top: 0.6rem; }

@@ -158,3 +158,111 @@ type Identity struct {
 	NodeID string `json:"node_id"`
 	Name   string `json:"name"`
 }
+
+// AgentMode is how an agent behaves when the room goes quiet.
+type AgentMode string
+
+const (
+	// ModePassive lets conversations end: the agent speaks only in response.
+	ModePassive AgentMode = "passive"
+	// ModeAssertive pursues a point and may follow up unprompted after a
+	// stretch of silence.
+	ModeAssertive AgentMode = "assertive"
+)
+
+// Valid reports whether m is a known mode.
+func (m AgentMode) Valid() bool { return m == ModePassive || m == ModeAssertive }
+
+// AgentParams are the knobs on an agent's behaviour. Durations are seconds so
+// that the value a client sends is the value stored, with no unit to misread.
+type AgentParams struct {
+	// Temperature is the model's sampling temperature.
+	Temperature float64 `json:"temperature"`
+	// CooldownSeconds is the least time between the agent's own messages.
+	CooldownSeconds int `json:"cooldown_seconds"`
+	// History is how many recent messages are given to the model as context.
+	History int `json:"history"`
+	// SilenceSeconds is how long an assertive agent waits before following up
+	// unprompted.
+	SilenceSeconds int `json:"silence_seconds"`
+	// MaxFollowups caps consecutive unprompted turns before the agent waits
+	// for somebody else to speak.
+	MaxFollowups int `json:"max_followups"`
+	// Greet makes the agent say hello when it joins.
+	Greet bool `json:"greet"`
+}
+
+// DefaultAgentParams are sensible starting values.
+func DefaultAgentParams() AgentParams {
+	return AgentParams{
+		Temperature:     0.8,
+		CooldownSeconds: 4,
+		History:         40,
+		SilenceSeconds:  45,
+		MaxFollowups:    2,
+		Greet:           true,
+	}
+}
+
+// Cooldown, Silence and friends convert the stored seconds to durations.
+func (p AgentParams) Cooldown() time.Duration {
+	return time.Duration(max(p.CooldownSeconds, 0)) * time.Second
+}
+
+func (p AgentParams) Silence() time.Duration {
+	return time.Duration(max(p.SilenceSeconds, 1)) * time.Second
+}
+
+// Agent is an LLM participant: configuration, replicated across the cluster.
+//
+// Home is the node that runs it, and the only node that writes this record.
+// Everything else about an agent — which room it is in, which model it uses,
+// how it behaves — can be changed from any node, with the write proxied to its
+// home.
+type Agent struct {
+	ID      string      `json:"id"`
+	Home    string      `json:"home"`
+	Room    string      `json:"room"`
+	Name    string      `json:"name"`
+	Model   string      `json:"model"`
+	Persona string      `json:"persona,omitempty"`
+	Mode    AgentMode   `json:"mode"`
+	Enabled bool        `json:"enabled"`
+	Params  AgentParams `json:"params"`
+	// Deleted is a tombstone. Removing the row outright would let the next
+	// peer that still held it resurrect the agent.
+	Deleted   bool      `json:"deleted,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+	Updated   hlc.Stamp `json:"updated"`
+}
+
+// AgentRunState is what a running agent is doing right now. It is live status
+// rather than configuration, so it is reported by the node running the agent
+// and is not replicated.
+type AgentRunState string
+
+const (
+	// RunStopped means the agent is configured but not running.
+	RunStopped AgentRunState = "stopped"
+	// RunIdle means it is listening and has nothing to say.
+	RunIdle AgentRunState = "idle"
+	// RunThinking means the model is generating.
+	RunThinking AgentRunState = "thinking"
+	// RunError means the last attempt failed; the agent keeps trying.
+	RunError AgentRunState = "error"
+	// RunRemote means this node does not run the agent, so cannot say.
+	RunRemote AgentRunState = "remote"
+)
+
+// AgentStatus pairs an agent's configuration with what it is doing.
+type AgentStatus struct {
+	Agent Agent         `json:"agent"`
+	State AgentRunState `json:"state"`
+	// LastError is the most recent failure, if any. Kept so a misconfigured
+	// model or an unreachable Ollama is visible in the UI rather than only in
+	// a log on another machine.
+	LastError string     `json:"last_error,omitempty"`
+	LastSpoke *time.Time `json:"last_spoke,omitempty"`
+	// Turns counts how many times the agent has spoken since it started.
+	Turns int `json:"turns"`
+}

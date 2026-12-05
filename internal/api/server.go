@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"chatagents/internal/agent"
 	"chatagents/internal/chat"
 	"chatagents/internal/hlc"
 	"chatagents/internal/peer"
@@ -35,13 +36,14 @@ const (
 
 // Server serves the API and the web client.
 type Server struct {
-	svc   *room.Service
-	log   *slog.Logger
-	spec  []byte
-	web   fs.FS
-	mux   *http.ServeMux
-	peers http.Handler  // mounted at /peer/, nil when running standalone
-	links *peer.Manager // link health, nil when running standalone
+	svc    *room.Service
+	log    *slog.Logger
+	spec   []byte
+	web    fs.FS
+	mux    *http.ServeMux
+	peers  http.Handler      // mounted at /peer/, nil when running standalone
+	links  *peer.Manager     // link health and agent write routing
+	agents *agent.Supervisor // live agent state, nil when this node hosts none
 }
 
 // Options configures a Server.
@@ -52,10 +54,13 @@ type Options struct {
 	Web fs.FS
 	// Peers handles the node-to-node protocol under /peer/.
 	Peers http.Handler
-	// Links reports peer link health for the cluster view. Optional: a
-	// standalone node has none.
+	// Links reports peer link health and routes agent writes to their home
+	// node. Optional: a standalone node has none.
 	Links *peer.Manager
-	Log   *slog.Logger
+	// Agents supervises this node's agents and reports what they are doing.
+	// Optional: a node without Ollama hosts none.
+	Agents *agent.Supervisor
+	Log    *slog.Logger
 }
 
 // New wires up the routes.
@@ -65,7 +70,7 @@ func New(svc *room.Service, opts Options) *Server {
 		log = slog.Default()
 	}
 	s := &Server{svc: svc, log: log, spec: opts.Spec, web: opts.Web,
-		peers: opts.Peers, links: opts.Links}
+		peers: opts.Peers, links: opts.Links, agents: opts.Agents}
 	s.mux = http.NewServeMux()
 
 	s.mux.HandleFunc("POST /api/session", s.handleCreateSession)
@@ -82,6 +87,11 @@ func New(svc *room.Service, opts Options) *Server {
 	s.mux.HandleFunc("POST /api/rooms/{id}/join", s.handleJoin)
 	s.mux.HandleFunc("POST /api/rooms/{id}/leave", s.handleLeave)
 	s.mux.HandleFunc("GET /api/rooms/{id}/events", s.handleEvents)
+
+	s.mux.HandleFunc("GET /api/agents", s.handleListAgents)
+	s.mux.HandleFunc("POST /api/agents", s.handleCreateAgent)
+	s.mux.HandleFunc("PATCH /api/agents/{id}", s.handlePatchAgent)
+	s.mux.HandleFunc("DELETE /api/agents/{id}", s.handleDeleteAgent)
 
 	s.mux.HandleFunc("GET /api/openapi.yaml", s.handleSpec)
 	s.mux.HandleFunc("/api/", s.handleAPIFallback)
@@ -200,6 +210,10 @@ type clusterResponse struct {
 	// Links is this node's view of its peer connections. Absent on a
 	// standalone node, which is how a client can tell the two apart.
 	Links []peer.Status `json:"links,omitempty"`
+	// HostsAgents is true when this node can run agents, which it cannot
+	// without a reachable Ollama. A client needs this to explain why the
+	// model list is empty.
+	HostsAgents bool `json:"hosts_agents"`
 }
 
 func (s *Server) handleCluster(w http.ResponseWriter, r *http.Request) {
@@ -212,7 +226,7 @@ func (s *Server) handleCluster(w http.ResponseWriter, r *http.Request) {
 	for i := range nodes {
 		nodes[i].Self = nodes[i].ID == self.NodeID
 	}
-	res := clusterResponse{Node: self, Nodes: nodes}
+	res := clusterResponse{Node: self, Nodes: nodes, HostsAgents: s.agents != nil}
 	if s.links != nil {
 		res.Links = s.links.Status()
 	}
@@ -447,6 +461,7 @@ var apiRoutes = map[string]string{
 	"/api/session":      "POST, DELETE",
 	"/api/cluster":      "GET",
 	"/api/rooms":        "GET, POST",
+	"/api/agents":       "GET, POST",
 	"/api/openapi.yaml": "GET",
 }
 
@@ -456,10 +471,16 @@ func (s *Server) handleAPIFallback(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusMethodNotAllowed, "method not allowed; use "+methods)
 		return
 	}
-	// Room sub-paths carry an id, so they are matched by shape.
-	if parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/"); len(parts) >= 3 && parts[1] == "rooms" {
-		fail(w, http.StatusMethodNotAllowed, "method not allowed on this room endpoint")
-		return
+	// Room and agent sub-paths carry an id, so they are matched by shape.
+	if parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/"); len(parts) >= 3 {
+		switch parts[1] {
+		case "rooms":
+			fail(w, http.StatusMethodNotAllowed, "method not allowed on this room endpoint")
+			return
+		case "agents":
+			fail(w, http.StatusMethodNotAllowed, "method not allowed on this agent endpoint")
+			return
+		}
 	}
 	fail(w, http.StatusNotFound, "no such endpoint; see /api/openapi.yaml")
 }

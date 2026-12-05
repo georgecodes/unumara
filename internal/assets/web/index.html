@@ -113,6 +113,9 @@
             <span class="status" :class="status" :title="'Event stream: ' + status">
               <span class="dot" aria-hidden="true"></span>{{ status }}
             </span>
+            <button type="button" class="ghost" :class="{ on: showAgents }" @click="toggleAgents">
+              Agents<span v-if="agentsInRoom.length" class="count-chip">{{ agentsInRoom.length }}</span>
+            </button>
             <div v-if="room" class="menu">
               <button type="button" class="ghost" @click="showRoomMenu = !showRoomMenu">Room ▾</button>
               <ul v-if="showRoomMenu" class="menu-items">
@@ -137,6 +140,129 @@
         <div v-if="room && room.state !== 'open'" class="bar closed" role="status">
           This room is {{ room.state }}. The history stays readable, and it can be reopened.
         </div>
+
+        <section v-if="showAgents" class="agents-panel">
+          <header>
+            <h3>Agents in this room</h3>
+            <button type="button" @click="newAgent" :disabled="!room">New agent</button>
+          </header>
+
+          <p v-if="!hostsAgents && modelChoices.length === 0" class="muted small">
+            No models are visible anywhere in the cluster. A node needs a reachable
+            Ollama to host agents.
+          </p>
+          <p v-if="agentError" class="error small" role="alert">{{ agentError }}</p>
+
+          <ul class="agent-list">
+            <li v-for="a in agentsInRoom" :key="a.agent.id" :class="['agent-' + a.state]">
+              <div class="agent-head">
+                <span class="dot" aria-hidden="true"></span>
+                <strong>{{ a.agent.name }}</strong>
+                <span class="badge agent-badge">{{ stateLabel(a) }}</span>
+                <span class="muted small">{{ a.agent.model }}</span>
+                <span class="muted small">on {{ nodeName(a.agent.home) }}</span>
+                <span class="muted small">{{ a.agent.mode }}</span>
+                <span v-if="a.turns" class="muted small">{{ a.turns }} turn(s)</span>
+              </div>
+              <p v-if="a.last_error" class="error small agent-err">{{ a.last_error }}</p>
+              <p v-if="a.agent.persona" class="muted small persona">{{ a.agent.persona }}</p>
+              <div class="agent-actions">
+                <button type="button" class="ghost" @click="editAgent(a)">Edit</button>
+                <button type="button" class="ghost" v-if="a.agent.enabled"
+                        @click="setAgentEnabled(a, false)">Stop</button>
+                <button type="button" class="ghost" v-else
+                        @click="setAgentEnabled(a, true)">Start</button>
+                <button type="button" class="ghost danger" @click="removeAgent(a)">Delete</button>
+              </div>
+            </li>
+            <li v-if="agentsInRoom.length === 0" class="muted small">
+              None yet. An agent takes part like anyone else: give it a name, a model and a personality.
+            </li>
+          </ul>
+
+          <form v-if="agentForm" class="agent-form" @submit.prevent="saveAgent">
+            <h3>{{ agentForm.id ? 'Edit ' + agentForm.name : 'New agent' }}</h3>
+
+            <div class="grid">
+              <label>
+                Name
+                <input v-model.trim="agentForm.name" maxlength="32" autocomplete="off"
+                       placeholder="e.g. marina" :disabled="busy">
+              </label>
+
+              <label v-if="!agentForm.id">
+                Runs on
+                <select v-model="agentForm.home" :disabled="busy">
+                  <option v-for="n in modelChoices" :key="n.id" :value="n.id">
+                    {{ n.name }}{{ n.self ? ' (this node)' : '' }} — {{ n.models.length }} model(s)
+                  </option>
+                </select>
+              </label>
+              <label v-else>
+                Runs on
+                <input :value="nodeName(agentForm.home)" disabled
+                       title="Moving an agent between machines means deleting it and creating it there">
+              </label>
+
+              <label>
+                Model
+                <select v-model="agentForm.model" :disabled="busy">
+                  <option value="" disabled>Choose a model…</option>
+                  <option v-for="m in modelsForHome" :key="m" :value="m">{{ m }}</option>
+                </select>
+              </label>
+
+              <label>
+                Mode
+                <select v-model="agentForm.mode" :disabled="busy">
+                  <option v-for="m in MODES" :key="m.value" :value="m.value">{{ m.label }}</option>
+                </select>
+                <span class="muted small">{{ (MODES.find(m => m.value === agentForm.mode) || {}).hint }}</span>
+              </label>
+            </div>
+
+            <label>
+              Personality
+              <textarea v-model="agentForm.persona" rows="4" :disabled="busy"
+                        placeholder="A grumpy but secretly kind lighthouse keeper. Terse. Dry humour."></textarea>
+            </label>
+
+            <details class="tuning">
+              <summary>Behaviour</summary>
+              <div class="grid">
+                <label>Temperature
+                  <input type="number" v-model="agentForm.params.temperature" step="0.05" min="0" max="2" :disabled="busy">
+                </label>
+                <label>Cooldown (s)
+                  <input type="number" v-model="agentForm.params.cooldown_seconds" min="0" max="3600" :disabled="busy">
+                  <span class="muted small">Least time between its own messages.</span>
+                </label>
+                <label>History
+                  <input type="number" v-model="agentForm.params.history" min="1" max="500" :disabled="busy">
+                  <span class="muted small">Messages given to the model as context.</span>
+                </label>
+                <label>Silence (s)
+                  <input type="number" v-model="agentForm.params.silence_seconds" min="1" max="86400" :disabled="busy">
+                  <span class="muted small">Assertive only: quiet before it follows up.</span>
+                </label>
+                <label>Max follow-ups
+                  <input type="number" v-model="agentForm.params.max_followups" min="0" max="100" :disabled="busy">
+                </label>
+                <label class="check">
+                  <input type="checkbox" v-model="agentForm.params.greet" :disabled="busy">
+                  Say hello on joining
+                </label>
+              </div>
+            </details>
+
+            <div class="row">
+              <button type="submit" :disabled="busy || !agentForm.name || !agentForm.model">
+                {{ busy ? 'Saving…' : (agentForm.id ? 'Save' : 'Create') }}
+              </button>
+              <button type="button" class="ghost" @click="cancelAgentForm" :disabled="busy">Cancel</button>
+            </div>
+          </form>
+        </section>
 
         <section class="body">
           <section class="messages" ref="logEl">
@@ -182,7 +308,8 @@
                 <button type="button" class="link" :disabled="isMe(p.name) || !canPost"
                         :title="isMe(p.name) ? 'This is you' : 'Mention @' + p.name"
                         @click="insertMention(p.name)">{{ p.name }}</button>
-                <span v-if="p.kind === 'agent'" class="badge agent-badge">agent</span>
+                <span v-if="p.kind === 'agent'" class="badge agent-badge"
+                      :title="(agents.find(a => a.agent.id === p.agent_id) || {}).agent ? (agents.find(a => a.agent.id === p.agent_id)).agent.model : 'An LLM participant'">agent</span>
                 <span class="muted small node-tag" :title="'On node ' + nodeName(p.node)">{{ nodeName(p.node) }}</span>
               </li>
             </ul>

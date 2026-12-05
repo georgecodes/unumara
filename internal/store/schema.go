@@ -107,4 +107,33 @@ UPDATE messages SET arrived = rowid;
 CREATE INDEX messages_by_arrival ON messages (room_id, arrived);
 CREATE INDEX messages_arrival ON messages (arrived);
 `,
+	// 3 — agents
+	//
+	// An agent is configuration, replicated like a room so that an operator on
+	// any node can see and edit the whole fleet. Only the agent's home node
+	// writes its row; edits from elsewhere are proxied there. That keeps the
+	// authority where the hardware is and makes a write fail loudly when the
+	// machine is unreachable, which is the honest answer — you cannot start a
+	// model on a box you cannot reach.
+	//
+	// Deletion is a tombstone rather than a DELETE. A removed row would simply
+	// be resurrected by the next peer that still held it.
+	`
+CREATE TABLE agents (
+	agent_id   TEXT PRIMARY KEY,
+	home_node  TEXT NOT NULL,
+	room_id    TEXT NOT NULL,
+	name       TEXT NOT NULL,
+	model      TEXT NOT NULL,
+	persona    TEXT NOT NULL DEFAULT '',
+	mode       TEXT NOT NULL DEFAULT 'passive',
+	enabled    INTEGER NOT NULL DEFAULT 0,
+	params     TEXT NOT NULL DEFAULT '{}',
+	deleted    INTEGER NOT NULL DEFAULT 0,
+	created_at INTEGER NOT NULL,
+	updated    TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX agents_by_home ON agents (home_node);
+CREATE INDEX agents_by_room ON agents (room_id);
+`,
 }

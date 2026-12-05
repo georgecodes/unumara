@@ -39,6 +39,11 @@ func applyEnvelope(ctx context.Context, mgr *Manager, env Envelope, from string)
 			return false, err
 		}
 		return true, nil
+	case KindAgent:
+		if env.Agent == nil {
+			return false, fmt.Errorf("agent envelope carries no agent")
+		}
+		return svc.ApplyAgent(ctx, *env.Agent, from)
 	}
 	return false, fmt.Errorf("unknown envelope kind %q", env.Kind)
 }
@@ -58,6 +63,18 @@ func envelopeForEvent(svc *room.Service, ev room.Event) (Envelope, bool) {
 			return Envelope{}, false
 		}
 		return Envelope{Kind: KindRoom, Room: ev.RoomInfo}, true
+
+	case room.EventAgent:
+		if ev.AgentInfo == nil {
+			return Envelope{}, false
+		}
+		return Envelope{Kind: KindAgent, Agent: ev.AgentInfo}, true
+
+	case room.EventNode:
+		if ev.NodeInfo == nil {
+			return Envelope{}, false
+		}
+		return Envelope{Kind: KindNode, Node: ev.NodeInfo}, true
 
 	case room.EventPresence:
 		// A presence event carries the whole room, other nodes' participants

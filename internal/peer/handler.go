@@ -51,6 +51,7 @@ func NewHandler(svc *room.Service, mgr *Manager, key, addr string, log *slog.Log
 	h.mux.HandleFunc("POST /peer/hello", h.handleHello)
 	h.mux.HandleFunc("POST /peer/sync", h.handleSync)
 	h.mux.HandleFunc("POST /peer/push", h.handlePush)
+	h.mux.HandleFunc("POST /peer/agents", h.handleAgentWrite)
 	h.mux.HandleFunc("GET /peer/events", h.handleEvents)
 	h.mux.HandleFunc("/peer/", func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no such peer endpoint", http.StatusNotFound)
@@ -194,6 +195,15 @@ func (h *Handler) catchUp(r *http.Request, have map[string]int64, limit int) (Sy
 		n := nodes[i]
 		n.Self = false // meaningful only to whoever served it
 		res.Envelopes = append(res.Envelopes, Envelope{Kind: KindNode, Node: &n})
+	}
+	// Tombstones included: a deleted agent that was simply omitted would be
+	// handed straight back by whichever peer still held the live record.
+	agents, err := h.svc.Store().AgentsAll(ctx)
+	if err != nil {
+		return SyncResponse{}, err
+	}
+	for i := range agents {
+		res.Envelopes = append(res.Envelopes, Envelope{Kind: KindAgent, Agent: &agents[i]})
 	}
 
 	for origin, stream := range ours {
