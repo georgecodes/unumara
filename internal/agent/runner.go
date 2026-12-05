@@ -37,8 +37,9 @@ type Runner struct {
 	// the log.
 	debug bool
 
-	cfg  chat.Agent
-	caps ollama.Capabilities
+	cfg   chat.Agent
+	caps  ollama.Capabilities
+	floor Floor
 
 	cancel context.CancelFunc
 	done   chan struct{}
@@ -52,8 +53,13 @@ type Runner struct {
 	// pendingFromOthers is set when somebody else has spoken since our last
 	// turn. It is what stops an agent talking to itself in an empty room.
 	pendingFromOthers bool
-	lastPost          time.Time
-	lastActivity      time.Time
+	// triggerSeen is when this node observed the room's latest message. The
+	// floor's delays are measured from it rather than from the message stamp,
+	// so a peer's clock being out does not make this agent either eager or
+	// catatonic.
+	triggerSeen  time.Time
+	lastPost     time.Time
+	lastActivity time.Time
 	// followups counts consecutive unprompted turns since anyone else spoke.
 	followups int
 	// warnedClose records that the agent has told the room it may close it.
@@ -65,12 +71,15 @@ type Runner struct {
 	lastErr   string
 	lastSpoke *time.Time
 	turns     int
+	// waiting is why the agent is holding back, when it is. Reported so a
+	// deliberate silence reads differently from a stuck agent.
+	waiting string
 }
 
 // NewRunner prepares a runner. Call Start to set it going.
-func NewRunner(svc *room.Service, llm *ollama.Client, gate chan struct{}, cfg chat.Agent, debug bool, log *slog.Logger) *Runner {
+func NewRunner(svc *room.Service, llm *ollama.Client, gate chan struct{}, cfg chat.Agent, floor Floor, debug bool, log *slog.Logger) *Runner {
 	return &Runner{
-		svc: svc, llm: llm, gate: gate, cfg: cfg, debug: debug,
+		svc: svc, llm: llm, gate: gate, cfg: cfg, floor: floor, debug: debug,
 		log:   log.With("agent", cfg.ID, "name", cfg.Name),
 		done:  make(chan struct{}),
 		state: chat.RunStopped,
@@ -115,7 +124,7 @@ func (r *Runner) Status() chat.AgentStatus {
 	defer r.mu.Unlock()
 	return chat.AgentStatus{
 		Agent: r.cfg, State: r.state, LastError: r.lastErr,
-		LastSpoke: r.lastSpoke, Turns: r.turns,
+		LastSpoke: r.lastSpoke, Turns: r.turns, Waiting: r.waiting,
 	}
 }
 
@@ -250,6 +259,9 @@ func (r *Runner) absorb(m chat.Message) {
 	r.cursor = m.Arrived
 	r.history = appendBounded(r.history, m, r.cfg.Params.History)
 	r.lastActivity = time.Now()
+	if spoken(m) {
+		r.triggerSeen = r.lastActivity
+	}
 
 	if r.isMine(m) {
 		// Our own words, arriving back through the room. Not something to
@@ -270,7 +282,13 @@ func (r *Runner) isMine(m chat.Message) bool {
 }
 
 // decide reports whether to take a turn, and any extra instruction to give the
-// model. It holds the lock only to read state.
+// model.
+//
+// Two questions, in order. The floor answers the shared one — of the agents in
+// this room, is it my turn? — from state every node agrees on, so agents on
+// different machines reach the same answer without coordinating. What is left
+// is this agent's own eagerness: whether, with nothing pending, it is the kind
+// of agent that speaks into a silence.
 func (r *Runner) decide() (nudge string, speak bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -281,18 +299,54 @@ func (r *Runner) decide() (nudge string, speak bool) {
 	if time.Since(r.lastPost) < r.cfg.Params.Cooldown() {
 		return "", false
 	}
+
 	if r.pendingFromOthers {
+		v := r.floor.Next(Turn{
+			SelfID:      r.cfg.ID,
+			Recent:      r.history,
+			Present:     r.here,
+			TriggerSeen: r.triggerSeen,
+			Now:         time.Now(),
+		})
+		if !v.Speak {
+			r.noteWaiting(v.Why)
+			return "", false
+		}
+		r.log.Debug("taking the floor", "why", v.Why)
 		return "", true
 	}
+
 	if !r.shouldFollowUpLocked() {
 		return "", false
 	}
+	// An unprompted turn is still an agent message in this room, so the same
+	// limits apply. Without this an assertive agent would be the one thing
+	// able to talk all night.
+	if r.floor.Quieted(r.history) {
+		r.noteWaiting("an agent-only exchange has gone on long enough; waiting for a person")
+		return "", false
+	}
+	if over, _ := r.floor.RateExceeded(r.history, time.Now()); over {
+		r.noteWaiting("the room is at its agent message limit")
+		return "", false
+	}
+
 	r.followups++
 	silence := r.cfg.Params.Silence().Round(time.Second)
 	r.log.Info("room quiet; following up", "after", silence,
 		"followup", r.followups, "of", r.cfg.Params.MaxFollowups)
 	return fmt.Sprintf("Nobody has said anything for %s. If you still have a point to pursue, "+
 		"follow up now without repeating yourself; otherwise reply %s.", silence, PassToken), true
+}
+
+// noteWaiting records why the agent is deliberately silent, so an operator can
+// tell a well-behaved agent from a broken one. Called with the lock held.
+func (r *Runner) noteWaiting(why string) {
+	if r.waiting == why {
+		return
+	}
+	r.waiting = why
+	r.log.Debug("holding back", "why", why)
 }
 
 // shouldFollowUpLocked reports whether an assertive agent may speak unprompted:
@@ -339,6 +393,7 @@ func (r *Runner) takeTurn(ctx context.Context, nudge string) {
 	r.mu.Lock()
 	r.pendingFromOthers = false
 	r.lastPost = time.Now()
+	r.waiting = ""
 	r.mu.Unlock()
 
 	if err != nil {

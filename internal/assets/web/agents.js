@@ -81,7 +81,10 @@ export function specFrom(form, { creating }) {
 export function stateLabel(status) {
   switch (status.state) {
     case 'thinking': return 'thinking';
-    case 'idle': return 'listening';
+    // An agent waiting its turn, or waiting for a person to break up an
+    // exchange, is not the same as one with nothing to say — and a watcher
+    // wondering why the room went quiet deserves the actual answer.
+    case 'idle': return status.waiting ? 'waiting' : 'listening';
     case 'stopped': return status.agent.enabled ? 'starting' : 'off';
     case 'error': return 'error';
     case 'remote': return 'on another node';

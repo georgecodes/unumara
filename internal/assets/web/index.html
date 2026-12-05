@@ -199,6 +199,7 @@
                 <span v-if="a.turns" class="muted small">{{ a.turns }} turn(s)</span>
               </div>
               <p v-if="a.last_error" class="error small agent-err">{{ a.last_error }}</p>
+              <p v-else-if="a.waiting" class="muted small agent-waiting">{{ a.waiting }}</p>
               <p v-if="a.agent.persona" class="muted small persona">{{ a.agent.persona }}</p>
               <div v-if="canWrite" class="agent-actions">
                 <button type="button" class="ghost" @click="editAgent(a)">Edit</button>

@@ -41,6 +41,14 @@ type Supervisor struct {
 	gate chan struct{}
 	// debug is Options.DebugPrompts, handed to each runner as it starts.
 	debug bool
+	// floor is the room arbitration policy, shared by every agent here.
+	//
+	// It should match on every node: the ordering is derived from replicated
+	// state and so agrees regardless, but the delays come from these numbers,
+	// so a node with a shorter stagger simply has keener agents. That degrades
+	// to "the keenest speaks" rather than to a storm, because the loser of a
+	// race finds the trigger has moved on.
+	floor Floor
 
 	mu      sync.Mutex
 	runners map[string]*Runner
@@ -54,6 +62,9 @@ type Options struct {
 	Concurrency int
 	// DebugPrompts logs every conversation handed to a model and every reply.
 	DebugPrompts bool
+	// Floor is the room arbitration policy. The zero value means
+	// DefaultFloor.
+	Floor Floor
 	// OnModels is called with the local model inventory whenever it changes,
 	// so the peer layer can publish it to the cluster.
 	OnModels func([]string)
@@ -70,10 +81,15 @@ func NewSupervisor(svc *room.Service, llm *ollama.Client, opts Options) *Supervi
 	if n < 1 {
 		n = 1
 	}
+	floor := opts.Floor
+	if floor == (Floor{}) {
+		floor = DefaultFloor()
+	}
 	return &Supervisor{
 		svc: svc, llm: llm, log: log,
 		gate:    make(chan struct{}, n),
 		debug:   opts.DebugPrompts,
+		floor:   floor,
 		runners: map[string]*Runner{},
 		modeler: opts.OnModels,
 	}
@@ -167,7 +183,7 @@ func (s *Supervisor) reconcile(ctx context.Context) {
 		if _, live := running[id]; live {
 			continue
 		}
-		r := NewRunner(s.svc, s.llm, s.gate, cfg, s.debug, s.log)
+		r := NewRunner(s.svc, s.llm, s.gate, cfg, s.floor, s.debug, s.log)
 		s.mu.Lock()
 		s.runners[id] = r
 		s.mu.Unlock()

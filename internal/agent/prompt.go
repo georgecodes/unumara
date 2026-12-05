@@ -117,6 +117,14 @@ var (
 	thinkRe = regexp.MustCompile(`(?s)<think>.*?</think>`)
 	fenceRe = regexp.MustCompile("(?s)^```[a-zA-Z]*\n?(.*?)\n?```$")
 	passRe  = regexp.MustCompile(`(?i)^\**\s*` + PassToken + `\s*\**[.!]?$`)
+	// fumbledPassRe catches a reply that is one word beginning with the pass
+	// token and nothing else — "PASSEn", say. A small model mangles the token
+	// often enough that the alternative is its refusal to speak being posted
+	// as a message, which is the one outcome it was trying to avoid.
+	//
+	// Narrow on purpose: a single whitespace-free token. "PASS the salt" is
+	// several words and gets posted, because that is somebody talking.
+	fumbledPassRe = regexp.MustCompile(`(?i)^\**\s*` + PassToken + `[a-z]{0,6}\s*\**[.!]?$`)
 	// blankRunRe matches a run of blank lines. Models pad their output with
 	// them, which reads as a broken message in a chat room.
 	blankRunRe = regexp.MustCompile(`\n\s*\n\s*(\n\s*)+`)
@@ -137,7 +145,7 @@ func CleanReply(raw, name string) (text string, pass bool) {
 	if m := fenceRe.FindStringSubmatch(t); m != nil {
 		t = strings.TrimSpace(m[1])
 	}
-	if t == "" || passRe.MatchString(t) {
+	if isPass(t) {
 		return "", true
 	}
 
@@ -146,7 +154,7 @@ func CleanReply(raw, name string) (text string, pass bool) {
 	if len(t) >= 2 && t[0] == '"' && t[len(t)-1] == '"' {
 		t = strings.TrimSpace(t[1 : len(t)-1])
 	}
-	if t == "" || passRe.MatchString(t) {
+	if isPass(t) {
 		return "", true
 	}
 	t = trailingSpaceRe.ReplaceAllString(t, "\n")
@@ -156,4 +164,16 @@ func CleanReply(raw, name string) (text string, pass bool) {
 		t = string(r[:chat.MaxTextRunes-1]) + "…"
 	}
 	return t, false
+}
+
+// isPass reports whether a reply means "say nothing", allowing for the model
+// having mangled the token.
+func isPass(t string) bool {
+	if t == "" {
+		return true
+	}
+	if passRe.MatchString(t) {
+		return true
+	}
+	return !strings.ContainsAny(t, " \t\n") && fumbledPassRe.MatchString(t)
 }

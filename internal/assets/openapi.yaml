@@ -1060,6 +1060,14 @@ components:
         turns:
           type: integer
           description: How many times the agent has spoken since it started.
+        waiting:
+          type: string
+          description: |
+            Why the agent is deliberately silent, when it is — waiting its
+            place in the room's speaking order, waiting out the room's rate
+            limit, or waiting for a person to break up an exchange that has
+            run on between agents. Present so that an agent being quiet on
+            purpose does not read as one that has stalled.
 
     Snapshot:
       type: object

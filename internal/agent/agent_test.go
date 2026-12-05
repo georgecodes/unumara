@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -172,6 +173,13 @@ func testAgent(rm chat.Room, overrides func(*chat.Agent)) chat.Agent {
 	return a
 }
 
+// testFloor removes the arbitration delays so that tests about one agent's
+// behaviour are not also tests of the clock. Floor arbitration has its own
+// tests in floor_test.go, and the multi-agent tests set their own.
+func testFloor() Floor {
+	return Floor{Stagger: 0, RatePerMinute: 0, LoopLimit: 0}
+}
+
 func quietLog() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
 }
@@ -223,9 +231,14 @@ func waitForAgent(t *testing.T, svc *room.Service, roomID, name string) {
 	})
 }
 
+// eventually polls until cond holds or the deadline passes.
+//
+// Generous because `go test ./...` runs packages in parallel and these tests
+// involve real timers; a tight deadline measures how busy the machine is
+// rather than whether the code works. A hang still fails.
 func eventually(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
 		if cond() {
 			return
@@ -500,7 +513,7 @@ func TestConversationRendersOwnActions(t *testing.T) {
 func startRunner(t *testing.T, svc *room.Service, llm *ollama.Client, cfg chat.Agent) *Runner {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	r := NewRunner(svc, llm, make(chan struct{}, 1), cfg, false, quietLog())
+	r := NewRunner(svc, llm, make(chan struct{}, 1), cfg, testFloor(), false, quietLog())
 	r.Start(ctx)
 	t.Cleanup(func() { cancel(); r.Stop() })
 	return r
@@ -1047,7 +1060,7 @@ func TestGenerationIsSerialisedPerNode(t *testing.T) {
 			a.Name = name
 			a.Params.Greet = true
 		})
-		r := NewRunner(svc, llm, gate, cfg, false, quietLog())
+		r := NewRunner(svc, llm, gate, cfg, testFloor(), false, quietLog())
 		r.Start(runCtx)
 		runners = append(runners, r)
 	}
@@ -1186,7 +1199,7 @@ func startRunnerWith(t *testing.T, svc *room.Service, llm *ollama.Client, cfg ch
 	logger := slog.New(slog.NewTextHandler(out, nil))
 
 	ctx, cancel := context.WithCancel(context.Background())
-	r := NewRunner(svc, llm, make(chan struct{}, 1), cfg, debug, logger)
+	r := NewRunner(svc, llm, make(chan struct{}, 1), cfg, testFloor(), debug, logger)
 	r.Start(ctx)
 	t.Cleanup(func() { cancel(); r.Stop() })
 	return out
@@ -1309,5 +1322,233 @@ func TestDebugPromptsLogsToolCallsAndFollowUps(t *testing.T) {
 	}
 	if !strings.Contains(out, "phase=turn") {
 		t.Error("the first round was not labelled")
+	}
+}
+
+// --- four agents in one room ------------------------------------------------
+
+// What issue #3 asked for: four agents in one room produce a readable
+// conversation that ends.
+//
+// Every agent here is configured to answer anything, which is the worst case —
+// before floor control they would all have answered the same message and then
+// each other, indefinitely.
+func TestFourAgentsProduceAReadableConversationThatEnds(t *testing.T) {
+	svc, rm, ctx := newRoomService(t)
+	_, llm := newFakeLLM(t, nil, reply{text: "I have something to add."})
+
+	floor := Floor{
+		Stagger:       40 * time.Millisecond,
+		RatePerMinute: 0, // the loop limit is what should stop this
+		LoopLimit:     8,
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var runners []*Runner
+	for i, name := range []string{"ada", "bruno", "cleo", "dora"} {
+		cfg := testAgent(rm, func(a *chat.Agent) {
+			a.ID = fmt.Sprintf("agent%d", i+1)
+			a.Name = name
+			a.Params.Greet = false
+			a.Params.CooldownSeconds = 0
+		})
+		r := NewRunner(svc, llm, make(chan struct{}, 1), cfg, floor, false, quietLog())
+		r.Start(runCtx)
+		runners = append(runners, r)
+		waitForAgent(t, svc, rm.ID, name)
+	}
+	defer func() {
+		cancel()
+		for _, r := range runners {
+			r.Stop()
+		}
+	}()
+
+	// A person says one thing and then leaves them to it.
+	if _, err := svc.Post(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman},
+		"what do you all make of it?"); err != nil {
+		t.Fatal(err)
+	}
+
+	// It must stop on its own.
+	eventually(t, "the exchange to reach the loop limit", func() bool {
+		return floor.Quieted(allEntries(t, svc, rm.ID))
+	})
+	settled := len(texts(t, svc, rm.ID))
+	time.Sleep(600 * time.Millisecond)
+	if after := len(texts(t, svc, rm.ID)); after != settled {
+		t.Errorf("the room grew from %d to %d messages after reaching the limit", settled, after)
+	}
+
+	// Bounded, not merely finite: the limit plus the human's message, with a
+	// little slack for turns already in flight when the limit was reached.
+	if settled > floor.LoopLimit+1+len(runners) {
+		t.Errorf("%d messages for a limit of %d; the limit is not holding",
+			settled, floor.LoopLimit)
+	}
+
+	// Readable means one at a time: no agent took two turns in a row.
+	//
+	// One turn can leave two entries — words and then a gesture — so a
+	// consecutive entry by the same agent is only a fault when it is a second
+	// *message*. Watching four real models made that distinction necessary.
+	entries := allEntries(t, svc, rm.ID)
+	var spoken []chat.Message
+	for _, m := range entries {
+		if m.Kind == chat.KindChat || m.Kind == chat.KindAction {
+			spoken = append(spoken, m)
+		}
+	}
+	for i := 1; i < len(spoken); i++ {
+		this, prev := spoken[i], spoken[i-1]
+		if this.AgentID == "" || this.AgentID != prev.AgentID {
+			continue
+		}
+		if this.Kind == chat.KindAction {
+			continue // the gesture belonging to the turn before it
+		}
+		t.Errorf("agent %s took two turns in a row at position %d", this.Author, i)
+	}
+
+	// And the agents say they are waiting for a person rather than looking
+	// stuck.
+	var explained int
+	for _, r := range runners {
+		if strings.Contains(r.Status().Waiting, "waiting for a person") {
+			explained++
+		}
+	}
+	if explained == 0 {
+		t.Error("no agent explains why it has gone quiet")
+	}
+
+	// A person speaking starts it again, which is the point of waiting.
+	before := len(texts(t, svc, rm.ID))
+	if _, err := svc.Post(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman},
+		"go on then"); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the agents to resume once a person spoke", func() bool {
+		return len(texts(t, svc, rm.ID)) > before+1
+	})
+}
+
+// A room cannot fill faster than somebody can read it.
+func TestTheRoomRateLimitHoldsWithSeveralAgents(t *testing.T) {
+	svc, rm, ctx := newRoomService(t)
+	_, llm := newFakeLLM(t, nil, reply{text: "more."})
+
+	floor := Floor{Stagger: 0, RatePerMinute: 4, LoopLimit: 0}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var runners []*Runner
+	for i, name := range []string{"ada", "bruno", "cleo"} {
+		cfg := testAgent(rm, func(a *chat.Agent) {
+			a.ID = fmt.Sprintf("agent%d", i+1)
+			a.Name = name
+			a.Params.Greet = false
+			a.Params.CooldownSeconds = 0
+		})
+		r := NewRunner(svc, llm, make(chan struct{}, 1), cfg, floor, false, quietLog())
+		r.Start(runCtx)
+		runners = append(runners, r)
+		waitForAgent(t, svc, rm.ID, name)
+	}
+	defer func() {
+		cancel()
+		for _, r := range runners {
+			r.Stop()
+		}
+	}()
+
+	if _, err := svc.Post(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman},
+		"everyone talk at once"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Within a minute the agents cannot exceed their allowance however eager
+	// they are, so this settles well below a runaway.
+	eventually(t, "the rate limit to bite", func() bool {
+		n := 0
+		for _, m := range allEntries(t, svc, rm.ID) {
+			if m.AgentID != "" {
+				n++
+			}
+		}
+		return n >= floor.RatePerMinute
+	})
+	time.Sleep(700 * time.Millisecond)
+
+	agentMsgs := 0
+	for _, m := range allEntries(t, svc, rm.ID) {
+		if m.AgentID != "" {
+			agentMsgs++
+		}
+	}
+	// Some slack for turns already generating when the limit was reached.
+	if agentMsgs > floor.RatePerMinute+len(runners) {
+		t.Errorf("%d agent messages against a limit of %d a minute",
+			agentMsgs, floor.RatePerMinute)
+	}
+}
+
+// An assertive agent must not be the one thing able to talk all night.
+func TestAnAssertiveAgentRespectsTheLoopLimit(t *testing.T) {
+	svc, rm, ctx := newRoomService(t)
+	_, llm := newFakeLLM(t, nil, reply{text: "and another thing."})
+
+	floor := Floor{Stagger: 0, RatePerMinute: 0, LoopLimit: 4}
+	cfg := testAgent(rm, func(a *chat.Agent) {
+		a.Mode = chat.ModeAssertive
+		a.Params.Greet = false
+		a.Params.SilenceSeconds = 1
+		a.Params.MaxFollowups = 100 // its own budget is not what should stop it
+		a.Params.CooldownSeconds = 0
+	})
+	runCtx, cancel := context.WithCancel(ctx)
+	r := NewRunner(svc, llm, make(chan struct{}, 1), cfg, floor, false, quietLog())
+	r.Start(runCtx)
+	t.Cleanup(func() { cancel(); r.Stop() })
+	waitForAgent(t, svc, rm.ID, "marina")
+
+	// Somebody else present, so the agent is willing to follow up.
+	if err := svc.Join(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}); err != nil {
+		t.Fatal(err)
+	}
+
+	eventually(t, "the agent to reach the loop limit on its own", func() bool {
+		return floor.Quieted(allEntries(t, svc, rm.ID))
+	})
+	settled := len(texts(t, svc, rm.ID))
+	time.Sleep(2500 * time.Millisecond) // well past its silence window
+	if after := len(texts(t, svc, rm.ID)); after != settled {
+		t.Errorf("an assertive agent kept going past the loop limit: %d then %d",
+			settled, after)
+	}
+	if !strings.Contains(r.Status().Waiting, "person") {
+		t.Errorf("status does not explain the silence: %q", r.Status().Waiting)
+	}
+}
+
+// A small model mangles the pass token often enough to matter: seen in a real
+// four-agent room, a model answered "PASSEn" and its refusal to speak was
+// posted as a message — the one outcome it was trying to avoid.
+func TestAFumbledPassTokenIsStillAPass(t *testing.T) {
+	for _, raw := range []string{"PASSEn", "passen", "PASS.", "**PASSx**", "PASSING"} {
+		if _, pass := CleanReply(raw, "marina"); !pass {
+			t.Errorf("CleanReply(%q) posted a mangled pass token as a message", raw)
+		}
+	}
+	// Narrow on purpose: more than one word is somebody talking.
+	for _, raw := range []string{"PASS the salt", "pass it on", "passing the question to @bob"} {
+		got, pass := CleanReply(raw, "marina")
+		if pass {
+			t.Errorf("CleanReply(%q) swallowed a real message as a pass", raw)
+		}
+		if got != raw {
+			t.Errorf("CleanReply(%q) = %q", raw, got)
+		}
 	}
 }

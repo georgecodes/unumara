@@ -163,6 +163,21 @@ func (l *Link) session(ctx context.Context) error {
 			"addr", l.addr, "node", hello.Node.Name)
 	}
 
+	// Subscribe before catching up, not inside push below.
+	//
+	// Catch-up is watermark-driven and covers everything the peer is missing
+	// *as of now*; the subscription covers everything after. Starting the
+	// subscription afterwards leaves a window in between where a message
+	// published here is in neither — it is too new for the batch the peer
+	// just received and too old for a subscriber that did not exist yet. The
+	// peer would then only learn of it if it dials us itself, or at the next
+	// session, which the reconnect backoff can put half a minute away.
+	//
+	// The same reasoning governs the browser's event stream, where the
+	// subscription likewise opens before the backfill is read.
+	outgoing := l.mgr.svc.SubscribeBuffered("", peerSubBuffer)
+	defer outgoing.Close()
+
 	if err := l.catchUp(ctx, peerID); err != nil {
 		return fmt.Errorf("catch up: %w", err)
 	}
@@ -189,7 +204,7 @@ func (l *Link) session(ctx context.Context) error {
 	go func() {
 		defer wg.Done()
 		defer cancel()
-		errs <- l.push(sessionCtx, peerID)
+		errs <- l.push(sessionCtx, outgoing, peerID)
 	}()
 	wg.Wait()
 
@@ -340,11 +355,10 @@ func (l *Link) pull(ctx context.Context, peerID string) error {
 	return errors.New("peer closed the event stream")
 }
 
-// push sends this node's changes to the peer as they happen.
-func (l *Link) push(ctx context.Context, peerID string) error {
-	sub := l.mgr.svc.SubscribeBuffered("", peerSubBuffer)
-	defer sub.Close()
-
+// push sends this node's changes to the peer as they happen. The subscription
+// is created by the caller, before catch-up, so that nothing published in
+// between falls into a gap; see session.
+func (l *Link) push(ctx context.Context, sub *room.Subscriber, peerID string) error {
 	for {
 		batch, ok := l.collect(ctx, sub, peerID)
 		if !ok {
