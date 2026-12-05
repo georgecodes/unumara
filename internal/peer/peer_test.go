@@ -1902,6 +1902,19 @@ func TestModelWritesProxyToTheNodeWithTheModel(t *testing.T) {
 
 	studio.start(ctx, barn)
 	barn.start(ctx, studio)
+	// Wait for studio's own link to barn, not for barn's record to arrive.
+	// The record can come first, from barn's greeting on the link *it* dialled,
+	// while the route a proxied write needs is claimed only when studio's
+	// outbound link finishes its own greeting. Connected is set after that
+	// claim, so it is the readiness that matters here.
+	eventually(t, "studio to link to barn", func() bool {
+		for _, st := range studio.mgr.Status() {
+			if st.Node == barn.nodeID() && st.Connected {
+				return true
+			}
+		}
+		return false
+	})
 	eventually(t, "studio to learn barn's models", func() bool {
 		return len(studio.modelsFor(barn.nodeID())) == 2
 	})
