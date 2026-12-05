@@ -164,6 +164,9 @@
                 <li v-if="room.state !== 'archived'">
                   <button type="button" @click="setState('archived')">Archive</button>
                 </li>
+                <li>
+                  <button type="button" class="danger" @click="deleteRoom">Delete room…</button>
+                </li>
               </ul>
             </div>
           </div>

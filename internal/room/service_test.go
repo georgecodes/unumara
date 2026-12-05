@@ -738,3 +738,229 @@ func TestDraftReachesSubscribersAndIsNotStored(t *testing.T) {
 		}
 	}
 }
+
+// Deleting a room hides it from every read and write path, announces a
+// tombstone, and is idempotent. Deletion goes through DeleteRoom and nowhere
+// else: setting the state by hand is refused, because the deletion has
+// consequences (agents, presence) that only DeleteRoom carries out.
+func TestDeleteRoomTombstonesAndHides(t *testing.T) {
+	s, ctx := newTest(t)
+	r := mustRoom(t, s, ctx, "lounge")
+	if _, err := s.Post(ctx, r.ID, human("alice"), "anyone?"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetRoomMeta(ctx, r.ID, "", "", chat.RoomDeleted); !errors.Is(err, ErrInvalid) {
+		t.Errorf("PATCHing a room to deleted: err = %v, want ErrInvalid", err)
+	}
+
+	all := s.Subscribe("")
+	defer all.Close()
+	if err := s.DeleteRoom(ctx, r.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	events := drain(all)
+	var tomb *chat.Room
+	for _, ev := range events {
+		if ev.Kind == EventRoom && ev.RoomInfo != nil && ev.RoomInfo.ID == r.ID {
+			tomb = ev.RoomInfo
+		}
+	}
+	if tomb == nil || tomb.State != chat.RoomDeleted {
+		t.Fatalf("no tombstone was published; events = %+v", events)
+	}
+	if !r.Updated.Before(tomb.Updated) {
+		t.Error("the tombstone's stamp did not advance, so peers would keep the live room")
+	}
+
+	if _, err := s.Room(ctx, r.ID); !errors.Is(err, ErrRoomDeleted) {
+		t.Errorf("Room: err = %v, want ErrRoomDeleted", err)
+	}
+	if rec, err := s.RoomRecord(ctx, r.ID); err != nil || rec.State != chat.RoomDeleted {
+		t.Errorf("RoomRecord = %+v, %v; want the tombstone", rec, err)
+	}
+	rooms, err := s.Rooms(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rm := range rooms {
+		if rm.ID == r.ID {
+			t.Errorf("Rooms still lists the deleted room: %+v", rm)
+		}
+	}
+	if _, err := s.Post(ctx, r.ID, human("alice"), "hello?"); !errors.Is(err, ErrRoomDeleted) {
+		t.Errorf("Post: err = %v, want ErrRoomDeleted", err)
+	}
+	if err := s.Join(ctx, r.ID, human("bob")); !errors.Is(err, ErrRoomDeleted) {
+		t.Errorf("Join: err = %v, want ErrRoomDeleted", err)
+	}
+	if err := s.Touch(ctx, r.ID, human("bob")); !errors.Is(err, ErrRoomDeleted) {
+		t.Errorf("Touch: err = %v, want ErrRoomDeleted", err)
+	}
+	if _, err := s.Snapshot(ctx, r.ID, hlc.Stamp{}, 10); !errors.Is(err, ErrRoomDeleted) {
+		t.Errorf("Snapshot: err = %v, want ErrRoomDeleted", err)
+	}
+	if _, err := s.SetRoomMeta(ctx, r.ID, "", "", chat.RoomOpen); !errors.Is(err, ErrRoomDeleted) {
+		t.Errorf("reopening a deleted room: err = %v, want ErrRoomDeleted", err)
+	}
+	if _, err := s.CreateAgent(ctx, AgentSpec{Room: r.ID, Name: "marina", Model: "m"}); !errors.Is(err, ErrRoomDeleted) {
+		t.Errorf("creating an agent in a deleted room: err = %v, want ErrRoomDeleted", err)
+	}
+
+	// Twice is a no-op, and says nothing the second time.
+	if err := s.DeleteRoom(ctx, r.ID); err != nil {
+		t.Errorf("second delete: %v", err)
+	}
+	if events := drain(all); len(events) != 0 {
+		t.Errorf("second delete published %d events", len(events))
+	}
+	if err := s.DeleteRoom(ctx, "nope"); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("deleting an unknown room: err = %v, want ErrNotFound", err)
+	}
+}
+
+// The agents this node runs in a deleted room go with it, and so does
+// everyone's presence; an agent saying goodbye afterwards leaves no trace in
+// a log nobody can read.
+func TestDeleteRoomRetiresItsAgentsAndPresence(t *testing.T) {
+	s, ctx := newTest(t)
+	r := mustRoom(t, s, ctx, "lounge")
+	other := mustRoom(t, s, ctx, "study")
+	if err := s.Join(ctx, r.ID, human("alice")); err != nil {
+		t.Fatal(err)
+	}
+	a, err := s.CreateAgent(ctx, AgentSpec{Room: r.ID, Name: "marina", Model: "m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bot := Author{Name: a.Name, Kind: chat.AuthorAgent, AgentID: a.ID}
+	if err := s.Join(ctx, r.ID, bot); err != nil {
+		t.Fatal(err)
+	}
+	elsewhere, err := s.CreateAgent(ctx, AgentSpec{Room: other.ID, Name: "keeper", Model: "m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := s.Messages(ctx, r.ID, hlc.Stamp{}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.DeleteRoom(ctx, r.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Agent(ctx, a.ID); !errors.Is(err, ErrAgentDeleted) {
+		t.Errorf("the room's agent: err = %v, want ErrAgentDeleted", err)
+	}
+	if _, err := s.Agent(ctx, elsewhere.ID); err != nil {
+		t.Errorf("an agent in another room was touched: %v", err)
+	}
+	people, err := s.Participants(ctx, r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(people) != 0 {
+		t.Errorf("participants remain in a deleted room: %+v", people)
+	}
+
+	// The runner stops asynchronously and leaves on its way out.
+	if err := s.Leave(ctx, r.ID, bot); err != nil {
+		t.Errorf("leaving a deleted room: %v", err)
+	}
+	after, err := s.Messages(ctx, r.ID, hlc.Stamp{}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != len(before) {
+		t.Errorf("leaving a deleted room appended to its log: %d entries, was %d", len(after), len(before))
+	}
+}
+
+// A tombstone that arrives from a peer has the same consequences as a local
+// deletion: this node's agents in the room are retired. That is how a room
+// deleted on one machine takes the agents on another with it, without the
+// deleting node writing records it does not own.
+func TestApplyRoomTombstoneRetiresLocalAgents(t *testing.T) {
+	s, ctx := newTest(t)
+	r := mustRoom(t, s, ctx, "lounge")
+	a, err := s.CreateAgent(ctx, AgentSpec{Room: r.ID, Name: "marina", Model: "m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Join(ctx, r.ID, Author{Name: a.Name, Kind: chat.AuthorAgent, AgentID: a.ID}); err != nil {
+		t.Fatal(err)
+	}
+	all := s.Subscribe("")
+	defer all.Close()
+
+	tomb := r
+	tomb.State = chat.RoomDeleted
+	tomb.Updated = hlc.Stamp{Wall: time.Now().Add(time.Second).UnixMilli(), Node: "node2"}
+	changed, err := s.ApplyRoom(ctx, tomb, "node2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !changed {
+		t.Fatal("the tombstone was not applied")
+	}
+	if _, err := s.Room(ctx, r.ID); !errors.Is(err, ErrRoomDeleted) {
+		t.Errorf("Room: err = %v, want ErrRoomDeleted", err)
+	}
+	if _, err := s.Agent(ctx, a.ID); !errors.Is(err, ErrAgentDeleted) {
+		t.Errorf("our agent in the room: err = %v, want ErrAgentDeleted", err)
+	}
+	// The agent's tombstone is our own write, so it must go out to peers:
+	// published with no From, unlike the room record we were handed.
+	var agentEvent, roomEvent bool
+	for _, ev := range drain(all) {
+		switch {
+		case ev.Kind == EventAgent && ev.AgentInfo != nil && ev.AgentInfo.ID == a.ID:
+			agentEvent = ev.AgentInfo.Deleted && ev.From == ""
+		case ev.Kind == EventRoom && ev.RoomInfo != nil && ev.RoomInfo.ID == r.ID:
+			roomEvent = ev.RoomInfo.State == chat.RoomDeleted && ev.From == "node2"
+		}
+	}
+	if !agentEvent {
+		t.Error("the agent's deletion was not published as our own change")
+	}
+	if !roomEvent {
+		t.Error("the room tombstone was not published, attributed to the peer")
+	}
+	people, _ := s.Participants(ctx, r.ID)
+	if len(people) != 0 {
+		t.Errorf("participants remain: %+v", people)
+	}
+
+	// A stale live copy arriving afterwards does not bring the room back.
+	changed, err = s.ApplyRoom(ctx, r, "node3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed {
+		t.Error("an older live record overrode the tombstone")
+	}
+	if _, err := s.Room(ctx, r.ID); !errors.Is(err, ErrRoomDeleted) {
+		t.Errorf("after a stale copy: err = %v, want ErrRoomDeleted", err)
+	}
+}
+
+// Creating a room of a deleted room's name brings the room back: the id is the
+// name, so it can be nothing else. It comes back open and usable.
+func TestRecreatingADeletedRoomRevivesIt(t *testing.T) {
+	s, ctx := newTest(t)
+	r := mustRoom(t, s, ctx, "lounge")
+	if err := s.DeleteRoom(ctx, r.ID); err != nil {
+		t.Fatal(err)
+	}
+	again := mustRoom(t, s, ctx, "lounge")
+	if again.ID != r.ID {
+		t.Fatalf("recreated id %q, want %q", again.ID, r.ID)
+	}
+	got, err := s.Room(ctx, r.ID)
+	if err != nil || got.State != chat.RoomOpen {
+		t.Fatalf("Room = %+v, %v; want it open", got, err)
+	}
+	if _, err := s.Post(ctx, r.ID, human("alice"), "back again"); err != nil {
+		t.Errorf("posting to the revived room: %v", err)
+	}
+}

@@ -172,7 +172,12 @@ createApp({
     // on another, say — so where that happens each is labelled with the node
     // that made it rather than showing two identical entries.
     const roomList = computed(() => {
-      const list = [...rooms.value].sort((a, b) => a.name.localeCompare(b.name));
+      // A deleted room arrives as a record in the 'deleted' state — a
+      // tombstone, kept so that no peer resurrects it — and is not a room to
+      // show.
+      const list = rooms.value
+        .filter((r) => r.state !== 'deleted')
+        .sort((a, b) => a.name.localeCompare(b.name));
       const counts = {};
       for (const r of list) {
         const key = r.name.toLowerCase();
@@ -435,6 +440,10 @@ createApp({
         },
         onRoom(info) {
           if (!info) return;
+          if (info.state === 'deleted') {
+            dropRoom(info.id, 'This room was deleted.');
+            return;
+          }
           if (info.id === roomID.value) room.value = info;
           const i = rooms.value.findIndex((r) => r.id === info.id);
           if (i >= 0) rooms.value[i] = info;
@@ -498,6 +507,44 @@ createApp({
         room.value = await api.patchRoom(roomID.value, { state });
       } catch (err) {
         handle(err);
+      }
+    }
+
+    // dropRoom forgets a room that no longer exists, whether we deleted it or
+    // heard of its deletion, and moves out of it if we were in it.
+    function dropRoom(id, why) {
+      rooms.value = rooms.value.filter((r) => r.id !== id);
+      if (id !== roomID.value) return;
+      if (why) notice.value = why;
+      const next = roomList.value.find((r) => r.id !== id);
+      openRoom(next ? next.id : '');
+    }
+
+    async function deleteRoom() {
+      showRoomMenu.value = false;
+      if (!room.value || !canWrite.value || busy.value) return;
+      const id = roomID.value;
+      const roomName = room.value.name;
+      busy.value = true;
+      try {
+        // The agents go with the room, on every node, so say how many before
+        // asking. The list is read fresh: the panel's copy is only kept
+        // current while it is open.
+        const res = await api.agents();
+        const count = (res.agents || []).filter((a) => a.agent.room === id).length;
+        const agentsNote = count
+          ? ` The ${count === 1 ? 'agent' : `${count} agents`} in it will be deleted too.`
+          : '';
+        const ok = window.confirm(
+          `Delete the room "${roomName}" on every node?${agentsNote} This cannot be undone.`,
+        );
+        if (!ok) return;
+        await api.deleteRoom(id);
+        dropRoom(id, `Deleted "${roomName}".`);
+      } catch (err) {
+        handle(err);
+      } finally {
+        busy.value = false;
       }
     }
 
@@ -837,7 +884,7 @@ createApp({
       node, nodes, links, rooms, roomList, roomID, room,
       participants, status, messages, composing, draft, logEl, draftEl, suggestions, suggestIndex,
       showNewRoom, newRoomName, newRoomTopic, showRoomMenu, canPost,
-      join, observe, stopObserving, leave, openRoom, createRoom, setState, send, reload,
+      join, observe, stopObserving, leave, openRoom, createRoom, setState, deleteRoom, send, reload,
       updateSuggestions, pickSuggestion, onDraftKey, insertMention,
       isMe, mentionsMe, isAgent, nodeName, nodeState, nodeLink,
       segments, formatTime, stampToCursor, loadCluster,

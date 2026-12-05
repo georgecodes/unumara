@@ -153,6 +153,13 @@ store produces a message no subscriber ever hears about.
 - **A room's id is a hash of its name** (`store.RoomID`). Two nodes that each
   seed a `lounge` get one room. Names are otherwise labels: duplicates are
   refused locally, never when a peer sends one.
+- **A deleted room is a tombstone state, and its messages stay.** `deleted` is
+  a `RoomState` rather than a column so an older build still accepts the
+  record. Every node retires its *own* agents in the room when the tombstone
+  reaches it (`ApplyRoom`), which is how a deletion takes remote agents with it
+  without writing another node's records. The log rows are never removed:
+  catch-up walks each origin's stream by watermark and assumes it is gapless,
+  so a hole would be asked for forever. Recreating the name revives the id.
 - **Reading a room registers nothing**, which is what makes an observer
   invisible to agents — they are absent from the participant list and therefore
   from the prompt. `TestAnObserverIsNotInTheSystemPrompt` asserts that against

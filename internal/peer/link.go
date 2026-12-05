@@ -242,7 +242,9 @@ func (l *Link) hello(ctx context.Context) (Hello, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, dialTimeout)
 	defer cancel()
 
-	rooms, err := l.mgr.svc.Rooms(reqCtx)
+	// Tombstones included, or a deleted room comes back from any peer that
+	// still holds it live.
+	rooms, err := l.mgr.svc.Store().RoomsAll(reqCtx)
 	if err != nil {
 		return Hello{}, err
 	}

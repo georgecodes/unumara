@@ -90,7 +90,7 @@ func (s *Service) CreateAgent(ctx context.Context, spec AgentSpec) (chat.Agent, 
 	if err != nil {
 		return chat.Agent{}, err
 	}
-	if _, err := s.store.Room(ctx, spec.Room); err != nil {
+	if _, err := s.liveRoom(ctx, spec.Room); err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			// Name the room. A bare "not found" leaves an operator guessing
 			// whether it was the agent, the room or the node, and on a proxied
@@ -158,7 +158,7 @@ func (s *Service) UpdateAgent(ctx context.Context, id string, spec AgentSpec) (c
 		return chat.Agent{}, fmt.Errorf("%w: delete it and create it on %q instead", ErrInvalid, spec.Home)
 	}
 	if spec.Room != "" && spec.Room != a.Room {
-		if _, err := s.store.Room(ctx, spec.Room); err != nil {
+		if _, err := s.liveRoom(ctx, spec.Room); err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				return chat.Agent{}, fmt.Errorf("%w: this node has no room %q", store.ErrNotFound, spec.Room)
 			}
@@ -215,6 +215,28 @@ func (s *Service) DeleteAgent(ctx context.Context, id string) error {
 	s.publish(Event{Kind: EventAgent, Room: a.Room, AgentInfo: &a})
 	s.publishPresence(ctx, a.Room)
 	return nil
+}
+
+// retireAgentsIn deletes every agent this node runs in a room that has just
+// been deleted, whether the deletion happened here or reached us from a peer.
+// Only our own agents: another node's are its to write, and it does the same
+// when the tombstone reaches it. A failure is logged rather than returned,
+// because the room is gone either way and the next sweep of a tombstoned
+// room's agents is this same call on the next record that arrives.
+func (s *Service) retireAgentsIn(ctx context.Context, roomID string) {
+	agents, err := s.store.AgentsHomedAt(ctx, s.id.NodeID)
+	if err != nil {
+		s.log.Error("listing agents in a deleted room", "room", roomID, "err", err)
+		return
+	}
+	for _, a := range agents {
+		if a.Room != roomID {
+			continue
+		}
+		if err := s.DeleteAgent(ctx, a.ID); err != nil {
+			s.log.Warn("deleting an agent with its room", "agent", a.ID, "name", a.Name, "err", err)
+		}
+	}
 }
 
 // ApplyAgent folds an agent record replicated from a peer into this replica,

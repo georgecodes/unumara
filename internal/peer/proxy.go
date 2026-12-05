@@ -317,7 +317,8 @@ func AgentWriteStatus(err error) int {
 		return http.StatusOK
 	case errors.Is(err, room.ErrNotHome):
 		return http.StatusConflict
-	case errors.Is(err, room.ErrAgentDeleted), errors.Is(err, room.ErrTemplateDeleted):
+	case errors.Is(err, room.ErrAgentDeleted), errors.Is(err, room.ErrTemplateDeleted),
+		errors.Is(err, room.ErrRoomDeleted):
 		return http.StatusGone
 	case errors.Is(err, room.ErrBadName), errors.Is(err, room.ErrInvalid):
 		return http.StatusBadRequest

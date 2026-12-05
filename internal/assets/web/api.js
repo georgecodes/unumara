@@ -85,6 +85,7 @@ export const api = {
   createRoom: (name, topic) => request('POST', '/api/rooms', { name, topic }),
   room: (id, after) => request('GET', `/api/rooms/${encodeURIComponent(id)}${query({ after })}`),
   patchRoom: (id, patch) => request('PATCH', `/api/rooms/${encodeURIComponent(id)}`, patch),
+  deleteRoom: (id) => request('DELETE', `/api/rooms/${encodeURIComponent(id)}`),
 
   messages: (id, after) =>
     request('GET', `/api/rooms/${encodeURIComponent(id)}/messages${query({ after })}`),

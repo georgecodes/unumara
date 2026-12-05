@@ -19,6 +19,9 @@ import (
 // reconcile. A name already in use on this node is refused, which keeps an
 // operator from ending up with two identical entries of their own making; a
 // name a peer happens to be using is not our business and is not checked.
+// A deleted room does not hold its name: deletion is meant to make room for
+// something else, and a tombstone that could never be reused would make the
+// obvious name of the obvious room unusable forever.
 func (s *Store) CreateRoom(ctx context.Context, name, topic, createdBy string, stamp hlc.Stamp) (chat.Room, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -28,7 +31,8 @@ func (s *Store) CreateRoom(ctx context.Context, name, topic, createdBy string, s
 
 	var n int
 	if err := tx.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM rooms WHERE name = ? COLLATE NOCASE`, name).Scan(&n); err != nil {
+		`SELECT COUNT(*) FROM rooms WHERE name = ? COLLATE NOCASE AND state <> ?`,
+		name, string(chat.RoomDeleted)).Scan(&n); err != nil {
 		return chat.Room{}, err
 	}
 	if n > 0 {
@@ -45,14 +49,17 @@ func (s *Store) CreateRoom(ctx context.Context, name, topic, createdBy string, s
 		Updated:   stamp,
 	}
 	// A room of this id may already exist under a different name, if somebody
-	// renamed one and then recreated the original. Settle it the same way
-	// replication would rather than fail.
+	// renamed one and then recreated the original, or as a tombstone, if the
+	// room was deleted and is now wanted again. Settle it the same way
+	// replication would rather than fail: the fresh stamp wins everywhere.
+	// Because the id is the name, a recreated room is the old room reborn,
+	// transcript included — see Service.DeleteRoom for why the log is kept.
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO rooms (room_id, name, topic, state, created_by, created_at, updated)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(room_id) DO UPDATE SET
 			name = excluded.name, topic = excluded.topic, state = excluded.state,
-			updated = excluded.updated`,
+			created_by = excluded.created_by, updated = excluded.updated`,
 		r.ID, r.Name, r.Topic, string(r.State), r.CreatedBy,
 		r.CreatedAt.UnixMilli(), r.Updated.String()); err != nil {
 		return chat.Room{}, err
@@ -106,14 +113,19 @@ func (s *Store) UpsertRoom(ctx context.Context, r chat.Room) (bool, error) {
 	return true, tx.Commit()
 }
 
-// Room returns one room by id.
+// Room returns one room by id, tombstones included: a caller replicating state
+// needs to see a deletion, and a caller resolving an id needs to tell
+// "deleted" from "never existed". room.Service hides tombstones from
+// everything else.
 func (s *Store) Room(ctx context.Context, id string) (chat.Room, error) {
 	return s.room(ctx, `WHERE room_id = ?`, id)
 }
 
-// RoomByName returns one room by name, compared case-insensitively.
+// RoomByName returns one live room by name, compared case-insensitively. A
+// deleted room no longer answers to its name, which is what lets the name be
+// used again.
 func (s *Store) RoomByName(ctx context.Context, name string) (chat.Room, error) {
-	return s.room(ctx, `WHERE name = ? COLLATE NOCASE`, name)
+	return s.room(ctx, `WHERE name = ? COLLATE NOCASE AND state <> '`+string(chat.RoomDeleted)+`'`, name)
 }
 
 func (s *Store) room(ctx context.Context, where string, arg any) (chat.Room, error) {
@@ -133,8 +145,24 @@ func (s *Store) room(ctx context.Context, where string, arg any) (chat.Room, err
 	return rooms[0], nil
 }
 
-// Rooms lists every room this replica holds, newest first.
+// Rooms lists every live room this replica holds, newest first. Tombstones are
+// hidden.
 func (s *Store) Rooms(ctx context.Context) ([]chat.Room, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT room_id, name, topic, state, created_by, created_at, updated FROM rooms
+		WHERE state <> ?
+		ORDER BY created_at DESC, room_id`, string(chat.RoomDeleted))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanRooms(rows)
+}
+
+// RoomsAll lists every room record including tombstones, for replication. A
+// deleted room that was simply left out of a greeting or a catch-up batch
+// would be handed straight back by whichever peer still held it live.
+func (s *Store) RoomsAll(ctx context.Context) ([]chat.Room, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT room_id, name, topic, state, created_by, created_at, updated FROM rooms
 		ORDER BY created_at DESC, room_id`)
@@ -171,8 +199,8 @@ func (s *Store) SetRoomMeta(ctx context.Context, id, name, topic string, state c
 	if name != "" && !strings.EqualFold(name, r.Name) {
 		var n int
 		if err := tx.QueryRowContext(ctx,
-			`SELECT COUNT(*) FROM rooms WHERE name = ? COLLATE NOCASE AND room_id <> ?`,
-			name, id).Scan(&n); err != nil {
+			`SELECT COUNT(*) FROM rooms WHERE name = ? COLLATE NOCASE AND room_id <> ? AND state <> ?`,
+			name, id, string(chat.RoomDeleted)).Scan(&n); err != nil {
 			return chat.Room{}, err
 		}
 		if n > 0 {

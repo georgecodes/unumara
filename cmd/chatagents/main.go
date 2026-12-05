@@ -316,11 +316,16 @@ func nextPort(addr string) (string, error) {
 
 // seedRoom creates the starting room on a fresh replica, so a new node is
 // something you can talk in rather than an empty list.
+//
+// Fresh means no room record at all, tombstones included. A node whose only
+// room was deleted is not fresh, and seeding it again would recreate the room
+// — under the same id, since the id is the name — and replicate the
+// resurrection to every peer on the next restart.
 func seedRoom(ctx context.Context, svc *room.Service, name string) error {
 	if name == "" {
 		return nil
 	}
-	rooms, err := svc.Rooms(ctx)
+	rooms, err := svc.Store().RoomsAll(ctx)
 	if err != nil {
 		return err
 	}

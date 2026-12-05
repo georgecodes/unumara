@@ -339,6 +339,8 @@ paths:
                 $ref: '#/components/schemas/Snapshot'
         '404':
           $ref: '#/components/responses/NotFound'
+        '410':
+          $ref: '#/components/responses/RoomDeleted'
     patch:
       tags: [rooms]
       summary: Rename, re-topic, close, reopen or archive a room
@@ -381,6 +383,30 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+        '410':
+          $ref: '#/components/responses/RoomDeleted'
+    delete:
+      tags: [rooms]
+      summary: Delete a room
+      description: |
+        The room disappears from every node. The agents in it are deleted with
+        it, each by the node that runs it as the deletion reaches that node, so
+        a machine that is offline catches up when it is next seen. The record
+        becomes a tombstone — a room in the `deleted` state — rather than being
+        removed, because a removed row would be handed straight back by the
+        next peer that still held it. Its transcript stays in each replica but
+        is no longer readable; a room created later under the same name has the
+        same id, and so picks that history back up. Deleting a room twice is
+        not an error.
+      responses:
+        '204':
+          description: Deleted, or already deleted.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '410':
+          $ref: '#/components/responses/RoomDeleted'
 
   /api/rooms/{id}/messages:
     parameters:
@@ -414,6 +440,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '404':
           $ref: '#/components/responses/NotFound'
+        '410':
+          $ref: '#/components/responses/RoomDeleted'
     post:
       tags: [messages]
       summary: Post a message
@@ -448,6 +476,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '410':
+          $ref: '#/components/responses/RoomDeleted'
         '409':
           $ref: '#/components/responses/RoomNotOpen'
 
@@ -495,6 +525,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '410':
+          $ref: '#/components/responses/RoomDeleted'
         '409':
           $ref: '#/components/responses/RoomNotOpen'
 
@@ -521,6 +553,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '410':
+          $ref: '#/components/responses/RoomDeleted'
 
   /api/rooms/{id}/leave:
     parameters:
@@ -535,6 +569,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '410':
+          $ref: '#/components/responses/RoomDeleted'
 
   /api/rooms/{id}/events:
     parameters:
@@ -977,6 +1013,15 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/Error'
+    RoomDeleted:
+      description: |
+        The room has been deleted. Unlike a 404 the room is known to have
+        existed: the tombstone is held on every node so that none of them
+        brings the room back.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
     RoomNotOpen:
       description: The room is closed or archived and takes no new messages.
       content:
@@ -1109,10 +1154,13 @@ components:
 
     RoomState:
       type: string
-      enum: [open, closed, archived]
+      enum: [open, closed, archived, deleted]
       description: |
         `open` takes messages. `closed` refuses them but stays readable and can
-        be reopened. `archived` is a finished conversation put aside.
+        be reopened. `archived` is a finished conversation put aside. `deleted`
+        is a tombstone: the room is gone from every list and every read of it
+        answers 410, but the record is kept so that no peer resurrects it. It
+        cannot be set through `PATCH`; use `DELETE`.
 
     Room:
       type: object

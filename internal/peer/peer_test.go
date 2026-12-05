@@ -1944,3 +1944,116 @@ func TestModelWritesProxyToTheNodeWithTheModel(t *testing.T) {
 		return len(studio.nodeFor(barn.nodeID()).Loaded) == 0
 	})
 }
+
+// A room deleted on one node disappears on every other, taking the agents each
+// of them runs in it, and stays gone through a fresh catch-up. The barn is cut
+// off while the deletion happens, so it learns of it the hard way — from the
+// greeting and the sync batch, not the live stream — which is the path that
+// would resurrect the room if tombstones were left out of it.
+func TestRoomDeletionReplicatesAndRetiresRemoteAgents(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	studio, barn := newNode(t, "studio"), newNode(t, "barn")
+	rm, _ := studio.svc.CreateRoom(ctx, "lounge", "")
+	studio.start(ctx, barn)
+	barn.start(ctx, studio)
+	eventually(t, "barn to learn the room", func() bool {
+		_, err := barn.svc.Room(ctx, rm.ID)
+		return err == nil
+	})
+	created, err := barn.svc.CreateAgent(ctx, room.AgentSpec{Room: rm.ID, Name: "marina", Model: "m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "studio to learn of barn's agent", func() bool {
+		_, err := studio.svc.Agent(ctx, created.ID)
+		return err == nil
+	})
+
+	barn.sever()
+	time.Sleep(100 * time.Millisecond)
+	if err := studio.svc.DeleteRoom(ctx, rm.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Studio cannot write barn's agent and does not try: it is still live
+	// from where studio stands until barn retires it.
+	if _, err := studio.svc.Agent(ctx, created.ID); err != nil {
+		t.Fatalf("studio wrote another node's agent: %v", err)
+	}
+	barn.heal()
+
+	eventually(t, "barn to see the room deleted", func() bool {
+		_, err := barn.svc.Room(ctx, rm.ID)
+		return errors.Is(err, room.ErrRoomDeleted)
+	})
+	eventually(t, "barn to retire its agent in the room", func() bool {
+		_, err := barn.svc.Agent(ctx, created.ID)
+		return errors.Is(err, room.ErrAgentDeleted)
+	})
+	eventually(t, "studio to learn the agent is gone", func() bool {
+		_, err := studio.svc.Agent(ctx, created.ID)
+		return errors.Is(err, room.ErrAgentDeleted)
+	})
+
+	// Force a fresh catch-up in both directions and confirm it stays gone.
+	studio.sever()
+	barn.sever()
+	time.Sleep(150 * time.Millisecond)
+	studio.heal()
+	barn.heal()
+	time.Sleep(900 * time.Millisecond)
+
+	for _, n := range []*node{studio, barn} {
+		if _, err := n.svc.Room(ctx, rm.ID); !errors.Is(err, room.ErrRoomDeleted) {
+			t.Errorf("%s resurrected a deleted room: err = %v", n.name, err)
+		}
+		rooms, err := n.svc.Rooms(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range rooms {
+			if r.ID == rm.ID {
+				t.Errorf("%s lists the deleted room: %+v", n.name, r)
+			}
+		}
+		if _, err := n.svc.Agent(ctx, created.ID); !errors.Is(err, room.ErrAgentDeleted) {
+			t.Errorf("%s resurrected the room's agent: err = %v", n.name, err)
+		}
+	}
+}
+
+// Recreating a deleted room on one node brings it back on all of them: the
+// recreation is a newer record for the same id and wins over the tombstone.
+func TestRecreatedRoomReplicatesOverItsTombstone(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	studio, barn := newNode(t, "studio"), newNode(t, "barn")
+	rm, _ := studio.svc.CreateRoom(ctx, "lounge", "")
+	studio.start(ctx, barn)
+	barn.start(ctx, studio)
+	eventually(t, "barn to learn the room", func() bool {
+		_, err := barn.svc.Room(ctx, rm.ID)
+		return err == nil
+	})
+	if err := studio.svc.DeleteRoom(ctx, rm.ID); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "barn to see the room deleted", func() bool {
+		_, err := barn.svc.Room(ctx, rm.ID)
+		return errors.Is(err, room.ErrRoomDeleted)
+	})
+
+	again, err := barn.svc.CreateRoom(ctx, "lounge", "second life")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.ID != rm.ID {
+		t.Fatalf("recreated id %q, want %q", again.ID, rm.ID)
+	}
+	eventually(t, "studio to see the room back", func() bool {
+		got, err := studio.svc.Room(ctx, rm.ID)
+		return err == nil && got.State == chat.RoomOpen && got.Topic == "second life"
+	})
+}
