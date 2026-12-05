@@ -163,20 +163,41 @@ func (l *Link) session(ctx context.Context) error {
 			"addr", l.addr, "node", hello.Node.Name)
 	}
 
-	// Subscribe before catching up, not inside push below.
+	// Subscribe in both directions before catching up, not inside pull and
+	// push below.
 	//
 	// Catch-up is watermark-driven and covers everything the peer is missing
-	// *as of now*; the subscription covers everything after. Starting the
-	// subscription afterwards leaves a window in between where a message
-	// published here is in neither — it is too new for the batch the peer
-	// just received and too old for a subscriber that did not exist yet. The
-	// peer would then only learn of it if it dials us itself, or at the next
-	// session, which the reconnect backoff can put half a minute away.
+	// *as of now*; the subscriptions cover everything after. Starting one
+	// afterwards leaves a window in between where a message is in neither —
+	// too new for the batch that was just built and too old for a subscriber
+	// that did not exist yet — and nothing ever goes back for it: the link is
+	// healthy, so there is no reconnect to redo the catch-up, and the backoff
+	// would put one half a minute away in any case.
+	//
+	// The push side's subscription is ours, so it is simply made first. The
+	// pull side's subscription lives on the peer and is created when it
+	// receives our GET for its event stream, so that request has to be
+	// answered — headers back, which the handler sends only after it has
+	// subscribed — before we ask it for the catch-up batch. Both gaps have
+	// bitten: the first lost messages pushed between peers, the second was
+	// usually masked by the peer dialling back and so only showed as a flaky
+	// test. When only one side can dial, it is the whole story.
 	//
 	// The same reasoning governs the browser's event stream, where the
 	// subscription likewise opens before the backfill is read.
 	outgoing := l.mgr.svc.SubscribeBuffered("", peerSubBuffer)
 	defer outgoing.Close()
+
+	// Pull and push share a context so either failing ends the session and
+	// the next attempt starts again from a fresh greeting and catch-up.
+	sessionCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	incoming, err := l.openStream(sessionCtx)
+	if err != nil {
+		return fmt.Errorf("events: %w", err)
+	}
+	defer incoming.Close()
 
 	if err := l.catchUp(ctx, peerID); err != nil {
 		return fmt.Errorf("catch up: %w", err)
@@ -188,18 +209,13 @@ func (l *Link) session(ctx context.Context) error {
 	l.mu.Unlock()
 	l.mgr.log.Info("peer linked", "addr", l.addr, "node", hello.Node.Name, "id", peerID)
 
-	// Pull and push share a context so either failing ends the session and
-	// the next attempt starts again from a fresh greeting and catch-up.
-	sessionCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
 	errs := make(chan error, 2)
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
 		defer cancel()
-		errs <- l.pull(sessionCtx, peerID)
+		errs <- l.pull(sessionCtx, incoming, peerID)
 	}()
 	go func() {
 		defer wg.Done()
@@ -315,26 +331,42 @@ func (l *Link) catchUp(ctx context.Context, peerID string) error {
 	}
 }
 
-// pull reads the peer's event stream and applies what arrives.
-func (l *Link) pull(ctx context.Context, peerID string) error {
+// openStream opens the peer's event stream and returns its body once the peer
+// has answered, which it does only after subscribing to its own events. From
+// that moment on every change at the peer is on its way to us, whether or not
+// anyone is reading yet.
+//
+// Nothing is read here. The caller catches up first and reads afterwards; what
+// the peer sends in the meantime waits in the peer's subscriber buffer and the
+// connection. A peer busy enough to overflow that buffer cuts the stream off as
+// lagged, which ends the session and starts it again from a fresh catch-up —
+// the same recovery the push side relies on, and watermark-driven, so nothing
+// is missed by it.
+func (l *Link) openStream(ctx context.Context) (io.ReadCloser, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet,
 		l.addr+"/peer/events?node="+l.mgr.svc.Identity().NodeID, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	l.authorise(req)
 	resp, err := l.http.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("peer events: %s", resp.Status)
+		resp.Body.Close()
+		return nil, fmt.Errorf("peer events: %s", resp.Status)
 	}
+	return resp.Body, nil
+}
 
+// pull reads the peer's event stream and applies what arrives. The stream is
+// opened by the caller, before catch-up, so that nothing published at the peer
+// in between falls into a gap; see session.
+func (l *Link) pull(ctx context.Context, stream io.Reader, peerID string) error {
 	// Frames are small; a generous but bounded buffer stops a malformed peer
 	// from growing this without limit.
-	scanner := bufio.NewScanner(resp.Body)
+	scanner := bufio.NewScanner(stream)
 	scanner.Buffer(make([]byte, 0, 64<<10), 4<<20)
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -356,7 +388,7 @@ func (l *Link) pull(ctx context.Context, peerID string) error {
 }
 
 // push sends this node's changes to the peer as they happen. The subscription
-// is created by the caller, before catch-up, so that nothing published in
+// is created by the caller, before catch-up, so that nothing published here in
 // between falls into a gap; see session.
 func (l *Link) push(ctx context.Context, sub *room.Subscriber, peerID string) error {
 	for {

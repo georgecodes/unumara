@@ -319,8 +319,13 @@ func (h *Handler) handlePush(w http.ResponseWriter, r *http.Request) {
 // handleEvents streams this node's changes to a peer as they happen.
 //
 // Unlike the browser stream there is no backfill: a peer catches up through
-// sync, which is watermark-driven and therefore exact, and then listens here
-// for what comes next. Mixing the two would mean sending history twice.
+// sync, which is watermark-driven and therefore exact, and listens here for
+// what comes next. Mixing the two would mean sending history twice. What makes
+// that split safe is the order the peer does things in — it opens this stream
+// *first* and asks for its catch-up batch only once the headers are back — so
+// the subscription below must exist before the response status is written.
+// Subscribing after the flush would reopen the gap the peer is relying on
+// this to close; see Link.session.
 func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 	peer := peerID(r)
 	sub := h.svc.SubscribeBuffered("", peerSubBuffer)
