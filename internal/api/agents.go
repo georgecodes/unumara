@@ -58,7 +58,17 @@ func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if spec.Home != self {
-		agent, err := s.proxy(r, spec.Home, peer.AgentWrite{Op: peer.OpCreate, Spec: spec})
+		// Check the room here, where the operator is, so a mistyped id is a
+		// clear local error rather than a puzzling one from another machine —
+		// and carry the record so the home node need not already know it.
+		rm, err := s.svc.Room(r.Context(), spec.Room)
+		if err != nil {
+			s.failRoom(w, spec.Room, err)
+			return
+		}
+		agent, err := s.proxy(r, spec.Home, peer.AgentWrite{
+			Op: peer.OpCreate, Spec: spec, Room: &rm,
+		})
 		if err != nil {
 			s.failProxy(w, spec.Home, err)
 			return
@@ -90,7 +100,16 @@ func (s *Server) handlePatchAgent(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if existing.Home != s.svc.Identity().NodeID {
-		agent, err := s.proxy(r, existing.Home, peer.AgentWrite{Op: peer.OpUpdate, ID: id, Spec: spec})
+		write := peer.AgentWrite{Op: peer.OpUpdate, ID: id, Spec: spec}
+		if spec.Room != "" && spec.Room != existing.Room {
+			rm, err := s.svc.Room(r.Context(), spec.Room)
+			if err != nil {
+				s.failRoom(w, spec.Room, err)
+				return
+			}
+			write.Room = &rm
+		}
+		agent, err := s.proxy(r, existing.Home, write)
 		if err != nil {
 			s.failProxy(w, existing.Home, err)
 			return
@@ -162,6 +181,16 @@ func (s *Server) failProxy(w http.ResponseWriter, home string, err error) {
 		s.log.Error("forwarding an agent write", "home", home, "err", err)
 		fail(w, http.StatusBadGateway, "could not reach node "+home+": "+err.Error())
 	}
+}
+
+// failRoom answers a request naming a room that does not exist here, saying
+// which room rather than a bare "not found".
+func (s *Server) failRoom(w http.ResponseWriter, id string, err error) {
+	if errors.Is(err, store.ErrNotFound) {
+		fail(w, http.StatusNotFound, "no such room: "+id)
+		return
+	}
+	s.failErr(w, err)
 }
 
 // failAgent maps an agent-write error to a status, using the same mapping the

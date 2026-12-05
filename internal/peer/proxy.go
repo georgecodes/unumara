@@ -37,6 +37,14 @@ type AgentWrite struct {
 	Op   AgentOp        `json:"op"`
 	ID   string         `json:"id,omitempty"`
 	Spec room.AgentSpec `json:"spec"`
+	// Room is the record for Spec.Room, sent along so the home node can
+	// act on a room it has not heard of yet.
+	//
+	// Rooms replicate asynchronously, so creating a room and immediately
+	// putting an agent in it on another machine is a race the operator did
+	// nothing wrong to lose. The node taking the request has the room in
+	// hand; carrying it removes the race rather than reporting it.
+	Room *chat.Room `json:"room,omitempty"`
 }
 
 // agentWriteResult is the home node's answer. The status is carried so the
@@ -135,6 +143,16 @@ func (h *Handler) handleAgentWrite(w http.ResponseWriter, r *http.Request) {
 		agent chat.Agent
 		err   error
 	)
+	// Learn the room before acting on it. Applying it is idempotent and
+	// settles like any replicated copy, so this cannot overwrite anything
+	// newer we already hold.
+	if req.Room != nil {
+		if _, err := h.svc.ApplyRoom(r.Context(), *req.Room, from); err != nil {
+			h.log.Warn("applying the room carried with an agent write",
+				"room", req.Room.ID, "peer", from, "err", err)
+		}
+	}
+
 	switch req.Op {
 	case OpCreate:
 		req.Spec.Home = h.svc.Identity().NodeID

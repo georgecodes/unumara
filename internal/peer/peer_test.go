@@ -1,7 +1,9 @@
 package peer
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +12,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -98,6 +101,35 @@ func (n *node) start(ctx context.Context, peers ...*node) {
 }
 
 func (n *node) nodeID() string { return n.svc.Identity().NodeID }
+
+// agentWrite posts an agent write straight at this node's peer endpoint,
+// bypassing the link layer, so a test can exercise what the home node does
+// with a request without first arranging for replication to have happened.
+func (n *node) agentWrite(t *testing.T, req AgentWrite) agentWriteResult {
+	t.Helper()
+	body, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpReq, err := http.NewRequest(http.MethodPost, n.server.URL+"/peer/agents", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Authorization", "Bearer "+key)
+	httpReq.Header.Set(HeaderNode, "some-other-node")
+
+	resp, err := n.server.Client().Do(httpReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var res agentWriteResult
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+		t.Fatalf("decoding the peer's answer: %v", err)
+	}
+	return res
+}
 
 // modelsFor returns the models this node believes another node has.
 func (n *node) modelsFor(nodeID string) []string {
@@ -1010,5 +1042,92 @@ func TestCollidingRoomNamesStillReplicate(t *testing.T) {
 	})
 	if slices.Contains(studio.texts(original.ID), "in barn's parlour") {
 		t.Error("messages leaked between two rooms sharing a name")
+	}
+}
+
+// Rooms replicate asynchronously, so creating a room and immediately putting
+// an agent in it on another machine is a race the operator did nothing wrong
+// to lose. The room record travels with the write.
+//
+// The two nodes here are deliberately never linked, so replication cannot
+// quietly supply the room and make this pass for the wrong reason.
+func TestAgentCreateCarriesTheRoomToItsHomeNode(t *testing.T) {
+	ctx := context.Background()
+	studio, barn := newNode(t, "studio"), newNode(t, "barn")
+
+	rm, err := studio.svc.CreateRoom(ctx, "brand-new", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := barn.svc.Room(ctx, rm.ID); err == nil {
+		t.Fatal("barn already knows the room; the test would prove nothing")
+	}
+
+	// Without the room, barn cannot act and says so.
+	res := barn.agentWrite(t, AgentWrite{
+		Op:   OpCreate,
+		Spec: room.AgentSpec{Room: rm.ID, Name: "marina", Model: "m"},
+	})
+	if res.Error == "" {
+		t.Fatal("barn created an agent for a room it had never heard of")
+	}
+	if res.Status != 404 || !strings.Contains(res.Error, rm.ID) {
+		t.Errorf("refusal = %d %q; it should be a 404 naming the room", res.Status, res.Error)
+	}
+
+	// Carrying the room is enough.
+	res = barn.agentWrite(t, AgentWrite{
+		Op:   OpCreate,
+		Spec: room.AgentSpec{Room: rm.ID, Name: "marina", Model: "m"},
+		Room: &rm,
+	})
+	if res.Error != "" {
+		t.Fatalf("creating an agent with the room carried: %s", res.Error)
+	}
+	if res.Agent == nil || res.Agent.Room != rm.ID {
+		t.Fatalf("created agent = %+v", res.Agent)
+	}
+	got, err := barn.svc.Room(ctx, rm.ID)
+	if err != nil {
+		t.Fatalf("barn did not learn the carried room: %v", err)
+	}
+	if got.Name != "brand-new" {
+		t.Errorf("carried room = %+v", got)
+	}
+}
+
+// Without the room, the home node must refuse clearly rather than vaguely.
+func TestAgentCreateForAnUnknownRoomSaysWhichRoom(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	studio, barn := newNode(t, "studio"), newNode(t, "barn")
+	studio.start(ctx, barn)
+	barn.start(ctx, studio)
+	eventually(t, "the cluster to form", func() bool {
+		for _, st := range studio.mgr.Status() {
+			if st.Connected {
+				return true
+			}
+		}
+		return false
+	})
+
+	_, err := studio.mgr.WriteAgentAt(ctx, barn.nodeID(), AgentWrite{
+		Op:   OpCreate,
+		Spec: room.AgentSpec{Room: "no-such-room", Name: "marina", Model: "m"},
+	})
+	if err == nil {
+		t.Fatal("an agent was created for a room that does not exist")
+	}
+	var remote *RemoteError
+	if !errors.As(err, &remote) {
+		t.Fatalf("err = %v, want a RemoteError from the home node", err)
+	}
+	if remote.Status != 404 {
+		t.Errorf("status = %d, want 404", remote.Status)
+	}
+	if !strings.Contains(remote.Message, "no-such-room") {
+		t.Errorf("message = %q; it should name the room that was not found", remote.Message)
 	}
 }

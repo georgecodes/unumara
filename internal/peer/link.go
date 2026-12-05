@@ -78,6 +78,11 @@ func (l *Link) setErr(err error) {
 // run keeps the link alive until the context is cancelled.
 func (l *Link) run(ctx context.Context) {
 	backoff := minBackoff
+	// failures counts consecutive failures, so the reason a link is down is
+	// said out loud the first time and then only occasionally. Logging it at
+	// debug left a broken cluster almost silent at the default level, which is
+	// precisely when an operator most needs to be told why.
+	failures := 0
 	for {
 		if ctx.Err() != nil {
 			return
@@ -88,7 +93,18 @@ func (l *Link) run(ctx context.Context) {
 		}
 		if err != nil {
 			l.setErr(err)
-			l.mgr.log.Debug("peer link dropped", "addr", l.addr, "err", err)
+			failures++
+			switch {
+			case failures == 1:
+				l.mgr.log.Warn("peer link down", "addr", l.addr, "err", err)
+			case failures%20 == 0:
+				l.mgr.log.Warn("peer link still down", "addr", l.addr,
+					"attempts", failures, "err", err)
+			default:
+				l.mgr.log.Debug("peer link down", "addr", l.addr, "err", err)
+			}
+		} else {
+			failures = 0
 		}
 
 		// Jitter so that a cluster restarting does not have every node

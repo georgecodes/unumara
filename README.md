@@ -274,6 +274,22 @@ The web client is Vue 3 from a vendored global build with the logic in native
 ES modules. Keeping it build-free is deliberate: a node stays a single file to
 copy onto a machine.
 
+## When something is wrong
+
+A link that cannot be established says why, at `info` level, the first time and
+then periodically:
+
+```
+WARN msg="peer link down" addr=http://barn:8080 err="hello: peer refused the cluster key (403 Forbidden); check -cluster-key matches"
+WARN msg="peer link down" addr=http://barn:8080 err="hello: ... connect: connection refused"
+```
+
+The **Cluster** panel shows the same thing: a dot per node, and the reason
+under any link that is down. An agent's last error is shown in the **Agents**
+panel, so a model that is missing or an Ollama that is not running is visible
+from whichever machine you are sitting at, not only in a log on the machine
+concerned.
+
 ## Where this is going
 
 - [x] **Chat core.** Rooms, messages, actions, notices, presence, mentions,

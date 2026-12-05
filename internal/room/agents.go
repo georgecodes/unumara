@@ -81,6 +81,12 @@ func (s *Service) CreateAgent(ctx context.Context, spec AgentSpec) (chat.Agent, 
 		return chat.Agent{}, fmt.Errorf("%w: it is homed at %q", ErrNotHome, spec.Home)
 	}
 	if _, err := s.store.Room(ctx, spec.Room); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			// Name the room. A bare "not found" leaves an operator guessing
+			// whether it was the agent, the room or the node, and on a proxied
+			// write it was the far node that could not find it.
+			return chat.Agent{}, fmt.Errorf("%w: this node has no room %q", store.ErrNotFound, spec.Room)
+		}
 		return chat.Agent{}, err
 	}
 
@@ -143,6 +149,9 @@ func (s *Service) UpdateAgent(ctx context.Context, id string, spec AgentSpec) (c
 	}
 	if spec.Room != "" && spec.Room != a.Room {
 		if _, err := s.store.Room(ctx, spec.Room); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return chat.Agent{}, fmt.Errorf("%w: this node has no room %q", store.ErrNotFound, spec.Room)
+			}
 			return chat.Agent{}, err
 		}
 	}
