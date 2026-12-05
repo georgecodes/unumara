@@ -787,3 +787,148 @@ func TestRemoveAndPruneParticipants(t *testing.T) {
 		t.Errorf("pruned %d rows, want 1", n)
 	}
 }
+
+// Two nodes each seed a room on first run, so both will hold a "lounge". A
+// unique index on the name made that unreconcilable: neither node could ever
+// accept the other's room, and messages arrived for a room the far end had
+// never heard of. Replication must never be refused over a name.
+func TestReplicatedRoomWithADuplicateNameIsAccepted(t *testing.T) {
+	s, ctx := openTest(t)
+
+	ours, err := s.CreateRoom(ctx, "lounge", "", "n1", stamp("n1", 0, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A peer's room of the same name but a different id — what a pre-existing
+	// replica looks like after both nodes seeded their own.
+	theirs := chat.Room{
+		ID: "a-different-id", Name: "lounge", State: chat.RoomOpen,
+		CreatedBy: "n2", CreatedAt: epoch, Updated: stamp("n2", 10, 0),
+	}
+	isNew, err := s.UpsertRoom(ctx, theirs)
+	if err != nil {
+		t.Fatalf("replicating a peer's same-named room: %v", err)
+	}
+	if !isNew {
+		t.Error("the peer's room was not stored")
+	}
+
+	rooms, err := s.Rooms(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rooms) != 2 {
+		t.Fatalf("holding %d rooms, want both: %+v", len(rooms), rooms)
+	}
+	// And both remain reachable by id, which is what messages reference.
+	for _, id := range []string{ours.ID, theirs.ID} {
+		if _, err := s.Room(ctx, id); err != nil {
+			t.Errorf("room %s is not readable: %v", id, err)
+		}
+	}
+}
+
+// A room's id comes from its name, so two nodes creating "lounge" create one
+// room rather than two that can never be reconciled.
+func TestRoomIDsAreDerivedFromTheName(t *testing.T) {
+	if got, want := RoomID("lounge"), RoomID("LOUNGE"); got != want {
+		t.Errorf("RoomID is case-sensitive: %q vs %q", got, want)
+	}
+	if got, want := RoomID(" lounge "), RoomID("lounge"); got != want {
+		t.Errorf("RoomID is whitespace-sensitive: %q vs %q", got, want)
+	}
+	if RoomID("lounge") == RoomID("lab") {
+		t.Error("different names share an id")
+	}
+	if n := len(RoomID("lounge")); n != 16 {
+		t.Errorf("id length = %d, want 16", n)
+	}
+
+	// Two independent replicas therefore agree, and the second node's seeded
+	// room is the first node's room.
+	a, _ := openTest(t)
+	b, _ := openTest(t)
+	ctx := context.Background()
+	ra, err := a.CreateRoom(ctx, "lounge", "", "n1", stamp("n1", 0, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rb, err := b.CreateRoom(ctx, "lounge", "", "n2", stamp("n2", 0, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ra.ID != rb.ID {
+		t.Errorf("two nodes seeding \"lounge\" made different rooms: %q and %q", ra.ID, rb.ID)
+	}
+
+	// Replicating one into the other is then a settle, not a second room.
+	if _, err := a.UpsertRoom(ctx, rb); err != nil {
+		t.Fatal(err)
+	}
+	rooms, err := a.Rooms(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rooms) != 1 {
+		t.Errorf("holding %d rooms, want one shared lounge: %+v", len(rooms), rooms)
+	}
+}
+
+// Locally, a duplicate name is still refused: an operator should not end up
+// with two identical entries of their own making.
+func TestCreateRoomStillRefusesALocalDuplicate(t *testing.T) {
+	s, ctx := openTest(t)
+	if _, err := s.CreateRoom(ctx, "lounge", "", "n1", stamp("n1", 0, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateRoom(ctx, "LOUNGE", "", "n1", stamp("n1", 1, 0)); !errors.Is(err, ErrRoomExists) {
+		t.Errorf("err = %v, want ErrRoomExists", err)
+	}
+
+	// Renaming onto a name a local room already has is refused too, now that
+	// no index enforces it.
+	lab, err := s.CreateRoom(ctx, "lab", "", "n1", stamp("n1", 2, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetRoomMeta(ctx, lab.ID, "lounge", "", "", stamp("n1", 3, 0)); !errors.Is(err, ErrRoomExists) {
+		t.Errorf("rename onto a taken name: err = %v, want ErrRoomExists", err)
+	}
+	// But renaming to its own name, or changing case, is not a self-clash.
+	if _, err := s.SetRoomMeta(ctx, lab.ID, "lab", "", "", stamp("n1", 4, 0)); err != nil {
+		t.Errorf("renaming a room to its own name: %v", err)
+	}
+	if _, err := s.SetRoomMeta(ctx, lab.ID, "LAB", "", "", stamp("n1", 5, 0)); err != nil {
+		t.Errorf("changing the case of a room's own name: %v", err)
+	}
+}
+
+// When two nodes seed the same room, every field of the record must settle,
+// not just the ones that happen to be edited later. created_by was left out
+// and the two nodes disagreed forever about who made the room.
+func TestUpsertRoomSettlesEveryField(t *testing.T) {
+	s, ctx := openTest(t)
+	ours, err := s.CreateRoom(ctx, "lounge", "ours", "n1", stamp("n1", 0, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	theirs := ours
+	theirs.Name = "renamed"
+	theirs.Topic = "theirs"
+	theirs.State = chat.RoomClosed
+	theirs.CreatedBy = "n2"
+	theirs.Updated = stamp("n2", 100, 0)
+	if changed, err := s.UpsertRoom(ctx, theirs); err != nil || !changed {
+		t.Fatalf("changed=%v err=%v", changed, err)
+	}
+
+	got, err := s.Room(ctx, ours.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Name != "renamed" || got.Topic != "theirs" ||
+		got.State != chat.RoomClosed || got.CreatedBy != "n2" {
+		t.Errorf("settled record = %+v, want every field from the newer copy", got)
+	}
+}

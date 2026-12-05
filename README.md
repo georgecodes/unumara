@@ -188,6 +188,20 @@ can each have an `alice`. Where that happens the room shows them as
 spellings resolve in a mention, so you can address one specific alice. A bare
 `@alice` when two exist addresses both — qualify it if you mean one.
 
+### Rooms
+
+A room's id is derived from its name, so two nodes that independently create a
+room of the same name create **one** room and their histories merge. That
+matters most for the room every node seeds on first run: without it, two
+machines started independently each get their own `lounge`, and an operator
+sees two identical entries neither of which holds the other's messages.
+
+Names are a human label, not an identity. A duplicate name is refused when you
+create a room, so you cannot end up with two of your own — but a name a peer
+happens to be using is never checked, because replication must not be refusable
+over a label. Where two rooms do end up sharing a name, the client shows which
+node made each.
+
 ### Rooms end reversibly
 
 A room is `open`, `closed` or `archived`. Closing refuses new messages but

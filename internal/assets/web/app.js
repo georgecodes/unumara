@@ -95,9 +95,22 @@ createApp({
     };
 
     const canPost = computed(() => joined.value && room.value && room.value.state === 'open');
-    const roomList = computed(() =>
-      [...rooms.value].sort((a, b) => a.name.localeCompare(b.name)),
-    );
+    // Two rooms can share a name — a room renamed on one node and recreated
+    // on another, say — so where that happens each is labelled with the node
+    // that made it rather than showing two identical entries.
+    const roomList = computed(() => {
+      const list = [...rooms.value].sort((a, b) => a.name.localeCompare(b.name));
+      const counts = {};
+      for (const r of list) {
+        const key = r.name.toLowerCase();
+        counts[key] = (counts[key] || 0) + 1;
+      }
+      return list.map((r) => ({
+        ...r,
+        ambiguous: counts[r.name.toLowerCase()] > 1,
+        madeBy: nodeName(r.created_by),
+      }));
+    });
 
     // --- errors -------------------------------------------------------------
 

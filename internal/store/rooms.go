@@ -12,16 +12,31 @@ import (
 	"chatagents/internal/hlc"
 )
 
-// CreateRoom makes a room on this node and returns it. Room names are unique
-// across the cluster by convention and by this node's index; two nodes creating
-// the same name simultaneously is settled by UpsertRoom when they meet.
+// CreateRoom makes a room on this node and returns it.
+//
+// The id is derived from the name, so two nodes that independently create a
+// room of the same name create one room rather than two that can never
+// reconcile. A name already in use on this node is refused, which keeps an
+// operator from ending up with two identical entries of their own making; a
+// name a peer happens to be using is not our business and is not checked.
 func (s *Store) CreateRoom(ctx context.Context, name, topic, createdBy string, stamp hlc.Stamp) (chat.Room, error) {
-	id, err := newID()
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return chat.Room{}, err
 	}
+	defer tx.Rollback()
+
+	var n int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM rooms WHERE name = ? COLLATE NOCASE`, name).Scan(&n); err != nil {
+		return chat.Room{}, err
+	}
+	if n > 0 {
+		return chat.Room{}, ErrRoomExists
+	}
+
 	r := chat.Room{
-		ID:        id,
+		ID:        RoomID(name),
 		Name:      name,
 		Topic:     topic,
 		State:     chat.RoomOpen,
@@ -29,17 +44,20 @@ func (s *Store) CreateRoom(ctx context.Context, name, topic, createdBy string, s
 		CreatedAt: stamp.Time(),
 		Updated:   stamp,
 	}
-	_, err = s.db.ExecContext(ctx, `
+	// A room of this id may already exist under a different name, if somebody
+	// renamed one and then recreated the original. Settle it the same way
+	// replication would rather than fail.
+	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO rooms (room_id, name, topic, state, created_by, created_at, updated)
-		VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		r.ID, r.Name, r.Topic, string(r.State), r.CreatedBy, r.CreatedAt.UnixMilli(), r.Updated.String())
-	if err != nil {
-		if isUniqueViolation(err) {
-			return chat.Room{}, ErrRoomExists
-		}
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(room_id) DO UPDATE SET
+			name = excluded.name, topic = excluded.topic, state = excluded.state,
+			updated = excluded.updated`,
+		r.ID, r.Name, r.Topic, string(r.State), r.CreatedBy,
+		r.CreatedAt.UnixMilli(), r.Updated.String()); err != nil {
 		return chat.Room{}, err
 	}
-	return r, nil
+	return r, tx.Commit()
 }
 
 // UpsertRoom applies a room record replicated from another node. Room metadata
@@ -80,8 +98,9 @@ func (s *Store) UpsertRoom(ctx context.Context, r chat.Room) (bool, error) {
 		return false, tx.Commit()
 	}
 	if _, err := tx.ExecContext(ctx, `
-		UPDATE rooms SET name = ?, topic = ?, state = ?, updated = ? WHERE room_id = ?`,
-		r.Name, r.Topic, string(r.State), r.Updated.String(), r.ID); err != nil {
+		UPDATE rooms SET name = ?, topic = ?, state = ?, created_by = ?, updated = ?
+		WHERE room_id = ?`,
+		r.Name, r.Topic, string(r.State), r.CreatedBy, r.Updated.String(), r.ID); err != nil {
 		return false, err
 	}
 	return true, tx.Commit()
@@ -149,6 +168,17 @@ func (s *Store) SetRoomMeta(ctx context.Context, id, name, topic string, state c
 		return chat.Room{}, ErrNotFound
 	}
 	r := found[0]
+	if name != "" && !strings.EqualFold(name, r.Name) {
+		var n int
+		if err := tx.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM rooms WHERE name = ? COLLATE NOCASE AND room_id <> ?`,
+			name, id).Scan(&n); err != nil {
+			return chat.Room{}, err
+		}
+		if n > 0 {
+			return chat.Room{}, ErrRoomExists
+		}
+	}
 	if name != "" {
 		r.Name = name
 	}
@@ -163,9 +193,6 @@ func (s *Store) SetRoomMeta(ctx context.Context, id, name, topic string, state c
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE rooms SET name = ?, topic = ?, state = ?, updated = ? WHERE room_id = ?`,
 		r.Name, r.Topic, string(r.State), r.Updated.String(), r.ID); err != nil {
-		if isUniqueViolation(err) {
-			return chat.Room{}, ErrRoomExists
-		}
 		return chat.Room{}, err
 	}
 	return r, tx.Commit()

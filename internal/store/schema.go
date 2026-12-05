@@ -136,4 +136,20 @@ CREATE TABLE agents (
 CREATE INDEX agents_by_home ON agents (home_node);
 CREATE INDEX agents_by_room ON agents (room_id);
 `,
+	// 4 — room names are a label, not an identity
+	//
+	// A unique index on the name made replication impossible whenever two
+	// nodes happened to hold a room of the same name: every node seeds a
+	// "lounge" on first run, so two nodes started independently could never
+	// exchange rooms at all, and their messages arrived for a room the other
+	// end had never heard of.
+	//
+	// Names are a human label, exactly like a participant's. Uniqueness is now
+	// enforced per node when somebody creates a room — so nobody ends up with
+	// two identically named rooms of their own — and never against what a peer
+	// sends, which must always be accepted.
+	`
+DROP INDEX rooms_by_name;
+CREATE INDEX rooms_by_name ON rooms (name COLLATE NOCASE);
+`,
 }

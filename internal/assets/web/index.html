@@ -58,6 +58,7 @@
               <button type="button" class="room-link" :class="{ active: r.id === roomID }"
                       @click="openRoom(r.id)">
                 <span class="room-name">{{ r.name }}</span>
+                <span v-if="r.ambiguous" class="muted small" :title="'Created on node ' + r.madeBy">{{ r.madeBy }}</span>
                 <span v-if="r.state !== 'open'" class="pill">{{ r.state }}</span>
               </button>
             </li>

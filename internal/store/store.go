@@ -10,10 +10,12 @@ package store
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"chatagents/internal/chat"
@@ -159,6 +161,23 @@ func newID() (string, error) {
 
 // NewAgentID returns an id for a new agent.
 func NewAgentID() (string, error) { return newID() }
+
+// RoomID derives a room's id from its name, so two nodes that independently
+// create a room of the same name create the *same* room and their histories
+// merge.
+//
+// This matters most for the room every node seeds on first run: without it,
+// two machines started independently each get their own "lounge" and an
+// operator sees two identical entries, neither containing the other's
+// messages. With it, they are one room and nothing has to be reconciled.
+//
+// A renamed room keeps its original id, so a name and an id can drift apart.
+// That is why nothing depends on this holding — it removes the common
+// collision rather than making collisions impossible.
+func RoomID(name string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(name))))
+	return hex.EncodeToString(sum[:8])
+}
 
 // NewToken returns an opaque session token.
 func NewToken() (string, error) {

@@ -902,3 +902,113 @@ func TestProxiedWriteFailsWhenHomeIsUnreachable(t *testing.T) {
 		t.Error("the failed write was applied anyway")
 	}
 }
+
+// The case that broke a real two-machine run: both nodes start with defaults,
+// so both seed a room called "lounge" before they have ever met.
+//
+// A unique index on the room name made this unrecoverable — neither node would
+// accept the other's room, so messages arrived for a room the far end had never
+// heard of and were invisible. Room ids now come from the name, so the two
+// seeded rooms are one room.
+func TestBothNodesSeedingTheSameRoomNameConverges(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	studio, barn := newNode(t, "studio"), newNode(t, "barn")
+
+	// Each seeds its own, independently, exactly as a fresh node does.
+	a, err := studio.svc.CreateRoom(ctx, "lounge", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := barn.svc.CreateRoom(ctx, "lounge", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.ID != b.ID {
+		t.Fatalf("two nodes seeding \"lounge\" made different rooms: %q and %q", a.ID, b.ID)
+	}
+
+	studio.start(ctx, barn)
+	barn.start(ctx, studio)
+	eventually(t, "the cluster to form", func() bool {
+		for _, st := range studio.mgr.Status() {
+			if st.Connected {
+				return true
+			}
+		}
+		return false
+	})
+
+	// Neither node should be logging a refusal, and each should hold exactly
+	// one lounge.
+	for _, n := range []*node{studio, barn} {
+		rooms, err := n.svc.Rooms(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rooms) != 1 || rooms[0].Name != "lounge" {
+			t.Errorf("%s holds %d rooms, want one lounge: %+v", n.name, len(rooms), rooms)
+		}
+	}
+
+	// And a message posted on one is visible on the other, which was the
+	// symptom: the message replicated but had no room to belong to.
+	studio.post(a.ID, "george", "can you hear me?")
+	eventually(t, "barn to see the message", func() bool {
+		return slices.Contains(barn.texts(a.ID), "can you hear me?")
+	})
+	barn.post(a.ID, "marina", "loud and clear")
+	eventually(t, "studio to see the reply", func() bool {
+		return slices.Contains(studio.texts(a.ID), "loud and clear")
+	})
+}
+
+// Names can still collide — a room renamed on one node and recreated on
+// another. That must degrade to two rooms, not to broken replication.
+func TestCollidingRoomNamesStillReplicate(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	studio, barn := newNode(t, "studio"), newNode(t, "barn")
+	original, err := studio.svc.CreateRoom(ctx, "lounge", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// studio renames its lounge, freeing the name but keeping the id.
+	if _, err := studio.svc.SetRoomMeta(ctx, original.ID, "parlour", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	// studio then creates a fresh "lounge", which takes the derived id that
+	// the renamed room still holds... so it settles onto the same room.
+	// Instead have barn create one, which collides on name across nodes.
+	theirs, err := barn.svc.CreateRoom(ctx, "parlour", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if theirs.ID == original.ID {
+		t.Skip("ids coincided; this test needs a genuine name-only collision")
+	}
+
+	studio.start(ctx, barn)
+	barn.start(ctx, studio)
+
+	// Both rooms must exist on both nodes, with their ids intact.
+	for _, n := range []*node{studio, barn} {
+		eventually(t, n.name+" to hold both rooms", func() bool {
+			_, e1 := n.svc.Room(ctx, original.ID)
+			_, e2 := n.svc.Room(ctx, theirs.ID)
+			return e1 == nil && e2 == nil
+		})
+	}
+	// And messages in each land in the right one.
+	studio.post(original.ID, "george", "in studio's parlour")
+	barn.post(theirs.ID, "marina", "in barn's parlour")
+	eventually(t, "both messages to reach both nodes", func() bool {
+		return slices.Contains(barn.texts(original.ID), "in studio's parlour") &&
+			slices.Contains(studio.texts(theirs.ID), "in barn's parlour")
+	})
+	if slices.Contains(studio.texts(original.ID), "in barn's parlour") {
+		t.Error("messages leaked between two rooms sharing a name")
+	}
+}
