@@ -24,6 +24,7 @@ import (
 	"chatagents/internal/agent"
 	"chatagents/internal/api"
 	"chatagents/internal/assets"
+	"chatagents/internal/chat"
 	"chatagents/internal/ollama"
 	"chatagents/internal/peer"
 	"chatagents/internal/room"
@@ -80,7 +81,21 @@ func run() error {
 	)
 	var peers peerList
 	flag.Var(&peers, "peer", "address of a peer node, e.g. barn:8080 (repeatable, or comma-separated)")
+	version := flag.Bool("version", false, "print the build revision and schema version, then exit")
+	flag.Usage = usage(flag.CommandLine)
 	flag.Parse()
+	// After Parse, deliberately: the command line has to win, and only a
+	// parsed flag set knows what the command line said. See applyEnv.
+	if err := applyEnv(flag.CommandLine, os.LookupEnv); err != nil {
+		return err
+	}
+	if *version {
+		// The revision is what -debug and the peer schema warning compare
+		// between machines; printing it is how an operator checks a machine
+		// before the cluster has to tell them it is out of date.
+		fmt.Printf("chatagents %s schema %d\n", chat.Version(), store.SchemaVersion())
+		return nil
+	}
 
 	level, err := parseLevel(*logLevel)
 	if err != nil {

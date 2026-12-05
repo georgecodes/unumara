@@ -45,6 +45,12 @@ runs them in the clear, which is what the older unsecured tests exercise.
 `-debug-prompts` logs the exact conversation each model is given and its raw
 reply. `-log debug` logs every HTTP request. They are separate on purpose.
 
+Every flag has an environment variable twin, `CHATAGENTS_<NAME>` (`-cluster-key-file`
+is `CHATAGENTS_CLUSTER_KEY_FILE`), applied *after* `flag.Parse` so the command
+line always wins; `cmd/chatagents/config.go` says why that order matters for
+the repeatable `-peer`. Adding a flag adds its variable for free, and the
+`-version` output (revision plus schema) is what to compare between machines.
+
 ### Testing habits that matter here
 
 - **`-race` is not optional.** Two real bugs in this codebase were concurrency

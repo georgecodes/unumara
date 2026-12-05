@@ -71,6 +71,35 @@ be reachable between machines.
 | `-floor-stagger` | `4s` | What each place in a room's speaking order is worth |
 | `-room-rate` | `20` | Most agent messages a room may receive per minute, between all of them; `0` for no limit |
 | `-loop-limit` | `30` | Agent messages in a row, nobody else speaking, before the agents wait for a person; `0` for no limit |
+| `-version` | | Print the build revision and schema version, then exit. Compare it between machines before the cluster has to tell you they differ |
+
+### Configuring from the environment
+
+Every flag can also be set from the environment, as `CHATAGENTS_` followed by
+the flag's name uppercased with `-` replaced by `_`: `-cluster-key-file` is
+`CHATAGENTS_CLUSTER_KEY_FILE`, `-peer` is `CHATAGENTS_PEER` with the peers
+comma-separated. `./chatagents -h` lists them all. A flag on the command line
+wins over the variable, which wins over the default, so a stale variable left
+in a shell cannot change what you asked for explicitly.
+
+This is for running a node as a service, where the settings belong in an env
+file the service manager loads rather than in one long command line inside the
+unit:
+
+```sh
+# /etc/chatagents/chatagents.env
+CHATAGENTS_NAME=barn
+CHATAGENTS_ADDR=0.0.0.0:8080
+CHATAGENTS_ADVERTISE=barn.local:8081
+CHATAGENTS_DB=/var/lib/chatagents/chatagents.db
+CHATAGENTS_PEER=studio.local:8081
+```
+
+Keep the cluster key out of it. The key is the whole of what authenticates a
+peer link, and an env file, like a unit file, is usually world-readable. Pass it
+with `-cluster-key-file` (or `CHATAGENTS_CLUSTER_KEY_FILE`) pointing at a file
+only the service can read — under systemd, a `LoadCredential=` the unit hands
+the process in `$CREDENTIALS_DIRECTORY`.
 
 Tests: `go test ./...`
 
