@@ -125,6 +125,16 @@ func NewWithClock(node string, now func() time.Time) *Clock {
 // Node returns the node id this clock stamps with.
 func (c *Clock) Node() string { return c.node }
 
+// Restore reinstates a stamp previously issued by this node. Unlike Observe,
+// it must survive a local wall-clock rollback beyond the peer drift limit.
+func (c *Clock) Restore(local Stamp) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if local.Node == c.node && c.last.Before(local) {
+		c.last = local
+	}
+}
+
 // Now issues a stamp for a locally originated event. Successive calls are
 // strictly increasing even when the wall clock stands still or goes backwards,
 // so a node's own messages are always totally ordered among themselves.

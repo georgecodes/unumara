@@ -32,7 +32,10 @@ func TestPublishSurvivesSubscriberChurn(t *testing.T) {
 	defer st.Close()
 
 	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
-	svc := New(st, chat.Identity{NodeID: "n1", Name: "studio"}, time.Minute, quiet)
+	svc, err := New(st, chat.Identity{NodeID: "n1", Name: "studio"}, time.Minute, quiet)
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx := context.Background()
 	r, err := svc.CreateRoom(ctx, "lounge", "")
 	if err != nil {

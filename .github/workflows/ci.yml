@@ -52,7 +52,7 @@ jobs:
         run: go test -race -count=1 ./...
 
   web:
-    name: web client syntax
+    name: web client syntax and reactivity
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -62,8 +62,7 @@ jobs:
         with:
           node-version: lts/*
 
-      # There is no build step and no browser in CI. The most that can be
-      # checked is that every ES module parses.
+      # Native ES modules and the bundled Vue runtime need no build step.
       - name: node --check
         run: |
           status=0
@@ -71,3 +70,6 @@ jobs:
             node --check "$f" || status=1
           done
           exit $status
+
+      - name: web client reactivity
+        run: node --test internal/assets/*.test.mjs

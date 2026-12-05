@@ -1,6 +1,7 @@
 package peer
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -15,10 +16,10 @@ import (
 )
 
 const (
-	// maxPeerBody caps a push or sync request body. Catch-up batches are the
-	// largest thing a peer sends and they are bounded by syncLimit.
+	// maxPeerBody caps peer request bodies and decoded responses.
 	maxPeerBody = 8 << 20
-	// syncLimit is the default number of envelopes in one catch-up batch.
+	// syncLimit bounds messages per catch-up batch. Metadata is additional,
+	// so a growing set of rooms or tombstones cannot starve the history.
 	syncLimit = 200
 	// peerHeartbeat keeps an idle link from being mistaken for a dead one.
 	peerHeartbeat = 15 * time.Second
@@ -213,8 +214,13 @@ func (h *Handler) handleSync(w http.ResponseWriter, r *http.Request) {
 // node's own log must be gapless: one number per origin is enough to describe
 // what a peer has, however it arrived.
 func (h *Handler) catchUp(r *http.Request, have map[string]int64, limit int) (SyncResponse, error) {
-	ctx := r.Context()
-	ours, err := h.svc.Store().Streams(ctx)
+	return syncBatch(r.Context(), h.svc, have, limit)
+}
+
+// syncBatch is shared by pull and push catch-up. The wire format stays the
+// same, including for a peer that can accept connections but cannot dial back.
+func syncBatch(ctx context.Context, svc *room.Service, have map[string]int64, limit int) (SyncResponse, error) {
+	ours, err := svc.Store().Streams(ctx)
 	if err != nil {
 		return SyncResponse{}, err
 	}
@@ -222,14 +228,14 @@ func (h *Handler) catchUp(r *http.Request, have map[string]int64, limit int) (Sy
 	res := SyncResponse{Envelopes: []Envelope{}}
 	// Rooms first: a message for a room the caller has never heard of is of
 	// little use to it, and room records are few. Tombstones included.
-	rooms, err := h.svc.Store().RoomsAll(ctx)
+	rooms, err := svc.Store().RoomsAll(ctx)
 	if err != nil {
 		return SyncResponse{}, err
 	}
 	for i := range rooms {
 		res.Envelopes = append(res.Envelopes, Envelope{Kind: KindRoom, Room: &rooms[i]})
 	}
-	nodes, err := h.svc.Store().Nodes(ctx)
+	nodes, err := svc.Store().Nodes(ctx)
 	if err != nil {
 		return SyncResponse{}, err
 	}
@@ -240,14 +246,14 @@ func (h *Handler) catchUp(r *http.Request, have map[string]int64, limit int) (Sy
 	}
 	// Tombstones included: a deleted agent that was simply omitted would be
 	// handed straight back by whichever peer still held the live record.
-	agents, err := h.svc.Store().AgentsAll(ctx)
+	agents, err := svc.Store().AgentsAll(ctx)
 	if err != nil {
 		return SyncResponse{}, err
 	}
 	for i := range agents {
 		res.Envelopes = append(res.Envelopes, Envelope{Kind: KindAgent, Agent: &agents[i]})
 	}
-	templates, err := h.svc.Store().TemplatesAll(ctx)
+	templates, err := svc.Store().TemplatesAll(ctx)
 	if err != nil {
 		return SyncResponse{}, err
 	}
@@ -255,24 +261,28 @@ func (h *Handler) catchUp(r *http.Request, have map[string]int64, limit int) (Sy
 		res.Envelopes = append(res.Envelopes, Envelope{Kind: KindTemplate, Template: &templates[i]})
 	}
 
+	remaining := limit
 	for origin, stream := range ours {
 		from := have[origin]
 		if from >= stream.Contiguous {
 			continue
 		}
-		room := limit - len(res.Envelopes)
-		if room <= 0 {
+		if remaining <= 0 {
 			res.More = true
 			break
 		}
-		msgs, err := h.svc.Store().Range(ctx, origin, from, room)
+		// Only offer the contiguous prefix. Advancing a push watermark past
+		// a local hole would skip it when the missing message finally arrives.
+		count := min(remaining, int(stream.Contiguous-from))
+		msgs, err := svc.Store().Range(ctx, origin, from, count)
 		if err != nil {
 			return SyncResponse{}, err
 		}
 		for i := range msgs {
 			res.Envelopes = append(res.Envelopes, Envelope{Kind: KindMessage, Message: &msgs[i]})
 		}
-		if len(msgs) == room && stream.Contiguous > from+int64(len(msgs)) {
+		remaining -= len(msgs)
+		if stream.Contiguous > from+int64(len(msgs)) {
 			res.More = true
 		}
 	}
@@ -284,17 +294,14 @@ func (h *Handler) catchUp(r *http.Request, have map[string]int64, limit int) (Sy
 			if rm.State.Gone() {
 				continue // nobody is in a deleted room
 			}
-			people, err := h.svc.LocalPresence(ctx, rm.ID)
+			people, err := svc.LocalPresence(ctx, rm.ID)
 			if err != nil {
 				return SyncResponse{}, err
-			}
-			if len(people) == 0 {
-				continue
 			}
 			res.Envelopes = append(res.Envelopes, Envelope{
 				Kind: KindPresence,
 				Presence: &PresenceState{
-					Node: h.svc.Identity().NodeID, Room: rm.ID, Participants: people,
+					Node: svc.Identity().NodeID, Room: rm.ID, Participants: people,
 				},
 			})
 		}
@@ -348,13 +355,26 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 	h.log.Info("peer stream opened", "peer", peer, "from", r.RemoteAddr)
 	defer func() { h.log.Info("peer stream closed", "peer", peer) }()
 
-	ticker := time.NewTicker(peerHeartbeat)
+	ticker := time.NewTicker(presenceInterval(h.svc.TTL()))
 	defer ticker.Stop()
 	for {
 		select {
 		case <-r.Context().Done():
 			return
 		case <-ticker.C:
+			batch, err := presenceEnvelopes(r.Context(), h.svc)
+			if err != nil {
+				return // reconnect and catch up instead of silently expiring peers
+			}
+			for _, env := range batch {
+				body, err := json.Marshal(env)
+				if err != nil {
+					return
+				}
+				if _, err := fmt.Fprintf(w, "event: envelope\ndata: %s\n\n", body); err != nil {
+					return
+				}
+			}
 			if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
 				return
 			}

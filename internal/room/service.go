@@ -69,20 +69,32 @@ type Service struct {
 }
 
 // New returns a service for the given replica and identity. ttl is how long a
-// participant's presence survives without a refresh.
-func New(st *store.Store, id chat.Identity, ttl time.Duration, log *slog.Logger) *Service {
+// participant's presence survives without a refresh. Clock recovery must
+// succeed before any caller can issue a stamp or accept writes.
+func New(st *store.Store, id chat.Identity, ttl time.Duration, log *slog.Logger) (*Service, error) {
 	if log == nil {
 		log = slog.Default()
 	}
+	local, remote, err := st.ClockState(context.Background(), id.NodeID, time.Now().Add(hlc.DefaultMaxDrift).UnixMilli())
+	if err != nil {
+		return nil, fmt.Errorf("restore clock: %w", err)
+	}
+	clock := hlc.New(id.NodeID)
+	clock.Restore(local)
+	if !remote.IsZero() {
+		if _, err := clock.Observe(remote); err != nil {
+			return nil, fmt.Errorf("restore remote clock: %w", err)
+		}
+	}
 	return &Service{
 		store:      st,
-		clock:      hlc.New(id.NodeID),
+		clock:      clock,
 		id:         id,
 		ttl:        ttl,
 		log:        log,
 		subs:       map[int64]*Subscriber{},
 		warnedSkew: map[string]bool{},
-	}
+	}, nil
 }
 
 // Identity returns this node's identity.

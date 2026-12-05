@@ -102,7 +102,10 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("node identity: %w", err)
 	}
-	svc := room.New(st, id, *ttl, log)
+	svc, err := room.New(st, id, *ttl, log)
+	if err != nil {
+		return err
+	}
 
 	key, err := clusterSecret(*clusterKey, *keyFile)
 	if err != nil {

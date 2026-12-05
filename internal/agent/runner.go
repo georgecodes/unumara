@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -169,6 +170,8 @@ func (r *Runner) Stop() {
 func (r *Runner) run(ctx context.Context) {
 	defer close(r.done)
 	defer r.setState(chat.RunStopped, nil)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
 	// A model that does not exist, or an Ollama that is not running, should
 	// show up as the agent's status rather than as silence.
@@ -199,7 +202,18 @@ func (r *Runner) run(ctx context.Context) {
 
 	// The pump keeps state current while the loop may be busy generating.
 	pumped := make(chan struct{}, 1)
-	go r.pump(ctx, sub, pumped)
+	pumpDone := make(chan struct{})
+	go func() {
+		defer close(pumpDone)
+		r.pump(ctx, sub, pumped)
+	}()
+	defer func() {
+		// Stop presence refreshes before leaving, or a final refresh could
+		// put the agent back after its departure.
+		cancel()
+		<-pumpDone
+		r.leave()
+	}()
 
 	if r.cfg.Params.Greet {
 		r.takeTurn(ctx, "You have just joined the room. Say a brief hello in character. "+
@@ -211,7 +225,6 @@ func (r *Runner) run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			r.leave()
 			return
 		case <-sub.Done():
 			// Cut off for lagging, which for an agent means its view of the
@@ -236,12 +249,30 @@ func (r *Runner) run(ctx context.Context) {
 // pump folds room events into the runner's state. It never generates, so the
 // subscription is drained promptly however long a reply takes.
 func (r *Runner) pump(ctx context.Context, sub *room.Subscriber, woke chan<- struct{}) {
+	// Generation and waiting for the GPU can outlast the presence TTL.
+	// Refresh from the pump, which stays active throughout both.
+	ticker := time.NewTicker(max(time.Millisecond, min(30*time.Second, r.svc.TTL()/3)))
+	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-sub.Done():
 			return
+		case <-ticker.C:
+			if err := r.svc.Touch(ctx, r.cfg.Room, room.Author{
+				Name: r.cfg.Name, Kind: chat.AuthorAgent, AgentID: r.cfg.ID,
+			}); err != nil {
+				if ctx.Err() == nil {
+					r.log.Warn("refreshing presence", "err", err)
+				}
+				continue
+			}
+			if people, err := r.svc.Participants(ctx, r.cfg.Room); err == nil {
+				r.mu.Lock()
+				r.here = people
+				r.mu.Unlock()
+			}
 		case ev := <-sub.Events():
 			switch {
 			case ev.Kind == room.EventMessage && ev.Message != nil:
@@ -270,7 +301,13 @@ func (r *Runner) absorb(m chat.Message) {
 		return
 	}
 	r.cursor = m.Arrived
+	previous, hadTrigger := lastSpoken(r.history)
 	r.history = appendBounded(r.history, m, r.cfg.Params.History)
+	if hadTrigger && !previous.Stamp.Before(m.Stamp) {
+		// Late history is context, not a new conversational turn. In
+		// particular it must not restart the floor's delay or followups.
+		return
+	}
 	r.lastActivity = time.Now()
 	if spoken(m) {
 		r.triggerSeen = r.lastActivity
@@ -692,12 +729,17 @@ func (r *Runner) leave() {
 	r.log.Info("agent stopped")
 }
 
-// appendBounded appends m and keeps at most limit entries.
+// appendBounded inserts by transcript stamp and keeps the newest limit entries.
+// Arrival order differs after a netsplit; prompts and floor arbitration must
+// still see the same order as a freshly loaded replica.
 func appendBounded(history []chat.Message, m chat.Message, limit int) []chat.Message {
 	if limit < 1 {
 		limit = 1
 	}
-	history = append(history, m)
+	i, _ := slices.BinarySearchFunc(history, m, func(a, b chat.Message) int {
+		return a.Stamp.Compare(b.Stamp)
+	})
+	history = slices.Insert(history, i, m)
 	if len(history) > limit {
 		history = history[len(history)-limit:]
 	}
