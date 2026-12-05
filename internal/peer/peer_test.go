@@ -89,7 +89,10 @@ func newNodeWith(t *testing.T, name string, auth *Authority) *node {
 		t.Fatal(err)
 	}
 	quiet := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
-	svc := room.New(st, id, time.Minute, quiet)
+	svc, err := room.New(st, id, time.Minute, quiet)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	n := &node{t: t, name: name, svc: svc}
 	n.reachable.Store(true)

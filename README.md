@@ -249,6 +249,13 @@ it holds for each origin, and the peer sends what comes after. Contiguous, not
 highest: if sequence 2 was lost in flight and 3 and 4 arrived, resuming from 4
 would leave that hole in place forever.
 
+Catch-up runs in both directions on each connection, including when only one
+node can dial. The message allowance in a batch is separate from its metadata,
+so accumulated room, agent and template tombstones cannot crowd out history.
+Peer links also refresh local presence periodically, without announcing joins
+or forwarding the refresh around the cluster. Agents refresh their own presence
+while waiting for or generating a reply.
+
 Peer links are authenticated with the shared cluster key, compared in constant
 time, and carried under `/peer/`. A node started without a key runs standalone
 and serves no peer endpoints at all.
@@ -260,6 +267,13 @@ logical counter, and the issuing node's id. Sorting by that triple produces the
 same sequence on every node with no coordination at all, and because each node
 folds a peer's stamp into its own clock on receipt, a reply always sorts after
 the message it answers — however badly the two machines' clocks agree.
+
+On restart the clock is restored from the replica's messages and metadata,
+including tombstones, before accepting writes — unless the node's own newest
+stamp is itself beyond the drift bound, in which case the clock starts from
+real time and says so, rather than carry a wrong clock's future forward for
+years. Agents keep their context in this same stamp order when history arrives
+late.
 
 A node whose clock is wildly ahead is refused rather than believed. Without
 that bound one badly set machine would drag the cluster's ordering into the

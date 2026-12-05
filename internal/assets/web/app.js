@@ -9,7 +9,7 @@ import {
   fillFromTemplate, templateSpecFrom,
 } from './agents.js';
 
-const { createApp, ref, computed, nextTick, onBeforeUnmount } = Vue;
+const { createApp, ref, reactive, computed, nextTick, onBeforeUnmount } = Vue;
 
 // How often to refresh presence. Comfortably inside the server's TTL so an
 // idle tab does not drop out of the room.
@@ -44,7 +44,9 @@ createApp({
     const participants = ref([]);
     const status = ref('offline');
 
-    const log = new MessageLog();
+    // Mutate through the proxy so inserts, scrollback and clears notify Vue
+    // even when the array itself keeps the same identity.
+    const log = reactive(new MessageLog());
     const messages = ref(log.items);
     // Where the event stream should resume from: this node's arrival number,
     // not a message stamp. A message replicated late has an old stamp but a

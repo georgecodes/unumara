@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -60,6 +61,14 @@ type Runner struct {
 	// pendingFromOthers is set when somebody else has spoken since our last
 	// turn. It is what stops an agent talking to itself in an empty room.
 	pendingFromOthers bool
+	// handled is the stamp of the newest thing somebody else said that this
+	// agent has acted on, by answering or by passing. Anything from others
+	// stamped after it is unanswered, however it arrived; anything stamped
+	// before it that arrives now is late history. The agent's own stamps are
+	// never used for this: a message that was being written on another node
+	// while we composed is stamped before our post and arrives after it, and
+	// measuring from our own post would make it look already dealt with.
+	handled hlc.Stamp
 	// triggerSeen is when this node observed the room's latest message. The
 	// floor's delays are measured from it rather than from the message stamp,
 	// so a peer's clock being out does not make this agent either eager or
@@ -169,6 +178,8 @@ func (r *Runner) Stop() {
 func (r *Runner) run(ctx context.Context) {
 	defer close(r.done)
 	defer r.setState(chat.RunStopped, nil)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
 	// A model that does not exist, or an Ollama that is not running, should
 	// show up as the agent's status rather than as silence.
@@ -199,7 +210,18 @@ func (r *Runner) run(ctx context.Context) {
 
 	// The pump keeps state current while the loop may be busy generating.
 	pumped := make(chan struct{}, 1)
-	go r.pump(ctx, sub, pumped)
+	pumpDone := make(chan struct{})
+	go func() {
+		defer close(pumpDone)
+		r.pump(ctx, sub, pumped)
+	}()
+	defer func() {
+		// Stop presence refreshes before leaving, or a final refresh could
+		// put the agent back after its departure.
+		cancel()
+		<-pumpDone
+		r.leave()
+	}()
 
 	if r.cfg.Params.Greet {
 		r.takeTurn(ctx, "You have just joined the room. Say a brief hello in character. "+
@@ -211,7 +233,6 @@ func (r *Runner) run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			r.leave()
 			return
 		case <-sub.Done():
 			// Cut off for lagging, which for an agent means its view of the
@@ -236,12 +257,37 @@ func (r *Runner) run(ctx context.Context) {
 // pump folds room events into the runner's state. It never generates, so the
 // subscription is drained promptly however long a reply takes.
 func (r *Runner) pump(ctx context.Context, sub *room.Subscriber, woke chan<- struct{}) {
+	// Generation and waiting for the GPU can outlast the presence TTL.
+	// Refresh from the pump, which stays active throughout both.
+	ticker := time.NewTicker(max(time.Millisecond, min(30*time.Second, r.svc.TTL()/3)))
+	defer ticker.Stop()
+	// The last refresh failure, so a room that has gone away is reported
+	// once rather than every tick for as long as this runner lives. Touched
+	// only from this goroutine. A refresh also repairs a join that failed,
+	// since it writes the same presence row, which is why it keeps trying.
+	var lastRefreshErr string
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-sub.Done():
 			return
+		case <-ticker.C:
+			if err := r.svc.Touch(ctx, r.cfg.Room, room.Author{
+				Name: r.cfg.Name, Kind: chat.AuthorAgent, AgentID: r.cfg.ID,
+			}); err != nil {
+				if ctx.Err() == nil && err.Error() != lastRefreshErr {
+					lastRefreshErr = err.Error()
+					r.log.Warn("refreshing presence", "err", err)
+				}
+				continue
+			}
+			lastRefreshErr = ""
+			if people, err := r.svc.Participants(ctx, r.cfg.Room); err == nil {
+				r.mu.Lock()
+				r.here = people
+				r.mu.Unlock()
+			}
 		case ev := <-sub.Events():
 			switch {
 			case ev.Kind == room.EventMessage && ev.Message != nil:
@@ -270,16 +316,25 @@ func (r *Runner) absorb(m chat.Message) {
 		return
 	}
 	r.cursor = m.Arrived
+	previous, hadTrigger := lastSpoken(r.history)
 	r.history = appendBounded(r.history, m, r.cfg.Params.History)
-	r.lastActivity = time.Now()
-	if spoken(m) {
-		r.triggerSeen = r.lastActivity
+	if spoken(m) && (!hadTrigger || previous.Stamp.Before(m.Stamp)) {
+		// The room's latest word has changed; the floor's delays run from
+		// when this node saw it. A message slotting in further back does
+		// not move it, or late history would restart every agent's wait.
+		r.triggerSeen = time.Now()
 	}
-
+	if !r.handled.Before(m.Stamp) {
+		// Said before the last thing this agent dealt with, and only now
+		// arriving: context, not a new conversational turn. In particular it
+		// must not restart the followups.
+		return
+	}
+	r.lastActivity = time.Now()
 	if r.isMine(m) {
 		// Our own words, arriving back through the room. Not something to
-		// answer, and not somebody else speaking.
-		r.pendingFromOthers = false
+		// answer, and not somebody else speaking; takeTurn has already
+		// settled what this turn answered.
 		return
 	}
 	if m.Kind == chat.KindNotice {
@@ -288,6 +343,22 @@ func (r *Runner) absorb(m chat.Message) {
 	}
 	r.pendingFromOthers = true
 	r.followups = 0
+}
+
+// settleLocked records that the agent has acted on everything others had said
+// in history, whether it answered or passed, and works out whether anything
+// else has arrived meanwhile that still wants an answer. Called with the lock
+// held.
+func (r *Runner) settleLocked(history []chat.Message) {
+	for i := len(history) - 1; i >= 0; i-- {
+		if m := history[i]; spoken(m) && !r.isMine(m) {
+			if r.handled.Before(m.Stamp) {
+				r.handled = m.Stamp
+			}
+			break
+		}
+	}
+	_, r.pendingFromOthers = lastUnanswered(r.history, r.cfg.ID, r.handled)
 }
 
 func (r *Runner) isMine(m chat.Message) bool {
@@ -320,6 +391,7 @@ func (r *Runner) decide() (nudge string, speak bool) {
 			Present:     r.here,
 			TriggerSeen: r.triggerSeen,
 			Now:         time.Now(),
+			Handled:     r.handled,
 		})
 		if !v.Speak {
 			r.noteWaiting(v.Why)
@@ -406,10 +478,11 @@ func (r *Runner) takeTurn(ctx context.Context, nudge string) {
 	act, text, err := r.think(ctx, Conversation(r.cfg, history, here, r.caps.Tools, nudge))
 
 	// Whether it spoke or passed, this was its turn: the cooldown starts and
-	// the pending flag clears, or a model that keeps passing would be asked
-	// again on every tick.
+	// what it was shown counts as dealt with, or a model that keeps passing
+	// would be asked again on every tick. What arrived while it was thinking
+	// is not settled by this, and stays pending.
 	r.mu.Lock()
-	r.pendingFromOthers = false
+	r.settleLocked(history)
 	r.lastPost = time.Now()
 	r.waiting = ""
 	r.mu.Unlock()
@@ -666,7 +739,7 @@ func (r *Runner) loadHistory(ctx context.Context) error {
 	}
 	// Existing history is context, not a prompt: an agent that answered every
 	// message it found on joining would restart a finished conversation.
-	r.pendingFromOthers = false
+	r.settleLocked(msgs)
 	r.lastActivity = time.Now()
 	r.state = chat.RunIdle
 	return nil
@@ -692,12 +765,17 @@ func (r *Runner) leave() {
 	r.log.Info("agent stopped")
 }
 
-// appendBounded appends m and keeps at most limit entries.
+// appendBounded inserts by transcript stamp and keeps the newest limit entries.
+// Arrival order differs after a netsplit; prompts and floor arbitration must
+// still see the same order as a freshly loaded replica.
 func appendBounded(history []chat.Message, m chat.Message, limit int) []chat.Message {
 	if limit < 1 {
 		limit = 1
 	}
-	history = append(history, m)
+	i, _ := slices.BinarySearchFunc(history, m, func(a, b chat.Message) int {
+		return a.Stamp.Compare(b.Stamp)
+	})
+	history = slices.Insert(history, i, m)
 	if len(history) > limit {
 		history = history[len(history)-limit:]
 	}

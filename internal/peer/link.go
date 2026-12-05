@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand/v2"
 	"net/http"
 	"strings"
@@ -202,6 +203,9 @@ func (l *Link) session(ctx context.Context) error {
 	if err := l.catchUp(ctx, peerID); err != nil {
 		return fmt.Errorf("catch up: %w", err)
 	}
+	if err := l.pushCatchUp(ctx, hello, peerID); err != nil {
+		return fmt.Errorf("push catch up: %w", err)
+	}
 
 	l.mu.Lock()
 	l.connected = true
@@ -261,7 +265,7 @@ func (l *Link) hello(ctx context.Context) (Hello, error) {
 	}
 
 	var theirs Hello
-	certNode, err := l.callWithPeer(reqCtx, "/peer/hello", mine, &theirs)
+	certNode, err := l.callWithPeer(reqCtx, "/peer/hello", mine, &theirs, maxPeerBody)
 	if err != nil {
 		return Hello{}, err
 	}
@@ -305,13 +309,19 @@ func (l *Link) catchUp(ctx context.Context, peerID string) error {
 			cancel()
 			return err
 		}
-		have := make(map[string]int64, len(streams))
+		have := make(map[string]int64, len(streams)+1)
 		for node, st := range streams {
 			have[node] = st.Contiguous
 		}
+		// Never ask for our own stream. We are its sole author and refuse
+		// every entry of it from a peer, so a peer holding more of it than
+		// we do — a replica restored from an old backup, say — would offer
+		// the same refused batch every round and the link would never come
+		// up. An older peer does not know to leave it out, so say so here.
+		have[l.mgr.svc.Identity().NodeID] = math.MaxInt64
 
 		var res SyncResponse
-		err = l.call(reqCtx, "/peer/sync", SyncRequest{Have: have, Limit: syncLimit}, &res)
+		err = l.callUncapped(reqCtx, "/peer/sync", SyncRequest{Have: have, Limit: syncLimit}, &res)
 		cancel()
 		if err != nil {
 			return err
@@ -327,11 +337,63 @@ func (l *Link) catchUp(ctx context.Context, peerID string) error {
 		// A peer that keeps saying "more" while giving us nothing new would
 		// otherwise spin here.
 		if applied == 0 {
-			l.mgr.log.Warn("peer reports more to send but nothing was new; stopping catch-up",
-				"addr", l.addr)
-			return nil
+			return errors.New("peer reports more history but catch-up made no progress")
 		}
 	}
+}
+
+// pushCatchUp sends what the greeting says the peer lacks. A live push alone
+// misses everything written before its subscription, including during a split
+// when this is the only node able to dial. Metadata and tombstones go too.
+func (l *Link) pushCatchUp(ctx context.Context, hello Hello, peerID string) error {
+	have := make(map[string]int64, len(hello.Streams)+1)
+	for origin, st := range hello.Streams {
+		have[origin] = st.Contiguous
+	}
+	// The peer's own stream is not ours to give back; see catchUp.
+	have[peerID] = math.MaxInt64
+	for round := 0; ; round++ {
+		// Metadata has no watermark, so it travels once: with the first
+		// batch. Repeating it every round would push the whole set of
+		// rooms, agents and tombstones once per 200 messages of backlog.
+		res, err := syncBatch(ctx, l.mgr.svc, have, syncLimit, round == 0)
+		if err != nil {
+			return err
+		}
+		if err := l.sendBatch(ctx, res.Envelopes); err != nil {
+			return err
+		}
+		advanced := false
+		for _, env := range res.Envelopes {
+			if env.Message != nil && env.Message.Seq > have[env.Message.Node] {
+				have[env.Message.Node] = env.Message.Seq
+				advanced = true
+			}
+		}
+		if !res.More {
+			return nil
+		}
+		// The mirror of the guard in catchUp: a batch that reports more to
+		// come but moved no watermark would have us re-pushing the same
+		// thing to the peer as fast as it could answer.
+		if !advanced {
+			return errors.New("more history to push but the batch made no progress")
+		}
+	}
+}
+
+func (l *Link) sendBatch(ctx context.Context, batch []Envelope) error {
+	for len(batch) > 0 {
+		n := min(pushBatch, len(batch))
+		reqCtx, cancel := context.WithTimeout(ctx, dialTimeout)
+		err := l.call(reqCtx, "/peer/push", batch[:n], nil)
+		cancel()
+		if err != nil {
+			return err
+		}
+		batch = batch[n:]
+	}
+	return nil
 }
 
 // openStream opens the peer's event stream and returns its body once the peer
@@ -394,8 +456,10 @@ func (l *Link) pull(ctx context.Context, stream io.Reader, peerID string) error 
 // is created by the caller, before catch-up, so that nothing published here in
 // between falls into a gap; see session.
 func (l *Link) push(ctx context.Context, sub *room.Subscriber, peerID string) error {
+	ticker := time.NewTicker(presenceInterval(l.mgr.svc.TTL()))
+	defer ticker.Stop()
 	for {
-		batch, ok := l.collect(ctx, sub, peerID)
+		batch, ok := l.collect(ctx, sub, peerID, ticker.C)
 		if !ok {
 			if sub.Lagged() {
 				// We could not keep up with our own room while pushing;
@@ -408,9 +472,7 @@ func (l *Link) push(ctx context.Context, sub *room.Subscriber, peerID string) er
 		if len(batch) == 0 {
 			continue
 		}
-		reqCtx, cancel := context.WithTimeout(ctx, dialTimeout)
-		err := l.call(reqCtx, "/peer/push", batch, nil)
-		cancel()
+		err := l.sendBatch(ctx, batch)
 		if err != nil {
 			return fmt.Errorf("push: %w", err)
 		}
@@ -420,7 +482,7 @@ func (l *Link) push(ctx context.Context, sub *room.Subscriber, peerID string) er
 // collect waits for one change then gathers any others that follow closely, so
 // a burst travels as a single request. It reports false when the subscription
 // or the context has ended.
-func (l *Link) collect(ctx context.Context, sub *room.Subscriber, peerID string) ([]Envelope, bool) {
+func (l *Link) collect(ctx context.Context, sub *room.Subscriber, peerID string, refresh <-chan time.Time) ([]Envelope, bool) {
 	var batch []Envelope
 	add := func(ev room.Event) {
 		if ev.From == peerID {
@@ -436,6 +498,13 @@ func (l *Link) collect(ctx context.Context, sub *room.Subscriber, peerID string)
 		return nil, false
 	case <-sub.Done():
 		return nil, false
+	case <-refresh:
+		batch, err := presenceEnvelopes(ctx, l.mgr.svc)
+		if err != nil {
+			l.mgr.log.Warn("reading local presence", "err", err)
+			return nil, false
+		}
+		return batch, true
 	case ev := <-sub.Events():
 		add(ev)
 	}
@@ -474,13 +543,26 @@ func (l *Link) applyBatch(ctx context.Context, batch []Envelope, peerID string) 
 
 // call makes one JSON request to the peer.
 func (l *Link) call(ctx context.Context, path string, body, out any) error {
-	_, err := l.callWithPeer(ctx, path, body, out)
+	_, err := l.callWithPeer(ctx, path, body, out, maxPeerBody)
+	return err
+}
+
+// callUncapped is call without the limit on the reply. A sync reply carries
+// every room, node, agent and template record the peer holds, tombstones
+// included, in one piece: that set has no watermark to page it by. Reading it
+// through a cap would truncate a replica with enough deleted records behind it
+// and the link could then never come up at all. The peer has authenticated
+// with the cluster key by this point, so the cap was guarding against a
+// misbehaving member rather than a stranger.
+func (l *Link) callUncapped(ctx context.Context, path string, body, out any) error {
+	_, err := l.callWithPeer(ctx, path, body, out, 0)
 	return err
 }
 
 // callWithPeer is call, additionally reporting the node id the peer's
 // certificate asserted — empty on an unsecured link, where there is none.
-func (l *Link) callWithPeer(ctx context.Context, path string, body, out any) (string, error) {
+// maxReply bounds the reply body; zero reads it whole.
+func (l *Link) callWithPeer(ctx context.Context, path string, body, out any, maxReply int64) (string, error) {
 	raw, err := json.Marshal(body)
 	if err != nil {
 		return "", err
@@ -498,7 +580,11 @@ func (l *Link) callWithPeer(ctx context.Context, path string, body, out any) (st
 	}
 	defer resp.Body.Close()
 	certNode := certifiedNode(resp.TLS)
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxPeerBody))
+	var reply io.Reader = resp.Body
+	if maxReply > 0 {
+		reply = io.LimitReader(resp.Body, maxReply)
+	}
+	data, err := io.ReadAll(reply)
 	if err != nil {
 		return certNode, err
 	}

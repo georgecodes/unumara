@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"chatagents/internal/chat"
+	"chatagents/internal/hlc"
 )
 
 // Floor decides which agent speaks next in a room.
@@ -63,6 +64,11 @@ type Turn struct {
 	// deliberately: see the note on Floor.
 	TriggerSeen time.Time
 	Now         time.Time
+	// Handled is the stamp of the newest thing somebody else said that this
+	// agent has already acted on, by answering or by passing. It is what
+	// tells a message that landed under the agent's own post — stamped
+	// before it, replicated after — from the agent's own last word.
+	Handled hlc.Stamp
 }
 
 // Verdict is what one agent should do now.
@@ -86,7 +92,17 @@ func (f Floor) Next(t Turn) Verdict {
 		return Verdict{Position: -1, Why: "nothing has been said yet"}
 	}
 	if trigger.AgentID != "" && trigger.AgentID == t.SelfID {
-		return Verdict{Position: -1, Why: "mine was the last word"}
+		// Our own post sorts last, but somebody may have spoken while it
+		// was being composed: their message is stamped before ours and
+		// reached this node after it, so by stamp we answered nothing they
+		// said. Treat the newest such message as the trigger, or a person
+		// who addressed the agent a moment before it spoke is never
+		// answered by anyone — every node sees the agent's word as last.
+		missed, ok := lastUnanswered(t.Recent, t.SelfID, t.Handled)
+		if !ok {
+			return Verdict{Position: -1, Why: "mine was the last word"}
+		}
+		trigger = missed
 	}
 
 	// Loop detection first: an exchange with no human left in it should stop
@@ -281,6 +297,24 @@ func lastSpoken(recent []chat.Message) (chat.Message, bool) {
 		if spoken(recent[i]) {
 			return recent[i], true
 		}
+	}
+	return chat.Message{}, false
+}
+
+// lastUnanswered returns the newest message somebody other than self said
+// after handled, which is to say the newest thing self has not yet acted on.
+// recent is in transcript order, so the first such message from the end that
+// is not after handled means there is none.
+func lastUnanswered(recent []chat.Message, self string, handled hlc.Stamp) (chat.Message, bool) {
+	for i := len(recent) - 1; i >= 0; i-- {
+		m := recent[i]
+		if !spoken(m) || (m.AgentID != "" && m.AgentID == self) {
+			continue
+		}
+		if !handled.Before(m.Stamp) {
+			return chat.Message{}, false
+		}
+		return m, true
 	}
 	return chat.Message{}, false
 }

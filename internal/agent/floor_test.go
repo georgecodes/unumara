@@ -64,7 +64,62 @@ func turn(self string, recent []chat.Message, present []chat.Participant, afterT
 	return Turn{
 		SelfID: self, Recent: recent, Present: present,
 		TriggerSeen: seen, Now: seen.Add(afterTrigger),
+		Handled: answeredBy(self, recent),
 	}
+}
+
+// answeredBy assumes an agent had seen everything before each of its own posts,
+// which is what a runner records when nothing arrives out of order.
+func answeredBy(self string, recent []chat.Message) hlc.Stamp {
+	var handled, latest hlc.Stamp
+	for _, m := range recent {
+		switch {
+		case !spoken(m):
+		case m.AgentID == self:
+			handled = latest
+		default:
+			latest = m.Stamp
+		}
+	}
+	return handled
+}
+
+// A person speaks a moment before an agent posts: their message is stamped
+// before the agent's and arrives after it. By stamp the agent had the last
+// word, but it has not acted on what they said, so it is still a trigger — and
+// an agent that has acted on it is not asked again.
+func TestAnAgentAnswersWhatLandedUnderItsOwnPost(t *testing.T) {
+	f := DefaultFloor()
+	log := []chat.Message{
+		said("george", "", 0, "evening all"),
+		said("george", "", 5, "@ada still with us?", "ada"),
+		said("ada", "a1", 6, "evening"), // composed before george's second line was seen
+	}
+	t.Run("unanswered", func(t *testing.T) {
+		tn := turn("a1", log, threeAgents(), 0)
+		tn.Handled = log[0].Stamp
+		v := f.Next(tn)
+		if v.Position != 0 {
+			t.Fatalf("the agent ignored a mention that landed under its own post: %+v", v)
+		}
+		// The usual backoff after an agent's message still applies.
+		tn.Now = tn.Now.Add(time.Minute)
+		if v := f.Next(tn); !v.Speak {
+			t.Fatalf("the addressed agent never got the floor: %+v", v)
+		}
+	})
+	t.Run("answered", func(t *testing.T) {
+		tn := turn("a1", log, threeAgents(), time.Minute)
+		tn.Handled = log[1].Stamp
+		if v := f.Next(tn); v.Speak || v.Why != "mine was the last word" {
+			t.Fatalf("the agent was asked about a message it had already dealt with: %+v", v)
+		}
+	})
+	t.Run("another agent queues behind the reply as usual", func(t *testing.T) {
+		if v := f.Next(turn("a2", log, threeAgents(), 0)); v.Speak {
+			t.Fatalf("an agent answered another agent with no pause at all: %+v", v)
+		}
+	})
 }
 
 // --- mention priority -------------------------------------------------------

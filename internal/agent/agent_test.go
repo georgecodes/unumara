@@ -232,7 +232,10 @@ func newRoomService(t *testing.T) (*room.Service, chat.Room, context.Context) {
 	t.Cleanup(func() { st.Close() })
 
 	quiet := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
-	svc := room.New(st, chat.Identity{NodeID: "node1", Name: "studio"}, time.Minute, quiet)
+	svc, err := room.New(st, chat.Identity{NodeID: "node1", Name: "studio"}, time.Minute, quiet)
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx := context.Background()
 	rm, err := svc.CreateRoom(ctx, "lounge", "")
 	if err != nil {

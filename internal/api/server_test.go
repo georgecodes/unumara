@@ -43,7 +43,10 @@ func newHarnessWith(t *testing.T, configure func(*room.Service, *Options)) *harn
 	t.Cleanup(func() { st.Close() })
 
 	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
-	svc := room.New(st, chat.Identity{NodeID: "node1", Name: "studio"}, time.Minute, quiet)
+	svc, err := room.New(st, chat.Identity{NodeID: "node1", Name: "studio"}, time.Minute, quiet)
+	if err != nil {
+		t.Fatal(err)
+	}
 	opts := Options{Spec: assets.Spec(), Web: assets.Web(), Log: quiet}
 	if configure != nil {
 		configure(svc, &opts)

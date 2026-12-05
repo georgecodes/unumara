@@ -85,11 +85,12 @@ type SyncRequest struct {
 	// Contiguous, not highest: if sequence 2 was lost in flight and 3 and 4
 	// arrived, resuming from 4 would leave the hole in place forever.
 	Have map[string]int64 `json:"have"`
-	// Limit bounds the reply. Zero means the server's default.
+	// Limit bounds messages in the reply; metadata is additional. Zero means
+	// the server's default.
 	Limit int `json:"limit"`
 }
 
-// SyncResponse is a bounded batch of state the requester lacked.
+// SyncResponse is metadata plus a bounded batch of missing messages.
 type SyncResponse struct {
 	Envelopes []Envelope `json:"envelopes"`
 	// More is true when the batch hit its limit, so the requester should ask

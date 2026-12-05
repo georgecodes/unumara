@@ -28,7 +28,11 @@ func newTest(t *testing.T) (*Service, context.Context) {
 
 	id := chat.Identity{NodeID: "node1", Name: "studio"}
 	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
-	return New(st, id, ttl, quiet), context.Background()
+	svc, err := New(st, id, ttl, quiet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return svc, context.Background()
 }
 
 func mustRoom(t *testing.T, s *Service, ctx context.Context, name string) chat.Room {

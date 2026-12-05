@@ -69,20 +69,39 @@ type Service struct {
 }
 
 // New returns a service for the given replica and identity. ttl is how long a
-// participant's presence survives without a refresh.
-func New(st *store.Store, id chat.Identity, ttl time.Duration, log *slog.Logger) *Service {
+// participant's presence survives without a refresh. Clock recovery must
+// succeed before any caller can issue a stamp or accept writes.
+func New(st *store.Store, id chat.Identity, ttl time.Duration, log *slog.Logger) (*Service, error) {
 	if log == nil {
 		log = slog.Default()
 	}
+	local, remote, err := st.ClockState(context.Background(), id.NodeID, time.Now().Add(hlc.DefaultMaxDrift).UnixMilli())
+	if err != nil {
+		return nil, fmt.Errorf("restore clock: %w", err)
+	}
+	clock := hlc.New(id.NodeID)
+	if !clock.Restore(local) && !local.IsZero() {
+		// This node's own past is further ahead than any clock we would
+		// believe. Carrying it on would be worse than the misordering: see
+		// Clock.Restore.
+		log.Warn("not restoring the clock: the newest local stamp is beyond the drift bound; "+
+			"messages posted before this restart will sort after new ones until real time passes them",
+			"stamp", local.String(), "ahead", local.Time().Sub(time.Now()).Round(time.Second))
+	}
+	if !remote.IsZero() {
+		if _, err := clock.Observe(remote); err != nil {
+			return nil, fmt.Errorf("restore remote clock: %w", err)
+		}
+	}
 	return &Service{
 		store:      st,
-		clock:      hlc.New(id.NodeID),
+		clock:      clock,
 		id:         id,
 		ttl:        ttl,
 		log:        log,
 		subs:       map[int64]*Subscriber{},
 		warnedSkew: map[string]bool{},
-	}
+	}, nil
 }
 
 // Identity returns this node's identity.

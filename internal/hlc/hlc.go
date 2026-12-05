@@ -97,6 +97,12 @@ func ParseStamp(s string) (Stamp, error) {
 		return Stamp{}, fmt.Errorf("malformed stamp %q: bad logical: %w", s, err)
 	}
 	if parts[2] == "" {
+		// The zero stamp's own String is "0.0.", and it is written by any
+		// record whose Updated was never set, such as one from an older
+		// build. Reading it back must give the zero stamp, not an error.
+		if wall == 0 && logical == 0 {
+			return Stamp{}, nil
+		}
 		return Stamp{}, fmt.Errorf("malformed stamp %q: empty node", s)
 	}
 	return Stamp{Wall: wall, Logical: uint32(logical), Node: parts[2]}, nil
@@ -124,6 +130,30 @@ func NewWithClock(node string, now func() time.Time) *Clock {
 
 // Node returns the node id this clock stamps with.
 func (c *Clock) Node() string { return c.node }
+
+// Restore reinstates a stamp previously issued by this node, so that a restart
+// does not let the node's new messages sort before its old ones. It reports
+// whether the stamp was adopted.
+//
+// A stamp from this node's own past is trusted further than a peer's, since a
+// local wall-clock rollback is exactly what it protects against — but not
+// without limit. Reinstating a stamp from a wildly wrong clock would make the
+// mistake permanent: every stamp this node issued until real time caught up
+// would inherit the bogus wall time, every peer would refuse it, and nothing
+// the operator did to the machine afterwards would bring the node back. Beyond
+// the drift bound the clock starts from real time and the caller logs it.
+func (c *Clock) Restore(local Stamp) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if local.Node != c.node || !c.last.Before(local) {
+		return false
+	}
+	if local.Wall > c.now().UnixMilli()+c.maxDrift.Milliseconds() {
+		return false
+	}
+	c.last = local
+	return true
+}
 
 // Now issues a stamp for a locally originated event. Successive calls are
 // strictly increasing even when the wall clock stands still or goes backwards,
