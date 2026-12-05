@@ -50,6 +50,12 @@ createApp({
     // not a message stamp. A message replicated late has an old stamp but a
     // fresh arrival, so resuming by stamp would skip it entirely.
     let streamFrom = 0;
+    // Scrollback. A snapshot is the newest page only; oldestCursor is the
+    // stamp of the oldest line held and hasOlder whether the log goes on
+    // before it. Scrolling to the top fetches the page before that cursor.
+    let oldestCursor = '';
+    const hasOlder = ref(false);
+    const loadingOlder = ref(false);
     const draft = ref('');
     // What each agent in the room is composing right now, keyed by agent id.
     // A draft is tentative: it is shown below the log and replaced by the
@@ -354,6 +360,8 @@ createApp({
       roomID.value = id;
       log.clear();
       streamFrom = 0;
+      oldestCursor = '';
+      hasOlder.value = false;
       messages.value = log.items;
       error.value = '';
 
@@ -367,23 +375,80 @@ createApp({
           presenceTimer = setInterval(keepPresence, PRESENCE_MS);
         }
         scrollToBottom();
+        fillViewport();
         if (canWrite.value) focusDraft();
       } catch (err) {
         handle(err);
       }
     }
 
+    // applySnapshot renders a room from cold. The log must be empty when it is
+    // called: the snapshot is the newest page, and its oldest cursor is only
+    // where scrollback starts if nothing older is already held.
     function applySnapshot(snap) {
       room.value = snap.room;
       participants.value = snap.participants || [];
       log.addAll(snap.messages);
       messages.value = log.items;
       streamFrom = snap.arrived || 0;
+      oldestCursor = snap.oldest || '';
+      hasOlder.value = !!snap.more;
       // Keep the room list in step: its state may have changed since we last
       // listed, and the room may be one we had not seen at all.
       const i = rooms.value.findIndex((r) => r.id === snap.room.id);
       if (i >= 0) rooms.value[i] = snap.room;
       else rooms.value.push(snap.room);
+    }
+
+    // --- scrollback -----------------------------------------------------------
+
+    // How close to the top the reader has to get before the page before this
+    // one is fetched. Generous, so it is usually there before they arrive.
+    const SCROLLBACK_PX = 240;
+
+    function onLogScroll() {
+      const el = logEl.value;
+      if (el && el.scrollTop < SCROLLBACK_PX && hasOlder.value) loadOlder();
+    }
+
+    // loadOlder prepends the page before the oldest line held. The log keeps
+    // stamp order on insert, so prepending is just adding; the work is keeping
+    // the line the reader is looking at where it is while content grows above
+    // it, which is done by hand because the browser's own scroll anchoring is
+    // turned off for the log (see style.css) — the two would fight.
+    async function loadOlder() {
+      const id = roomID.value;
+      if (!id || !hasOlder.value || loadingOlder.value) return;
+      loadingOlder.value = true;
+      try {
+        const page = await api.messages(id, { before: oldestCursor });
+        // The reader may have moved rooms while this was in flight; openRoom
+        // has already reset the cursor, so this page belongs to nobody.
+        if (roomID.value !== id) return;
+        oldestCursor = page.oldest || oldestCursor;
+        hasOlder.value = !!page.more;
+        const el = logEl.value;
+        const heightBefore = el ? el.scrollHeight : 0;
+        if (log.addAll(page.messages)) {
+          messages.value = log.items;
+          await nextTick();
+          if (el) el.scrollTop += el.scrollHeight - heightBefore;
+        }
+      } catch (err) {
+        handle(err);
+      } finally {
+        loadingOlder.value = false;
+      }
+      fillViewport();
+    }
+
+    // fillViewport keeps loading while the log is shorter than its box, since a
+    // reader cannot scroll up into what does not yet overflow.
+    function fillViewport() {
+      nextTick(() => {
+        const el = logEl.value;
+        if (el && hasOlder.value && el.scrollHeight <= el.clientHeight) loadOlder();
+      });
     }
 
     // --- drafts ---------------------------------------------------------------
@@ -470,6 +535,8 @@ createApp({
       teardown();
       log.clear();
       streamFrom = 0;
+      oldestCursor = '';
+      hasOlder.value = false;
       try {
         applySnapshot(await api.room(id));
         messages.value = log.items;
@@ -883,6 +950,7 @@ createApp({
       name, joined, observing, inRoom, canWrite, busy, error, notice,
       node, nodes, links, rooms, roomList, roomID, room,
       participants, status, messages, composing, draft, logEl, draftEl, suggestions, suggestIndex,
+      hasOlder, loadingOlder, loadOlder, onLogScroll,
       showNewRoom, newRoomName, newRoomTopic, showRoomMenu, canPost,
       join, observe, stopObserving, leave, openRoom, createRoom, setState, deleteRoom, send, reload,
       updateSuggestions, pickSuggestion, onDraftKey, insertMention,

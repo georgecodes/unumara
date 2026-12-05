@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -294,6 +295,105 @@ func TestMessagesPageInClusterOrder(t *testing.T) {
 		if walked[i] != want[i] {
 			t.Errorf("paged position %d = %q, want %q", i, walked[i], want[i])
 		}
+	}
+}
+
+// MessagesBefore is the same walk in the other direction: from the end with no
+// cursor, then each page strictly before the oldest stamp of the last, every
+// message visited once, each page in transcript order.
+func TestMessagesBeforeWalksBackInStampOrder(t *testing.T) {
+	s, ctx := openTest(t)
+	type spec struct {
+		node    string
+		ms      int64
+		logical uint32
+		seq     int64
+		text    string
+	}
+	specs := []spec{
+		{"n2", 30, 0, 1, "fourth"},
+		{"n1", 10, 0, 1, "first"},
+		{"n1", 20, 1, 2, "third"},
+		{"n2", 20, 0, 2, "second"},
+	}
+	for _, sp := range specs {
+		m := msg(sp.node, sp.ms, sp.logical, "r1", sp.text)
+		m.Seq = sp.seq
+		if _, _, err := s.InsertRemote(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// No cursor: the newest page, in transcript order.
+	got, err := s.MessagesBefore(ctx, "r1", hlc.Stamp{}, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"second", "third", "fourth"}
+	if len(got) != len(want) {
+		t.Fatalf("newest page holds %d messages, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i].Text != want[i] {
+			t.Errorf("position %d = %q, want %q", i, got[i].Text, want[i])
+		}
+	}
+
+	// Before the oldest of that page: what remains, and then nothing.
+	rest, err := s.MessagesBefore(ctx, "r1", got[0].Stamp, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rest) != 1 || rest[0].Text != "first" {
+		t.Fatalf("before %q gave %+v, want just first", got[0].Text, rest)
+	}
+	none, err := s.MessagesBefore(ctx, "r1", rest[0].Stamp, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(none) != 0 {
+		t.Errorf("before the first message gave %d messages, want 0", len(none))
+	}
+
+	// One at a time from the end visits every message once, newest first.
+	var walked []string
+	cursor := hlc.Stamp{}
+	for range 6 {
+		page, err := s.MessagesBefore(ctx, "r1", cursor, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page) == 0 {
+			break
+		}
+		walked = append(walked, page[0].Text)
+		cursor = page[0].Stamp
+	}
+	if want := []string{"fourth", "third", "second", "first"}; !slices.Equal(walked, want) {
+		t.Errorf("walked %v, want %v", walked, want)
+	}
+
+	// The tie-break on node id runs the same way backwards.
+	for _, node := range []string{"nb", "na"} {
+		m := msg(node, 5, 2, "r2", node)
+		m.Seq = 1
+		if _, _, err := s.InsertRemote(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	last, err := s.MessagesBefore(ctx, "r2", hlc.Stamp{}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(last) != 1 || last[0].Node != "nb" {
+		t.Fatalf("newest of a node tie = %+v, want nb", last)
+	}
+	prev, err := s.MessagesBefore(ctx, "r2", last[0].Stamp, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(prev) != 1 || prev[0].Node != "na" {
+		t.Errorf("before nb = %+v, want na", prev)
 	}
 }
 

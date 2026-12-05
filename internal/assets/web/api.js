@@ -87,8 +87,11 @@ export const api = {
   patchRoom: (id, patch) => request('PATCH', `/api/rooms/${encodeURIComponent(id)}`, patch),
   deleteRoom: (id) => request('DELETE', `/api/rooms/${encodeURIComponent(id)}`),
 
-  messages: (id, after) =>
-    request('GET', `/api/rooms/${encodeURIComponent(id)}/messages${query({ after })}`),
+  // A page of the log. `after` reads forward from a cursor, `before` reads
+  // back from one; the room snapshot gives the newest page, so a client only
+  // ever needs `before` to scroll up into history.
+  messages: (id, { after, before } = {}) =>
+    request('GET', `/api/rooms/${encodeURIComponent(id)}/messages${query({ after, before })}`),
   post: (id, text) => request('POST', `/api/rooms/${encodeURIComponent(id)}/messages`, { text }),
   action: (id, text, recipient) =>
     request('POST', `/api/rooms/${encodeURIComponent(id)}/actions`, { text, recipient }),

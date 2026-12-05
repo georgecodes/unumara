@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 
 	"chatagents/internal/chat"
 	"chatagents/internal/hlc"
@@ -210,6 +211,43 @@ func (s *Store) Messages(ctx context.Context, roomID string, after hlc.Stamp, li
 	}
 	defer rows.Close()
 	return scanMessages(rows)
+}
+
+// MessagesBefore returns up to limit messages in a room that sort before the
+// given cursor, the newest of them, in transcript order. Pass the zero stamp to
+// read from the end: that is how a client opens a room, taking the latest page
+// first and walking back with the oldest stamp it holds as the next cursor.
+//
+// It walks messages_in_order backwards, so it costs the same as Messages
+// however long the room is. The rows are returned ascending because every
+// reader of a page sorts by stamp, and handing them one direction keeps the
+// API to a single contract.
+func (s *Store) MessagesBefore(ctx context.Context, roomID string, before hlc.Stamp, limit int) ([]chat.Message, error) {
+	if limit <= 0 || limit > chat.PageSize {
+		limit = chat.PageSize
+	}
+	// With no cursor the predicate falls away; a sentinel "greater than every
+	// stamp" would do the same with a comparison that is easy to get wrong.
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT node_id, seq, room_id, wall, logical, kind, author, author_kind, agent_id, text, mentions, recipient, arrived
+		FROM messages
+		WHERE room_id = ?
+		  AND (? OR wall < ?
+		   OR (wall = ? AND (logical < ?
+		   OR (logical = ? AND node_id < ?))))
+		ORDER BY wall DESC, logical DESC, node_id DESC
+		LIMIT ?`,
+		roomID, before.IsZero(), before.Wall, before.Wall, before.Logical, before.Logical, before.Node, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	msgs, err := scanMessages(rows)
+	if err != nil {
+		return nil, err
+	}
+	slices.Reverse(msgs)
+	return msgs, nil
 }
 
 // Range returns messages from one node's stream between two sequence numbers,
