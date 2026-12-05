@@ -1043,3 +1043,46 @@ func TestClientListenerDoesNotServeThePeerProtocol(t *testing.T) {
 		}
 	}
 }
+
+// An agent is moved between rooms by patching its room, like any other edit.
+func TestAgentCanBeMovedBetweenRooms(t *testing.T) {
+	h := newHarness(t)
+	h.join("george")
+	lounge := h.room("lounge")
+	study := h.room("study")
+
+	var created chat.Agent
+	h.expect(http.MethodPost, "/api/agents", map[string]any{
+		"room": lounge.ID, "name": "marina", "model": "qwen3.5:4b",
+	}, http.StatusCreated, &created)
+
+	var moved chat.Agent
+	h.expect(http.MethodPatch, "/api/agents/"+created.ID,
+		map[string]any{"room": study.ID}, http.StatusOK, &moved)
+	if moved.Room != study.ID {
+		t.Errorf("room = %q, want %q", moved.Room, study.ID)
+	}
+	if moved.Name != "marina" || moved.Model != "qwen3.5:4b" || !moved.Enabled {
+		t.Errorf("moving changed something else: %+v", moved)
+	}
+
+	var list struct {
+		Agents []chat.AgentStatus `json:"agents"`
+	}
+	h.expect(http.MethodGet, "/api/agents", nil, http.StatusOK, &list)
+	if len(list.Agents) != 1 || list.Agents[0].Agent.Room != study.ID {
+		t.Errorf("agents after the move = %+v", list.Agents)
+	}
+
+	// A room that does not exist is a 404 that names it, and the agent stays
+	// put.
+	body := h.expect(http.MethodPatch, "/api/agents/"+created.ID,
+		map[string]any{"room": "no-such-room"}, http.StatusNotFound, nil)
+	if !strings.Contains(string(body), "no-such-room") {
+		t.Errorf("404 body = %s; it should name the room", body)
+	}
+	h.expect(http.MethodGet, "/api/agents", nil, http.StatusOK, &list)
+	if len(list.Agents) != 1 || list.Agents[0].Agent.Room != study.ID {
+		t.Errorf("a refused move changed the agent: %+v", list.Agents)
+	}
+}

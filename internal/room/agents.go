@@ -184,7 +184,7 @@ func (s *Service) UpdateAgent(ctx context.Context, id string, spec AgentSpec) (c
 	if err := s.store.PutAgent(ctx, a); err != nil {
 		return chat.Agent{}, err
 	}
-	s.log.Info("agent changed", "agent", a.ID, "name", a.Name, "model", a.Model, "enabled", a.Enabled)
+	s.log.Info("agent changed", "agent", a.ID, "name", a.Name, "model", a.Model, "room", a.Room, "enabled", a.Enabled)
 	s.publish(Event{Kind: EventAgent, Room: a.Room, AgentInfo: &a})
 	return a, nil
 }

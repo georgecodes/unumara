@@ -537,6 +537,23 @@ createApp({
       const node = modelChoices.value.find((n) => n.id === home);
       return node ? node.models : [];
     });
+    // Rooms an agent may be put in. Archived rooms are left out — an archived
+    // transcript is finished, and an agent parked in one would sit there
+    // doing nothing — except the room the agent is already in, so an edit
+    // that touches nothing else is not refused for want of an option.
+    const agentRoomChoices = computed(() => {
+      const current = agentForm.value && agentForm.value.room;
+      return roomList.value.filter((r) => r.state !== 'archived' || r.id === current);
+    });
+    // Whether the open edit would move the agent, so the form can say what
+    // that means before it happens: the agent leaves one room and joins the
+    // other, and both rooms see it.
+    const agentMoving = computed(() => {
+      const form = agentForm.value;
+      if (!form || !form.id) return false;
+      const live = agents.value.find((a) => a.agent.id === form.id);
+      return !!live && live.agent.room !== form.room;
+    });
 
     async function loadAgents() {
       try {
@@ -737,7 +754,7 @@ createApp({
       updateSuggestions, pickSuggestion, onDraftKey, insertMention,
       isMe, mentionsMe, isAgent, nodeName, nodeState, nodeLink,
       segments, formatTime, stampToCursor, loadCluster,
-      agents, agentsInRoom, showAgents, agentForm, agentError, hostsAgents,
+      agents, agentsInRoom, agentRoomChoices, agentMoving, showAgents, agentForm, agentError, hostsAgents,
       modelChoices, modelsForHome, MODES, stateLabel,
       nodeSkewed, anySkew, ourSchema, anyPlaintextLink,
       toggleAgents, newAgent, editAgent, cancelAgentForm, saveAgent,

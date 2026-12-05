@@ -89,6 +89,15 @@ Only the node that runs an agent writes its record. That keeps authority where
 the hardware is and means two nodes can never disagree about whether an agent
 is running.
 
+An agent can be moved between rooms: **Edit** it in the Agents panel and pick
+another room. It leaves the room it was in and joins the new one, and both
+rooms see it go and arrive, as they would anyone else. The move is an ordinary
+edit of the agent's record, so like every other edit it works from any node and
+is forwarded to the agent's home; the agent carries nothing over, and reads the
+new room's history as context rather than answering it. Moving an agent to
+another *machine* is the one thing an edit cannot do — delete it and create it
+there, from a template if you saved one.
+
 ### Templates
 
 An agent you have got right is worth keeping. **Save as template** stores its
