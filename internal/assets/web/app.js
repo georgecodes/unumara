@@ -87,6 +87,19 @@ createApp({
     // Showing this matters: without it a quiet room looks the same whether
     // nobody is talking or the cluster has come apart.
     const nodeLink = (id) => links.value.find((l) => l.node === id);
+
+    // A node running a different build is the likeliest cause of behaviour
+    // that otherwise makes no sense, so it is called out rather than left to
+    // be deduced.
+    const ourSchema = computed(() => {
+      const self = nodes.value.find((n) => n.self);
+      return self ? self.schema : 0;
+    });
+    // A missing schema is not "unknown, leave it alone": it means the node
+    // predates reporting one, which is the widest skew there is.
+    const nodeSkewed = (n) =>
+      !n.self && !!ourSchema.value && (n.schema || 0) !== ourSchema.value;
+    const anySkew = computed(() => nodes.value.some(nodeSkewed));
     const nodeState = (n) => {
       if (n.self) return 'self';
       const link = nodeLink(n.id);
@@ -583,6 +596,7 @@ createApp({
       segments, formatTime, stampToCursor, loadCluster,
       agents, agentsInRoom, showAgents, agentForm, agentError, hostsAgents,
       modelChoices, modelsForHome, MODES, stateLabel,
+      nodeSkewed, anySkew, ourSchema,
       toggleAgents, newAgent, editAgent, cancelAgentForm, saveAgent,
       setAgentEnabled, removeAgent, loadAgents,
     };

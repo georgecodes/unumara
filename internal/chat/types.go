@@ -6,6 +6,7 @@ package chat
 
 import (
 	"regexp"
+	"runtime/debug"
 	"time"
 
 	"chatagents/internal/hlc"
@@ -147,6 +148,16 @@ type Node struct {
 	Models   []string  `json:"models"`
 	LastSeen time.Time `json:"last_seen"`
 	Updated  hlc.Stamp `json:"updated"`
+	// Schema is the replica schema version the node is running.
+	//
+	// Nodes are separate machines updated by hand, so they will sometimes run
+	// different builds. A difference here predicts exactly the failures that
+	// are otherwise baffling — a peer rejecting records it has no column for,
+	// or enforcing a constraint the other end has dropped — so it is published
+	// and compared rather than left to be inferred from odd behaviour.
+	Schema int `json:"schema,omitempty"`
+	// Version identifies the build, for an operator to compare.
+	Version string `json:"version,omitempty"`
 	// Self marks this node's own record.
 	Self bool `json:"self,omitempty"`
 }
@@ -265,4 +276,32 @@ type AgentStatus struct {
 	LastSpoke *time.Time `json:"last_spoke,omitempty"`
 	// Turns counts how many times the agent has spoken since it started.
 	Turns int `json:"turns"`
+}
+
+// Version reports this build, taken from the version control stamp the Go
+// toolchain embeds. It is for an operator to compare between machines; nothing
+// behaves differently because of it.
+func Version() string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return "unknown"
+	}
+	var revision, modified string
+	for _, s := range info.Settings {
+		switch s.Key {
+		case "vcs.revision":
+			revision = s.Value
+		case "vcs.modified":
+			if s.Value == "true" {
+				modified = "-dirty"
+			}
+		}
+	}
+	if revision == "" {
+		return "devel"
+	}
+	if len(revision) > 12 {
+		revision = revision[:12]
+	}
+	return revision + modified
 }

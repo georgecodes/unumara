@@ -501,3 +501,6 @@ select, textarea {
 textarea { resize: vertical; }
 .tuning summary { cursor: pointer; font-size: 0.85rem; color: var(--ink-soft); }
 .tuning .grid { margin-top: 0.6rem; }
+
+.badge.skew { background: var(--danger); color: #fff; }
+.bar.skew-bar { background: var(--warn); color: #000; }

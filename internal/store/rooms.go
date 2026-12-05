@@ -248,12 +248,14 @@ func (s *Store) UpsertNode(ctx context.Context, n chat.Node) (bool, error) {
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO nodes (node_id, name, addr, models, last_seen, updated)
-		VALUES (?, ?, ?, ?, ?, ?)
+		INSERT INTO nodes (node_id, name, addr, models, last_seen, updated, schema_version, build_version)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(node_id) DO UPDATE SET
 			name = excluded.name, addr = excluded.addr, models = excluded.models,
-			last_seen = excluded.last_seen, updated = excluded.updated`,
-		n.ID, n.Name, n.Addr, string(models), n.LastSeen.UnixMilli(), n.Updated.String()); err != nil {
+			last_seen = excluded.last_seen, updated = excluded.updated,
+			schema_version = excluded.schema_version, build_version = excluded.build_version`,
+		n.ID, n.Name, n.Addr, string(models), n.LastSeen.UnixMilli(), n.Updated.String(),
+		n.Schema, n.Version); err != nil {
 		return false, err
 	}
 	return true, tx.Commit()
@@ -262,7 +264,8 @@ func (s *Store) UpsertNode(ctx context.Context, n chat.Node) (bool, error) {
 // Nodes lists the cluster as this replica understands it, by name.
 func (s *Store) Nodes(ctx context.Context) ([]chat.Node, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT node_id, name, addr, models, last_seen, updated FROM nodes
+		SELECT node_id, name, addr, models, last_seen, updated, schema_version, build_version
+		FROM nodes
 		ORDER BY name COLLATE NOCASE, node_id`)
 	if err != nil {
 		return nil, err
@@ -274,7 +277,8 @@ func (s *Store) Nodes(ctx context.Context) ([]chat.Node, error) {
 		var n chat.Node
 		var models, updated string
 		var lastSeen int64
-		if err := rows.Scan(&n.ID, &n.Name, &n.Addr, &models, &lastSeen, &updated); err != nil {
+		if err := rows.Scan(&n.ID, &n.Name, &n.Addr, &models, &lastSeen, &updated,
+			&n.Schema, &n.Version); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(models), &n.Models); err != nil || n.Models == nil {

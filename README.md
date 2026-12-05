@@ -276,6 +276,26 @@ copy onto a machine.
 
 ## When something is wrong
 
+### Update every machine together
+
+Nodes are separate machines updated by hand, so builds drift apart — and a
+mismatched pair fails in ways that look like nothing at all: one end refusing
+records for reasons that make no sense from the other, surfacing as a flat
+"not found" with no hint that the versions differ.
+
+Each node therefore publishes its schema version, and a difference is called
+out in the log and in the **Cluster** panel:
+
+```
+WARN msg="peer is running a different build; update both machines" peer=barn
+     peer_schema="not reported" our_schema=5 peer_is=older
+```
+
+If you see that, update both and restart. Where a schema change affects
+existing data the README says so; otherwise the replica upgrades in place.
+
+### Diagnosing a link
+
 A link that cannot be established says why, at `info` level, the first time and
 then periodically:
 

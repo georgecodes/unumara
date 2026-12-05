@@ -1,5 +1,10 @@
 package store
 
+// SchemaVersion is the replica schema this build expects. It is published to
+// peers so a mismatched pair of machines is visible rather than merely
+// puzzling.
+func SchemaVersion() int { return len(migrations) }
+
 // migrations are applied in order, once each, tracked by user_version. Append
 // to this list; never edit or reorder an entry that has shipped.
 //
@@ -151,5 +156,15 @@ CREATE INDEX agents_by_room ON agents (room_id);
 	`
 DROP INDEX rooms_by_name;
 CREATE INDEX rooms_by_name ON rooms (name COLLATE NOCASE);
+`,
+	// 5 — what each node is running
+	//
+	// Machines are updated by hand, so builds drift apart. Publishing the
+	// schema version turns the resulting confusion — a peer refusing records
+	// for reasons that make no sense from the other end — into something an
+	// operator can see and act on.
+	`
+ALTER TABLE nodes ADD COLUMN schema_version INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE nodes ADD COLUMN build_version TEXT NOT NULL DEFAULT '';
 `,
 }

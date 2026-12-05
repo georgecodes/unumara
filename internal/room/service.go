@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -56,6 +57,9 @@ type Service struct {
 	mu      sync.Mutex
 	subs    map[int64]*Subscriber
 	nextSub int64
+	// warnedSkew records peers already complained about, so a schema
+	// mismatch is said once rather than on every record that arrives.
+	warnedSkew map[string]bool
 }
 
 // New returns a service for the given replica and identity. ttl is how long a
@@ -65,12 +69,13 @@ func New(st *store.Store, id chat.Identity, ttl time.Duration, log *slog.Logger)
 		log = slog.Default()
 	}
 	return &Service{
-		store: st,
-		clock: hlc.New(id.NodeID),
-		id:    id,
-		ttl:   ttl,
-		log:   log,
-		subs:  map[int64]*Subscriber{},
+		store:      st,
+		clock:      hlc.New(id.NodeID),
+		id:         id,
+		ttl:        ttl,
+		log:        log,
+		subs:       map[int64]*Subscriber{},
+		warnedSkew: map[string]bool{},
 	}
 }
 
@@ -360,7 +365,55 @@ func (s *Service) ApplyNode(ctx context.Context, n chat.Node, from string) (bool
 	if _, err := s.clock.Observe(n.Updated); err != nil {
 		s.log.Warn("peer clock drift", "peer", n.ID, "err", err)
 	}
+	s.warnIfSkewed(n)
 	return s.store.UpsertNode(ctx, n)
+}
+
+// warnIfSkewed complains, once per peer, when a peer is running a different
+// replica schema.
+//
+// Nodes are machines updated by hand, so one will often be a build behind. The
+// symptoms are otherwise baffling: records a peer has no column for, or a
+// constraint one end has dropped and the other still enforces, surfacing as a
+// flat refusal with no hint that the builds differ.
+func (s *Service) warnIfSkewed(n chat.Node) {
+	// Zero is not "unknown" to be skipped: it means the peer predates
+	// reporting a schema at all, which is the widest skew there is and
+	// precisely the case worth saying out loud. Guarding it out defeated the
+	// point of the check.
+	if n.Schema == store.SchemaVersion() {
+		return
+	}
+	s.mu.Lock()
+	already := s.warnedSkew[n.ID]
+	if !already {
+		if s.warnedSkew == nil {
+			s.warnedSkew = map[string]bool{}
+		}
+		s.warnedSkew[n.ID] = true
+	}
+	s.mu.Unlock()
+	if already {
+		return
+	}
+
+	peerSchema := strconv.Itoa(n.Schema)
+	relation := "older"
+	switch {
+	case n.Schema == 0:
+		peerSchema = "not reported"
+	case n.Schema > store.SchemaVersion():
+		relation = "newer"
+	}
+	peerVersion := n.Version
+	if peerVersion == "" {
+		peerVersion = "not reported"
+	}
+	s.log.Warn("peer is running a different build; update both machines",
+		"peer", n.Name, "id", n.ID,
+		"peer_schema", peerSchema, "our_schema", store.SchemaVersion(),
+		"peer_version", peerVersion, "our_version", chat.Version(),
+		"peer_is", relation)
 }
 
 // ApplyPresence sets who a peer node has present in one room. The peer's word
@@ -400,6 +453,7 @@ func (s *Service) LocalPresence(ctx context.Context, roomID string) ([]chat.Part
 func (s *Service) SelfNode(ctx context.Context, addr string, models []string) chat.Node {
 	return chat.Node{
 		ID: s.id.NodeID, Name: s.id.Name, Addr: addr, Models: models,
+		Schema: store.SchemaVersion(), Version: chat.Version(),
 		LastSeen: time.Now(), Updated: s.clock.Now(), Self: true,
 	}
 }

@@ -1131,3 +1131,89 @@ func TestAgentCreateForAnUnknownRoomSaysWhichRoom(t *testing.T) {
 		t.Errorf("message = %q; it should name the room that was not found", remote.Message)
 	}
 }
+
+// Nodes are machines updated by hand, so one will often be a build behind.
+// The symptoms are otherwise baffling — a peer refusing records for reasons
+// that make no sense from the other end — so the mismatch is published.
+func TestPeerSchemaMismatchIsReported(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	studio := newNode(t, "studio")
+
+	// A peer claiming a schema from the future.
+	ahead := chat.Node{
+		ID: "node2", Name: "barn", Addr: "barn:8080",
+		Schema: store.SchemaVersion() + 5, Version: "deadbeef",
+		Models: []string{}, LastSeen: time.Now(),
+		Updated: hlc.Stamp{Wall: time.Now().UnixMilli(), Node: "node2"},
+	}
+	if _, err := studio.svc.ApplyNode(ctx, ahead, "node2"); err != nil {
+		t.Fatal(err)
+	}
+
+	// The mismatch is recorded where a client can see it.
+	nodes, err := studio.svc.Store().Nodes(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, n := range nodes {
+		if n.ID == "node2" {
+			found = true
+			if n.Schema != store.SchemaVersion()+5 {
+				t.Errorf("peer schema = %d, want it preserved", n.Schema)
+			}
+			if n.Version != "deadbeef" {
+				t.Errorf("peer version = %q, want it preserved", n.Version)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("the peer's record was not stored")
+	}
+
+	// Our own record carries ours, so the two can be compared at all.
+	self := studio.svc.SelfNode(ctx, "studio:8080", nil)
+	if self.Schema != store.SchemaVersion() {
+		t.Errorf("our schema = %d, want %d", self.Schema, store.SchemaVersion())
+	}
+	if self.Version == "" {
+		t.Error("our record carries no version")
+	}
+}
+
+// A peer too old to report a schema at all is the widest skew there is, and
+// must be flagged rather than treated as "unknown, say nothing".
+func TestPeerWithNoSchemaCountsAsSkewed(t *testing.T) {
+	ctx := context.Background()
+	studio := newNode(t, "studio")
+
+	old := chat.Node{
+		ID: "node2", Name: "barn", Addr: "barn:8080",
+		Models: []string{}, LastSeen: time.Now(),
+		Updated: hlc.Stamp{Wall: time.Now().UnixMilli(), Node: "node2"},
+		// Schema and Version deliberately absent.
+	}
+	if _, err := studio.svc.ApplyNode(ctx, old, "node2"); err != nil {
+		t.Fatal(err)
+	}
+
+	nodes, err := studio.svc.Store().Nodes(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range nodes {
+		if n.ID != "node2" {
+			continue
+		}
+		if n.Schema != 0 {
+			t.Errorf("peer schema = %d, want 0 preserved so a client can spot it", n.Schema)
+		}
+		if n.Schema == store.SchemaVersion() {
+			t.Error("a node reporting no schema should not look current")
+		}
+		return
+	}
+	t.Fatal("the peer's record was not stored")
+}
