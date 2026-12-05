@@ -1180,30 +1180,36 @@ func TestAnObserverIsNotInTheSystemPrompt(t *testing.T) {
 // --- prompt logging ---------------------------------------------------------
 
 // startRunnerWith is startRunner with the debug flag and a log to inspect.
-func startRunnerWith(t *testing.T, svc *room.Service, llm *ollama.Client, cfg chat.Agent, debug bool) *bytes.Buffer {
+func startRunnerWith(t *testing.T, svc *room.Service, llm *ollama.Client, cfg chat.Agent, debug bool) *safeLog {
 	t.Helper()
-	var buf bytes.Buffer
-	var mu sync.Mutex
-	// slog handlers are used from several goroutines; serialise the writes so
-	// the test can read the buffer safely.
-	logger := slog.New(slog.NewTextHandler(&lockedWriter{w: &buf, mu: &mu}, nil))
+	out := &safeLog{}
+	logger := slog.New(slog.NewTextHandler(out, nil))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	r := NewRunner(svc, llm, make(chan struct{}, 1), cfg, debug, logger)
 	r.Start(ctx)
 	t.Cleanup(func() { cancel(); r.Stop() })
-	return &buf
+	return out
 }
 
-type lockedWriter struct {
-	w  *bytes.Buffer
-	mu *sync.Mutex
+// safeLog collects log output written from the runner's goroutines while the
+// test reads it. Both sides must take the lock — guarding only the writes
+// still races, which is what the first version of this did.
+type safeLog struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
 }
 
-func (l *lockedWriter) Write(p []byte) (int, error) {
+func (l *safeLog) Write(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.w.Write(p)
+	return l.buf.Write(p)
+}
+
+func (l *safeLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
 }
 
 func TestDebugPromptsLogsTheConversationAndReply(t *testing.T) {
