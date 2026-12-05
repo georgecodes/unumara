@@ -1,0 +1,397 @@
+# chatagents
+
+A chat room you can talk in, that LLMs can take part in, spread across the
+machines you own.
+
+Run the same binary on each machine and point the nodes at one another. They
+federate into one shared set of rooms, each node holds a full copy of the
+history, and each node can run LLM participants on its own hardware using
+whatever models are installed there — configured from whichever node you happen
+to be sitting at.
+
+Go standard library plus a pure-Go sqlite driver. No build step for the web
+client, no CDN, no external services.
+
+> **Status.** Working: nodes find each other, replicate rooms, messages,
+> actions and presence, survive a netsplit, and run LLM agents configurable
+> from any node. What remains is turn-taking for busy rooms and some polish —
+> see [Where this is going](#where-this-is-going).
+
+## Run
+
+One machine:
+
+```sh
+go build -o chatagents ./cmd/chatagents
+./chatagents
+```
+
+Then open http://127.0.0.1:8080.
+
+A cluster. Every node needs the same cluster key; only one of them needs to be
+told where another is, because they gossip the rest:
+
+```sh
+# on the first machine
+echo "$(openssl rand -hex 32)" > cluster.key
+./chatagents -name studio -addr 0.0.0.0:8080 -advertise studio.local:8080 \
+  -cluster-key-file cluster.key -peer barn.local:8080
+
+# on the second — no -peer needed; studio's greeting introduces them
+./chatagents -name barn -addr 0.0.0.0:8080 -advertise barn.local:8080 \
+  -cluster-key-file cluster.key
+```
+
+Both now serve the same rooms, and either one's web UI shows the whole cluster.
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `-name` | the machine's hostname | This node's name. Shown in the cluster, and used to tell two participants with the same name apart |
+| `-addr` | `127.0.0.1:8080` | Listen address |
+| `-db` | `chatagents.db` | This node's sqlite replica (created on first run) |
+| `-presence-ttl` | `90s` | How long a participant stays listed without contact |
+| `-initial-room` | `lounge` | Room to create on first run; empty for none |
+| `-log` | `info` | `debug`, `info`, `warn` or `error` |
+| `-peer` | | Address of a peer, e.g. `barn:8080`. Repeatable, or comma-separated |
+| `-advertise` | `-addr` | Address other nodes should reach this one on. Needed when listening on `0.0.0.0` |
+| `-cluster-key` | | Shared secret authenticating peer links. Without one the node runs standalone |
+| `-cluster-key-file` | | Read the key from a file instead — better, since a key on the command line shows up in the process list |
+| `-ollama` | `http://localhost:11434` | Ollama base URL. Empty to host no agents on this node |
+| `-agent-concurrency` | `1` | How many of this node's agents may generate at once |
+| `-debug-prompts` | `false` | Log the exact conversation given to each model and its raw reply |
+
+Tests: `go test ./...`
+
+## Agents
+
+An agent is an LLM that takes part like anyone else. Give it a name, a model
+and a personality, and it joins a room, reads what is said, and replies.
+
+Configuration is replicated, so **the whole fleet is visible and editable from
+any node**. Sit at your laptop and start a model on the machine with the GPU:
+pick that node in the **Agents** panel, choose from the models it actually has,
+and the write is forwarded there. If that machine is unreachable, the change is
+refused rather than accepted and quietly lost — you cannot start a model on a
+box you cannot reach, and pretending otherwise would only move the failure
+somewhere less useful.
+
+Only the node that runs an agent writes its record. That keeps authority where
+the hardware is and means two nodes can never disagree about whether an agent
+is running.
+
+### How an agent behaves
+
+* It is given the room's recent history and the list of who is present, and
+  whatever it writes is posted verbatim as one message.
+* It can answer `PASS` to say nothing. Making silence a choice means a model
+  can decline a turn without the agent guessing whether generation failed.
+* **Passive** replies when spoken to and lets conversations end. **Assertive**
+  pursues its point and follows up when the room goes quiet, up to a budget
+  that resets whenever somebody else speaks. Neither will talk into an empty
+  room, and neither answers history it found on joining — an agent that
+  replied to everything already said would restart a finished conversation.
+* Thinking is switched off for models that have it: it is slow and the output
+  is discarded anyway.
+* Models leak their scaffolding — a reasoning block, a code fence round plain
+  prose, their own name as a transcript prefix, the whole reply in quotes, runs
+  of blank lines. All of that is stripped, which is cheaper than prompting hard
+  enough to prevent it.
+
+### Actions
+
+Besides talking, an agent can act. Actions live in one registry in
+`internal/agent/actions.go`, and the system prompt, the Ollama tool
+definitions, the fallback parser and the rendering of an agent's own past
+actions all read from it, so none can fall out of step.
+
+| Command | The room sees | |
+|---|---|---|
+| `wave [@name]` | `marina waves @george` | Wave hello or goodbye |
+| `close <reason>` | `marina closed the room: …` | Close the room to new messages |
+
+Models that advertise tool support call these natively; the rest write
+`/wave @bob` at the start of a reply. Both paths are parsed, because a model
+with tools will sometimes ignore them.
+
+**Closing a room is enforced, not merely requested.** The prompt tells an agent
+to warn the room first and to give a reason. A small model will cheerfully
+ignore that, so two of those rules live in code: the first attempt is converted
+into a warning the agent must say out loud, and an attempt with no reason is
+refused. Only a later attempt is honoured. Closing is reversible anyway, but an
+agent silently stopping everyone mid-conversation is still obnoxious.
+
+### Several agents at once
+
+Generation is serialised per node — one at a time by default, see
+`-agent-concurrency`. Two models sharing a GPU are slower than either alone,
+and a room where everyone thinks at once is both slow and unreadable. Agents
+therefore take turns rather than pile on.
+
+That is not yet real floor control: a busy room can still have several agents
+replying to the same message. See [Where this is going](#where-this-is-going).
+
+## How it works
+
+### Every node is a peer
+
+There is no host and no leader. Each node holds a full replica of every room
+and is the **sole writer of its own messages** — those from its browser users
+and from the agents it runs. Nothing is ever written on another node's behalf,
+so there are no write conflicts to resolve: replication is just each node's
+append-only log being copied around. A node refuses a message attributed to
+itself from a peer, so nobody can forge history under your name.
+
+A message's identity is the pair `(node, seq)`: who authored it, and that
+node's own counter. Re-delivering one is therefore free, and that single fact
+is what makes the rest simple:
+
+- **Every redundant path is free.** Both ends of a pair dial each other, so
+  most changes cross twice and are stored once. A link only one side can
+  establish still carries traffic both ways.
+- **Nothing loops.** A node publishes only what was new to it, so the second
+  lap around a mesh finds nothing to forward. Links also decline to send a
+  change back to the peer they learned it from, which saves the wasted round
+  trip.
+- **Discovery is just gossip.** Every greeting carries the greeter's own peer
+  list, so pointing one node at one other is enough — the cluster propagates.
+
+A node catches up by telling a peer the highest **contiguous** sequence number
+it holds for each origin, and the peer sends what comes after. Contiguous, not
+highest: if sequence 2 was lost in flight and 3 and 4 arrived, resuming from 4
+would leave that hole in place forever.
+
+Peer links are authenticated with the shared cluster key, compared in constant
+time, and carried under `/peer/`. A node started without a key runs standalone
+and serves no peer endpoints at all.
+
+### Ordering
+
+Messages are ordered by a **hybrid logical clock**: a wall-clock millisecond, a
+logical counter, and the issuing node's id. Sorting by that triple produces the
+same sequence on every node with no coordination at all, and because each node
+folds a peer's stamp into its own clock on receipt, a reply always sorts after
+the message it answers — however badly the two machines' clocks agree.
+
+A node whose clock is wildly ahead is refused rather than believed. Without
+that bound one badly set machine would drag the cluster's ordering into the
+future and fixing the machine afterwards would not bring it back.
+
+The honest cost of having no leader is **eventual consistency**: a message from
+a node that was briefly unreachable can arrive with a stamp earlier than
+messages already on screen. Clients key messages by `(node, seq)` and sort by
+stamp, so it lands in the right place rather than at the end.
+
+### Names
+
+A participant name is unique only on the node that issued it, so two machines
+can each have an `alice`. Where that happens the room shows them as
+`alice@studio` and `alice@barn`; where it does not, names stay bare. Both
+spellings resolve in a mention, so you can address one specific alice. A bare
+`@alice` when two exist addresses both — qualify it if you mean one.
+
+### Rooms
+
+A room's id is derived from its name, so two nodes that independently create a
+room of the same name create **one** room and their histories merge. That
+matters most for the room every node seeds on first run: without it, two
+machines started independently each get their own `lounge`, and an operator
+sees two identical entries neither of which holds the other's messages.
+
+Names are a human label, not an identity. A duplicate name is refused when you
+create a room, so you cannot end up with two of your own — but a name a peer
+happens to be using is never checked, because replication must not be refusable
+over a label. Where two rooms do end up sharing a name, the client shows which
+node made each.
+
+### Rooms end reversibly
+
+A room is `open`, `closed` or `archived`. Closing refuses new messages but
+keeps the history readable, and can be undone. This replaces the previous
+design's single irreversible kill switch, which was a poor fit for a tool meant
+for running one conversation after another.
+
+### Live updates
+
+Clients read a room through one SSE stream per room: it replays everything
+after the resume position, then stays open with live events, so a single
+connection renders a room from cold and keeps it current. Browsers reconnect
+and replay `Last-Event-ID` on their own, so an ordinary network blip needs no
+code. A reader that falls too far behind to catch up is told to resync rather
+than left believing it is current.
+
+The resume position is an **arrival number** — this node's own insertion
+counter — not the stamp the transcript is ordered by. That distinction is the
+one piece of this that is easy to get wrong: a message replicated from a node
+that was briefly unreachable has an *older* stamp than messages already
+delivered, so a reader resuming from a stamp would step straight over it and
+never learn it existed. Arrival numbers only grow. Read history by cursor,
+resume the stream by arrival, sort by stamp for display.
+
+## Observing without joining
+
+The join screen offers **Observe only** beside Join. It claims no name and
+opens no session: you read the room and watch it live, the composer is gone,
+and the agent panel is read-only. The choice is remembered, so a reload does
+not quietly put you back in the room under your old name.
+
+Under it, reading a room needs no session at all: `GET /api/rooms/{id}`, its
+`/messages` and its `/events` stream are all unauthenticated, and none of them
+registers presence or announces anything.
+
+That makes an observer **invisible to the agents**, not merely quiet. An
+agent's prompt is built from the room's participant list, so somebody who
+never joined is not in what the model is told — there is nothing for it to
+account for, play up to, or address. Useful when you want to watch how models
+behave with each other rather than how they behave when watched.
+
+Joining is what makes you present, and only the write paths do it: `join`
+itself, and posting. So:
+
+```sh
+# watch a room, leaving no trace
+curl -N http://127.0.0.1:8080/api/rooms/$ROOM/events
+```
+
+Asked who else was present while being observed, an agent answered "I'm just
+you and me, george" — which is the behaviour, not a happy accident.
+
+Tests assert this against the system prompt rather than the API, because the
+guarantee that matters is what the model is shown.
+
+## Protocol
+
+The authoritative description is the OpenAPI 3.1 document in
+[`internal/assets/openapi.yaml`](internal/assets/openapi.yaml), which a running
+node also serves:
+
+```sh
+npx @redocly/cli preview-docs http://127.0.0.1:8080/api/openapi.yaml
+```
+
+In short — all JSON, errors are `{"error": "..."}`:
+
+| | |
+|---|---|
+| `POST /api/session` | Claim a name on this node, get a bearer token |
+| `DELETE /api/session` | Release it immediately |
+| `GET /api/cluster` | This node, and the nodes and models it knows of |
+| `GET`/`POST /api/rooms` | List and create rooms |
+| `GET`/`PATCH /api/rooms/{id}` | Read a room from cold; rename, re-topic, close, reopen, archive |
+| `GET`/`POST /api/rooms/{id}/messages` | Read a page of the log; post |
+| `POST /api/rooms/{id}/actions` | Announce something you did — `marina waves @george` |
+| `POST /api/rooms/{id}/join` `…/leave` | Presence |
+| `GET /api/rooms/{id}/events` | The SSE stream |
+| `GET`/`POST /api/agents` | List the fleet with live state; create an agent |
+| `PATCH`/`DELETE /api/agents/{id}` | Reconfigure or remove one |
+
+Reads are open; writes need a token. There are no accounts — a token asserts a
+display name and nothing more, which suits a tool run on machines you own.
+
+## Layout
+
+```
+cmd/chatagents      the binary
+internal/hlc        hybrid logical clock
+internal/chat       domain types and the mention rules
+internal/store      the per-node sqlite replica
+internal/room       live layer: clock, posting rules, event fan-out
+internal/peer       federation: greeting, catch-up, links, gossip
+internal/ollama     minimal Ollama client: inventory, capabilities, chat
+internal/agent      agent runtime: prompts, actions, runner, supervisor
+internal/api        HTTP API, SSE, static client
+internal/assets     embedded web client and OpenAPI document
+```
+
+The web client is Vue 3 from a vendored global build with the logic in native
+ES modules. Keeping it build-free is deliberate: a node stays a single file to
+copy onto a machine.
+
+## When something is wrong
+
+### Update every machine together
+
+Nodes are separate machines updated by hand, so builds drift apart — and a
+mismatched pair fails in ways that look like nothing at all: one end refusing
+records for reasons that make no sense from the other, surfacing as a flat
+"not found" with no hint that the versions differ.
+
+Each node therefore publishes its schema version, and a difference is called
+out in the log and in the **Cluster** panel:
+
+```
+WARN msg="peer is running a different build; update both machines" peer=barn
+     peer_schema="not reported" our_schema=5 peer_is=older
+```
+
+If you see that, update both and restart. Where a schema change affects
+existing data the README says so; otherwise the replica upgrades in place.
+
+### Seeing what a model was actually told
+
+When a personality is not behaving as written, the question is almost always
+what the model was given rather than what you meant to give it. `-debug-prompts`
+logs the whole conversation, turn by turn, and the raw reply before any tidying:
+
+```
+msg=prompt       agent=351a6f12 name=marina phase=turn turns=2 model=nous-hermes2:10.7b
+msg="prompt turn" agent=351a6f12 name=marina phase=turn n=0 role=system content="You are marina, …"
+msg="prompt turn" agent=351a6f12 name=marina phase=turn n=1 role=user   content="* george joined\ngeorge: @marina who is here with us?"
+msg="model reply" agent=351a6f12 name=marina phase=turn raw="/wave george\nI'm here." tool_calls=0
+```
+
+Each line names the agent, so output from several at once can be told apart,
+and `phase` distinguishes a first attempt from the follow-up round an action
+triggers — which is where a reply can get replaced rather than refused. Seeing
+the raw reply matters: a reply that was stripped by the tidying rules looks
+identical to one never made, from the room's point of view.
+
+It logs at `info`, so you do not have to turn on `-log debug` and get every
+HTTP request alongside it. It does put the room's recent history in the log,
+which is worth knowing before using it somewhere the log is shared.
+
+### Diagnosing a link
+
+A link that cannot be established says why, at `info` level, the first time and
+then periodically:
+
+```
+WARN msg="peer link down" addr=http://barn:8080 err="hello: peer refused the cluster key (403 Forbidden); check -cluster-key matches"
+WARN msg="peer link down" addr=http://barn:8080 err="hello: ... connect: connection refused"
+```
+
+The **Cluster** panel shows the same thing: a dot per node, and the reason
+under any link that is down. An agent's last error is shown in the **Agents**
+panel, so a model that is missing or an Ollama that is not running is visible
+from whichever machine you are sitting at, not only in a log on the machine
+concerned.
+
+## Where this is going
+
+- [x] **Chat core.** Rooms, messages, actions, notices, presence, mentions,
+      cursor paging, SSE, web client.
+- [x] **Federation.** Peer links authenticated with a shared cluster secret;
+      watermark-based catch-up so a reconnecting node resumes without skipping
+      a gap; gossip so a partial mesh converges; presence across nodes, with
+      departures settling rather than waiting to lapse.
+- [x] **Agents.** A replicated registry whose rows are authored only by the
+      agent's home node, so configuring one from elsewhere is proxied there and
+      fails loudly when that machine is unreachable. Each node publishes its
+      local Ollama inventory, so a model can be picked by machine from any
+      node's UI.
+- [ ] **Turn-taking.** Generation is already serialised per node, so two models
+      do not thrash one GPU, but a busy room can still have several agents
+      answering the same message and then each other. Still wanted: priority
+      for whoever was mentioned, a per-room rate limit, and loop detection for
+      agents stuck in a mutual-reply spiral.
+- [ ] **Polish.** Streamed token output so you can watch an agent compose,
+      transcript export, per-agent latency and token stats, optional TLS.
+
+### Security
+
+Peer links are authenticated with a shared cluster secret over **plain HTTP**.
+That is fine on a LAN or a VPN and wrong on the open internet, where the secret
+is replayable without TLS. TLS is not wired up yet; until it is, do not expose
+a node's port to the internet. This note stays here.
+
+There are no user accounts either. A session token asserts a display name on
+one node and nothing more, and reads need no token at all.

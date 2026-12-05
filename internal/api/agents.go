@@ -1,0 +1,211 @@
+package api
+
+import (
+	"errors"
+	"net/http"
+
+	"chatagents/internal/chat"
+	"chatagents/internal/peer"
+	"chatagents/internal/room"
+	"chatagents/internal/store"
+)
+
+// Agent endpoints read from the local replica and write through the agent's
+// home node.
+//
+// Reading is local because every node holds the whole fleet's configuration.
+// Writing is not: only the node that runs an agent writes its record, so a
+// request about an agent elsewhere is forwarded there. The alternative —
+// letting any node write any record and settling the conflict — would mean
+// accepting "start this model" on a machine that has neither the model nor the
+// GPU, and discovering the problem later or never.
+
+func (s *Server) handleListAgents(w http.ResponseWriter, r *http.Request) {
+	if s.agents != nil {
+		statuses, err := s.agents.Status(r.Context())
+		if err != nil {
+			s.failErr(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"agents": statuses})
+		return
+	}
+	// No supervisor on this node: report the configuration without live state
+	// rather than pretend to know what is running.
+	agents, err := s.svc.Agents(r.Context())
+	if err != nil {
+		s.failErr(w, err)
+		return
+	}
+	out := make([]chat.AgentStatus, 0, len(agents))
+	for _, a := range agents {
+		out = append(out, chat.AgentStatus{Agent: a, State: chat.RunRemote})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"agents": out})
+}
+
+func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.authenticate(w, r); !ok {
+		return
+	}
+	var spec room.AgentSpec
+	if !decode(w, r, &spec) {
+		return
+	}
+	self := s.svc.Identity().NodeID
+	if spec.Home == "" {
+		spec.Home = self
+	}
+
+	if spec.Home != self {
+		// Check the room here, where the operator is, so a mistyped id is a
+		// clear local error rather than a puzzling one from another machine —
+		// and carry the record so the home node need not already know it.
+		rm, err := s.svc.Room(r.Context(), spec.Room)
+		if err != nil {
+			s.failRoom(w, spec.Room, err)
+			return
+		}
+		agent, err := s.proxy(r, spec.Home, peer.AgentWrite{
+			Op: peer.OpCreate, Spec: spec, Room: &rm,
+		})
+		if err != nil {
+			s.failProxy(w, spec.Home, err)
+			return
+		}
+		writeJSON(w, http.StatusCreated, agent)
+		return
+	}
+	agent, err := s.svc.CreateAgent(r.Context(), spec)
+	if err != nil {
+		s.failAgent(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, agent)
+}
+
+func (s *Server) handlePatchAgent(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.authenticate(w, r); !ok {
+		return
+	}
+	var spec room.AgentSpec
+	if !decode(w, r, &spec) {
+		return
+	}
+	id := r.PathValue("id")
+	existing, err := s.svc.Agent(r.Context(), id)
+	if err != nil {
+		s.failAgent(w, err)
+		return
+	}
+
+	if existing.Home != s.svc.Identity().NodeID {
+		write := peer.AgentWrite{Op: peer.OpUpdate, ID: id, Spec: spec}
+		if spec.Room != "" && spec.Room != existing.Room {
+			rm, err := s.svc.Room(r.Context(), spec.Room)
+			if err != nil {
+				s.failRoom(w, spec.Room, err)
+				return
+			}
+			write.Room = &rm
+		}
+		agent, err := s.proxy(r, existing.Home, write)
+		if err != nil {
+			s.failProxy(w, existing.Home, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, agent)
+		return
+	}
+	agent, err := s.svc.UpdateAgent(r.Context(), id, spec)
+	if err != nil {
+		s.failAgent(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, agent)
+}
+
+func (s *Server) handleDeleteAgent(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.authenticate(w, r); !ok {
+		return
+	}
+	id := r.PathValue("id")
+	// Tombstones included: deleting an agent twice should be a no-op, not an
+	// error. A client that double-clicks has nothing to be told off about.
+	existing, err := s.svc.AgentRecord(r.Context(), id)
+	if err != nil {
+		s.failAgent(w, err)
+		return
+	}
+	if existing.Deleted {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	if existing.Home != s.svc.Identity().NodeID {
+		if _, err := s.proxy(r, existing.Home, peer.AgentWrite{Op: peer.OpDelete, ID: id}); err != nil {
+			s.failProxy(w, existing.Home, err)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if err := s.svc.DeleteAgent(r.Context(), id); err != nil {
+		s.failAgent(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// proxy forwards an agent write to its home node.
+func (s *Server) proxy(r *http.Request, home string, write peer.AgentWrite) (chat.Agent, error) {
+	if s.links == nil {
+		return chat.Agent{}, peer.ErrNoRoute
+	}
+	s.log.Info("forwarding an agent write to its home node", "op", write.Op, "home", home)
+	return s.links.WriteAgentAt(r.Context(), home, write)
+}
+
+// failProxy answers a failed forward. A home node that cannot be reached is a
+// 503 and says so plainly, because the operator's next question is "is that
+// machine up?" and no other code answers it.
+func (s *Server) failProxy(w http.ResponseWriter, home string, err error) {
+	var remote *peer.RemoteError
+	switch {
+	case errors.As(err, &remote):
+		fail(w, remote.Status, remote.Message)
+	case errors.Is(err, peer.ErrNoRoute):
+		fail(w, http.StatusServiceUnavailable,
+			"node "+home+" runs that agent and is not reachable from here, so the change was not made")
+	default:
+		s.log.Error("forwarding an agent write", "home", home, "err", err)
+		fail(w, http.StatusBadGateway, "could not reach node "+home+": "+err.Error())
+	}
+}
+
+// failRoom answers a request naming a room that does not exist here, saying
+// which room rather than a bare "not found".
+func (s *Server) failRoom(w http.ResponseWriter, id string, err error) {
+	if errors.Is(err, store.ErrNotFound) {
+		fail(w, http.StatusNotFound, "no such room: "+id)
+		return
+	}
+	s.failErr(w, err)
+}
+
+// failAgent maps an agent-write error to a status, using the same mapping the
+// proxied path uses so a client cannot tell which path it took.
+func (s *Server) failAgent(w http.ResponseWriter, err error) {
+	status := peer.AgentWriteStatus(err)
+	if status == http.StatusInternalServerError {
+		// Anything unmapped is a bug rather than a bad request.
+		if errors.Is(err, store.ErrNotFound) {
+			fail(w, http.StatusNotFound, "no such agent")
+			return
+		}
+		s.log.Error("agent write failed", "err", err)
+		fail(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	fail(w, status, err.Error())
+}

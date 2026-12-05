@@ -1,0 +1,666 @@
+// The web client. Vue 3 from the vendored global build, logic in ES modules,
+// no build step: the whole thing is served by the node that holds the room.
+
+import { api, ApiError, session } from './api.js';
+import { MessageLog, segments, formatTime, stampToCursor } from './log.js';
+import { openStream } from './stream.js';
+import {
+  MODES, blankAgent, formFor, specFrom, stateLabel, modelsByNode,
+} from './agents.js';
+
+const { createApp, ref, computed, nextTick, onBeforeUnmount } = Vue;
+
+// How often to refresh presence. Comfortably inside the server's TTL so an
+// idle tab does not drop out of the room.
+const PRESENCE_MS = 30_000;
+// How often to re-read the cluster view. Node records and link health arrive
+// by replication, not through the room's event stream, so this is a poll.
+const CLUSTER_MS = 15_000;
+// How often to re-read agent status while the panel is open. Live state is not
+// replicated — it changes every few seconds and only a watching operator cares
+// — so it is polled rather than pushed.
+const AGENTS_MS = 3_000;
+const BASE_TITLE = document.title;
+
+createApp({
+  setup() {
+    const name = ref(session.name);
+    const joined = ref(false);
+    // Observing is a third state, not a flavour of being joined: there is no
+    // session, no name and no presence, so the agents are not told anybody is
+    // there. Everything an observer needs to read is unauthenticated.
+    const observing = ref(session.observing);
+    const busy = ref(false);
+    const error = ref('');
+    const notice = ref('');
+
+    const node = ref({ node_id: '', name: '' });
+    const nodes = ref([]);
+    const links = ref([]);
+    const rooms = ref([]);
+    const roomID = ref('');
+    const room = ref(null);
+    const participants = ref([]);
+    const status = ref('offline');
+
+    const log = new MessageLog();
+    const messages = ref(log.items);
+    // Where the event stream should resume from: this node's arrival number,
+    // not a message stamp. A message replicated late has an old stamp but a
+    // fresh arrival, so resuming by stamp would skip it entirely.
+    let streamFrom = 0;
+    const draft = ref('');
+    const logEl = ref(null);
+    const draftEl = ref(null);
+
+    const suggestions = ref([]);
+    const suggestIndex = ref(0);
+
+    const agents = ref([]);
+    const showAgents = ref(false);
+    const agentForm = ref(null);
+    const agentError = ref('');
+    const hostsAgents = ref(false);
+
+    const showNewRoom = ref(false);
+    const newRoomName = ref('');
+    const newRoomTopic = ref('');
+    const showRoomMenu = ref(false);
+
+    let stream = null;
+    let presenceTimer = null;
+    let clusterTimer = null;
+    let agentTimer = null;
+    let unread = 0;
+
+    // --- identity helpers ---------------------------------------------------
+
+    // A name may be shown qualified as "alice@barn" when two nodes share it,
+    // so "is this me" has to allow for either spelling.
+    const isMe = (who) => {
+      if (!who || !name.value) return false;
+      const mine = name.value.toLowerCase();
+      const theirs = who.toLowerCase();
+      return theirs === mine || theirs === `${mine}@${node.value.name.toLowerCase()}`;
+    };
+    const mentionsMe = (m) => (m.mentions || []).some(isMe);
+    const isAgent = (m) => m.author_kind === 'agent';
+    const nodeName = (id) => (nodes.value.find((n) => n.id === id) || {}).name || id;
+
+    // A node is reachable if it is us, or if some link to it is connected.
+    // Showing this matters: without it a quiet room looks the same whether
+    // nobody is talking or the cluster has come apart.
+    const nodeLink = (id) => links.value.find((l) => l.node === id);
+
+    // A node running a different build is the likeliest cause of behaviour
+    // that otherwise makes no sense, so it is called out rather than left to
+    // be deduced.
+    const ourSchema = computed(() => {
+      const self = nodes.value.find((n) => n.self);
+      return self ? self.schema : 0;
+    });
+    // A missing schema is not "unknown, leave it alone": it means the node
+    // predates reporting one, which is the widest skew there is.
+    const nodeSkewed = (n) =>
+      !n.self && !!ourSchema.value && (n.schema || 0) !== ourSchema.value;
+    const anySkew = computed(() => nodes.value.some(nodeSkewed));
+    const nodeState = (n) => {
+      if (n.self) return 'self';
+      const link = nodeLink(n.id);
+      if (!link) return 'unknown';
+      return link.connected ? 'linked' : 'offline';
+    };
+
+    // Anything that writes needs a session. Observing has none, so the whole
+    // write surface is off rather than failing with a 401 when touched.
+    const canWrite = computed(() => joined.value && !observing.value);
+    const canPost = computed(() => canWrite.value && room.value && room.value.state === 'open');
+    const inRoom = computed(() => joined.value || observing.value);
+    // Two rooms can share a name — a room renamed on one node and recreated
+    // on another, say — so where that happens each is labelled with the node
+    // that made it rather than showing two identical entries.
+    const roomList = computed(() => {
+      const list = [...rooms.value].sort((a, b) => a.name.localeCompare(b.name));
+      const counts = {};
+      for (const r of list) {
+        const key = r.name.toLowerCase();
+        counts[key] = (counts[key] || 0) + 1;
+      }
+      return list.map((r) => ({
+        ...r,
+        ambiguous: counts[r.name.toLowerCase()] > 1,
+        madeBy: nodeName(r.created_by),
+      }));
+    });
+
+    // --- errors -------------------------------------------------------------
+
+    // Any expired session lands here, wherever it was noticed, so there is one
+    // recovery path rather than one per call site.
+    function handle(err) {
+      if (err instanceof ApiError && err.expired) {
+        teardown();
+        session.forget();
+        joined.value = false;
+        error.value = 'Your session expired. Join again to carry on.';
+        return;
+      }
+      error.value = err.message || String(err);
+    }
+
+    // --- unread badge -------------------------------------------------------
+
+    function bumpUnread(m) {
+      if (!document.hidden || isMe(m.author) || !mentionsMe(m)) return;
+      unread += 1;
+      document.title = `(${unread}) ${BASE_TITLE}`;
+    }
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) return;
+      unread = 0;
+      document.title = BASE_TITLE;
+    });
+
+    // --- joining ------------------------------------------------------------
+
+    async function join() {
+      if (!name.value || busy.value) return;
+      busy.value = true;
+      error.value = '';
+      try {
+        const res = await api.openSession(name.value);
+        session.setObserving(false);
+        observing.value = false;
+        session.save(res.name, res.token);
+        name.value = res.name;
+        node.value = res.node;
+        rooms.value = res.rooms || [];
+        joined.value = true;
+        await loadCluster();
+        clusterTimer = setInterval(loadCluster, CLUSTER_MS);
+        // openRoom starts the presence timer; nothing to do here.
+        await openRoom(rooms.value[0] ? rooms.value[0].id : '');
+      } catch (err) {
+        handle(err);
+      } finally {
+        busy.value = false;
+      }
+    }
+
+    // observe enters a room without joining it: no session is claimed, so
+    // nothing is recorded and nothing is announced.
+    async function observe() {
+      if (busy.value) return;
+      busy.value = true;
+      error.value = '';
+      try {
+        session.forget();
+        session.setObserving(true);
+        observing.value = true;
+        joined.value = false;
+        await loadCluster();
+        clusterTimer = setInterval(loadCluster, CLUSTER_MS);
+        await openRoom(rooms.value[0] ? rooms.value[0].id : '');
+      } catch (err) {
+        handle(err);
+      } finally {
+        busy.value = false;
+      }
+    }
+
+    // stopObserving returns to the join screen so a name can be claimed.
+    function stopObserving() {
+      if (clusterTimer) clearInterval(clusterTimer);
+      clusterTimer = null;
+      teardown();
+      session.setObserving(false);
+      observing.value = false;
+      room.value = null;
+      roomID.value = '';
+      log.clear();
+      messages.value = log.items;
+      error.value = '';
+      showAgents.value = false;
+    }
+
+    async function leave() {
+      if (clusterTimer) clearInterval(clusterTimer);
+      clusterTimer = null;
+      if (agentTimer) clearInterval(agentTimer);
+      agentTimer = null;
+      showAgents.value = false;
+      if (observing.value) {
+        stopObserving();
+        return;
+      }
+      teardown();
+      try {
+        await api.closeSession();
+      } catch {
+        // Already gone or expired; nothing to do.
+      }
+      session.forget();
+      joined.value = false;
+      room.value = null;
+      roomID.value = '';
+      log.clear();
+      error.value = '';
+    }
+
+    function teardown() {
+      if (stream) stream.close();
+      stream = null;
+      if (presenceTimer) clearInterval(presenceTimer);
+      presenceTimer = null;
+      status.value = 'offline';
+      suggestions.value = [];
+    }
+
+    async function keepPresence() {
+      // An observer has no presence to keep, which is the entire point.
+      if (!roomID.value || !canWrite.value) return;
+      try {
+        await api.join(roomID.value);
+      } catch (err) {
+        handle(err);
+      }
+    }
+
+    async function loadCluster() {
+      try {
+        const res = await api.cluster();
+        node.value = res.node;
+        nodes.value = res.nodes || [];
+        links.value = res.links || [];
+        hostsAgents.value = !!res.hosts_agents;
+        // A room created on another node reaches us by replication rather than
+        // through this room's event stream, so the list is refreshed here too.
+        const list = await api.rooms();
+        rooms.value = list.rooms || [];
+      } catch (err) {
+        handle(err);
+      }
+    }
+
+    // --- rooms --------------------------------------------------------------
+
+    async function openRoom(id) {
+      if (!id) {
+        room.value = null;
+        roomID.value = '';
+        return;
+      }
+      teardown();
+      roomID.value = id;
+      log.clear();
+      streamFrom = 0;
+      messages.value = log.items;
+      error.value = '';
+
+      try {
+        // Joining returns the same shape as a plain read, so entering a room
+        // and rendering it are one request. Observing takes the read, which
+        // registers nothing.
+        applySnapshot(observing.value ? await api.room(id) : await api.join(id));
+        connect();
+        if (canWrite.value) {
+          presenceTimer = setInterval(keepPresence, PRESENCE_MS);
+        }
+        scrollToBottom();
+        if (canWrite.value) focusDraft();
+      } catch (err) {
+        handle(err);
+      }
+    }
+
+    function applySnapshot(snap) {
+      room.value = snap.room;
+      participants.value = snap.participants || [];
+      log.addAll(snap.messages);
+      messages.value = log.items;
+      streamFrom = snap.arrived || 0;
+      // Keep the room list in step: its state may have changed since we last
+      // listed, and the room may be one we had not seen at all.
+      const i = rooms.value.findIndex((r) => r.id === snap.room.id);
+      if (i >= 0) rooms.value[i] = snap.room;
+      else rooms.value.push(snap.room);
+    }
+
+    function connect() {
+      stream = openStream(roomID.value, streamFrom, {
+        onMessage(message, arrived) {
+          // Track the position even for a message already held: the point of
+          // resuming is not to re-read what we have.
+          if (arrived) streamFrom = Math.max(streamFrom, arrived);
+          if (!log.add(message)) return;
+          messages.value = log.items;
+          bumpUnread(message);
+          scrollToBottom();
+        },
+        onPresence(people) {
+          participants.value = people;
+          if (suggestions.value.length) updateSuggestions();
+        },
+        onRoom(info) {
+          if (!info) return;
+          if (info.id === roomID.value) room.value = info;
+          const i = rooms.value.findIndex((r) => r.id === info.id);
+          if (i >= 0) rooms.value[i] = info;
+          else rooms.value.push(info);
+        },
+        onResync() {
+          notice.value = 'Reconnected after falling behind; reloading the room.';
+          reload();
+        },
+        onStatus(next) {
+          status.value = next;
+        },
+      });
+    }
+
+    // reload re-reads the room from cold. Used after a resync, where the
+    // client cannot know what it missed.
+    async function reload() {
+      const id = roomID.value;
+      if (!id) return;
+      teardown();
+      log.clear();
+      streamFrom = 0;
+      try {
+        applySnapshot(await api.room(id));
+        messages.value = log.items;
+        connect();
+        if (canWrite.value) {
+          presenceTimer = setInterval(keepPresence, PRESENCE_MS);
+        }
+      } catch (err) {
+        handle(err);
+      }
+    }
+
+    async function createRoom() {
+      const roomName = newRoomName.value.trim();
+      if (!roomName || busy.value || !canWrite.value) return;
+      busy.value = true;
+      try {
+        const created = await api.createRoom(roomName, newRoomTopic.value.trim());
+        rooms.value.push(created);
+        showNewRoom.value = false;
+        newRoomName.value = '';
+        newRoomTopic.value = '';
+        await openRoom(created.id);
+      } catch (err) {
+        handle(err);
+      } finally {
+        busy.value = false;
+      }
+    }
+
+    async function setState(state) {
+      showRoomMenu.value = false;
+      if (!room.value || !canWrite.value) return;
+      try {
+        room.value = await api.patchRoom(roomID.value, { state });
+      } catch (err) {
+        handle(err);
+      }
+    }
+
+    // --- composing ----------------------------------------------------------
+
+    async function send() {
+      const text = draft.value.trim();
+      if (!text || busy.value || !canPost.value) return;
+      draft.value = '';
+      suggestions.value = [];
+      busy.value = true;
+      try {
+        // "/me waves at @bob" posts an action instead of a message, taking the
+        // first mention as its recipient.
+        const action = /^\/me\s+(.+)$/s.exec(text);
+        if (action) {
+          const body = action[1].trim();
+          const first = /(?:^|[^A-Za-z0-9_.@-])@([A-Za-z0-9_.-]{1,32}(?:@[A-Za-z0-9_.-]{1,32})?)/.exec(body);
+          await api.action(roomID.value, body, first ? first[1].replace(/[.-]+$/, '') : '');
+        } else {
+          await api.post(roomID.value, text);
+        }
+      } catch (err) {
+        // Put the text back rather than lose what was typed.
+        draft.value = text;
+        handle(err);
+      } finally {
+        busy.value = false;
+        focusDraft();
+      }
+    }
+
+    // --- @ autocomplete -----------------------------------------------------
+
+    function mentionPrefix() {
+      const el = draftEl.value;
+      if (!el) return null;
+      const upto = draft.value.slice(0, el.selectionStart);
+      const m = /(^|[^A-Za-z0-9_.@-])@([A-Za-z0-9_.-]*)$/.exec(upto);
+      return m ? { start: upto.length - m[2].length - 1, partial: m[2] } : null;
+    }
+
+    function updateSuggestions() {
+      const ctx = mentionPrefix();
+      if (!ctx) {
+        suggestions.value = [];
+        return;
+      }
+      const partial = ctx.partial.toLowerCase();
+      suggestions.value = participants.value
+        .filter((p) => !isMe(p.name) && p.name.toLowerCase().startsWith(partial))
+        .slice(0, 8);
+      suggestIndex.value = 0;
+    }
+
+    function pickSuggestion(who) {
+      const ctx = mentionPrefix();
+      const el = draftEl.value;
+      if (!ctx || !el) return;
+      const before = draft.value.slice(0, ctx.start);
+      const after = draft.value.slice(el.selectionStart);
+      const insert = `@${who.name}${after.startsWith(' ') ? '' : ' '}`;
+      draft.value = before + insert + after;
+      suggestions.value = [];
+      const caret = before.length + insert.length;
+      nextTick(() => {
+        el.focus();
+        el.setSelectionRange(caret, caret);
+      });
+    }
+
+    function onDraftKey(e) {
+      if (!suggestions.value.length) return;
+      const n = suggestions.value.length;
+      switch (e.key) {
+        case 'ArrowDown':
+          suggestIndex.value = (suggestIndex.value + 1) % n;
+          break;
+        case 'ArrowUp':
+          suggestIndex.value = (suggestIndex.value - 1 + n) % n;
+          break;
+        case 'Tab':
+        case 'Enter':
+          pickSuggestion(suggestions.value[suggestIndex.value]);
+          break;
+        case 'Escape':
+          suggestions.value = [];
+          break;
+        default:
+          return;
+      }
+      e.preventDefault();
+    }
+
+    function insertMention(who) {
+      if (!who || isMe(who) || !canPost.value) return;
+      const el = draftEl.value;
+      const caret = el ? el.selectionStart : draft.value.length;
+      const before = draft.value.slice(0, caret);
+      const after = draft.value.slice(caret);
+      const pad = before && !/\s$/.test(before) ? ' ' : '';
+      const insert = `${pad}@${who} `;
+      draft.value = before + insert + after;
+      suggestions.value = [];
+      nextTick(() => {
+        if (!el) return;
+        el.focus();
+        const at = before.length + insert.length;
+        el.setSelectionRange(at, at);
+      });
+    }
+
+    // --- agents -------------------------------------------------------------
+
+    const modelChoices = computed(() => modelsByNode(nodes.value));
+    const agentsInRoom = computed(() =>
+      agents.value.filter((a) => !roomID.value || a.agent.room === roomID.value),
+    );
+    // Which models the chosen home node has. Picking a model from a machine
+    // that does not have it would fail only once the agent tried to start, so
+    // the form narrows the list instead.
+    const modelsForHome = computed(() => {
+      const home = agentForm.value && agentForm.value.home;
+      const node = modelChoices.value.find((n) => n.id === home);
+      return node ? node.models : [];
+    });
+
+    async function loadAgents() {
+      try {
+        const res = await api.agents();
+        agents.value = res.agents || [];
+      } catch (err) {
+        handle(err);
+      }
+    }
+
+    function toggleAgents() {
+      showAgents.value = !showAgents.value;
+      if (!showAgents.value) {
+        if (agentTimer) clearInterval(agentTimer);
+        agentTimer = null;
+        agentForm.value = null;
+        return;
+      }
+      loadAgents();
+      agentTimer = setInterval(loadAgents, AGENTS_MS);
+    }
+
+    function newAgent() {
+      if (!canWrite.value) return;
+      agentError.value = '';
+      // Default to this node, which is the one whose models we can be sure of.
+      const self = nodes.value.find((n) => n.self);
+      agentForm.value = blankAgent(roomID.value, self ? self.id : node.value.node_id);
+    }
+
+    function editAgent(status) {
+      if (!canWrite.value) return;
+      agentError.value = '';
+      agentForm.value = formFor(status.agent);
+    }
+
+    function cancelAgentForm() {
+      agentForm.value = null;
+      agentError.value = '';
+    }
+
+    async function saveAgent() {
+      const form = agentForm.value;
+      if (!form || busy.value || !canWrite.value) return;
+      const creating = !form.id;
+      busy.value = true;
+      agentError.value = '';
+      try {
+        const spec = specFrom(form, { creating });
+        if (creating) await api.createAgent(spec);
+        else await api.patchAgent(form.id, spec);
+        agentForm.value = null;
+        await loadAgents();
+      } catch (err) {
+        if (err instanceof ApiError && err.expired) handle(err);
+        else agentError.value = err.message || String(err);
+      } finally {
+        busy.value = false;
+      }
+    }
+
+    async function setAgentEnabled(status, enabled) {
+      if (!canWrite.value) return;
+      try {
+        await api.patchAgent(status.agent.id, { enabled });
+        await loadAgents();
+      } catch (err) {
+        if (err instanceof ApiError && err.expired) handle(err);
+        else agentError.value = err.message || String(err);
+      }
+    }
+
+    async function removeAgent(status) {
+      if (!canWrite.value) return;
+      if (!window.confirm(`Delete the agent "${status.agent.name}"? Its messages stay in the room.`)) return;
+      try {
+        await api.deleteAgent(status.agent.id);
+        if (agentForm.value && agentForm.value.id === status.agent.id) agentForm.value = null;
+        await loadAgents();
+      } catch (err) {
+        if (err instanceof ApiError && err.expired) handle(err);
+        else agentError.value = err.message || String(err);
+      }
+    }
+
+    // --- view plumbing ------------------------------------------------------
+
+    function scrollToBottom() {
+      const el = logEl.value;
+      if (!el) return;
+      // Leave the view alone if the reader has scrolled up to look at
+      // something; jumping them to the end mid-read is maddening.
+      const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+      nextTick(() => {
+        if (atBottom) el.scrollTop = el.scrollHeight;
+      });
+    }
+
+    const focusDraft = () => nextTick(() => draftEl.value && draftEl.value.focus());
+
+    onBeforeUnmount(() => {
+      if (clusterTimer) clearInterval(clusterTimer);
+      if (agentTimer) clearInterval(agentTimer);
+      teardown();
+    });
+    window.addEventListener('beforeunload', () => {
+      if (joined.value && navigator.sendBeacon) {
+        // A best-effort goodbye so the name is released at once rather than
+        // lapsing; sendBeacon survives the page going away.
+        navigator.sendBeacon(`/api/rooms/${encodeURIComponent(roomID.value)}/leave?token=${session.token}`);
+      }
+    });
+
+    // Pick up where we left off: a token in hand means rejoin, and a
+    // remembered choice to observe means observe.
+    if (session.token && session.name) join();
+    else if (session.observing) observe();
+
+    return {
+      name, joined, observing, inRoom, canWrite, busy, error, notice,
+      node, nodes, links, rooms, roomList, roomID, room,
+      participants, status, messages, draft, logEl, draftEl, suggestions, suggestIndex,
+      showNewRoom, newRoomName, newRoomTopic, showRoomMenu, canPost,
+      join, observe, stopObserving, leave, openRoom, createRoom, setState, send, reload,
+      updateSuggestions, pickSuggestion, onDraftKey, insertMention,
+      isMe, mentionsMe, isAgent, nodeName, nodeState, nodeLink,
+      segments, formatTime, stampToCursor, loadCluster,
+      agents, agentsInRoom, showAgents, agentForm, agentError, hostsAgents,
+      modelChoices, modelsForHome, MODES, stateLabel,
+      nodeSkewed, anySkew, ourSchema,
+      toggleAgents, newAgent, editAgent, cancelAgentForm, saveAgent,
+      setAgentEnabled, removeAgent, loadAgents,
+    };
+  },
+}).mount('#app');

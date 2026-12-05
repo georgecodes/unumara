@@ -1,0 +1,578 @@
+// Package api is the node's HTTP surface: the JSON API for clients, the SSE
+// event stream, and the embedded web client.
+//
+// Authentication is a bearer token issued by this node's session endpoint. It
+// identifies a display name on this node and nothing more — there are no
+// accounts and no authorisation beyond "you are who you said you were", which
+// suits a tool run on machines its operator owns.
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"chatagents/internal/agent"
+	"chatagents/internal/chat"
+	"chatagents/internal/hlc"
+	"chatagents/internal/peer"
+	"chatagents/internal/room"
+	"chatagents/internal/store"
+)
+
+const (
+	// maxBodyBytes caps a request body. Messages are the largest thing a
+	// client sends and they are bounded by chat.MaxTextRunes.
+	maxBodyBytes = 64 << 10
+	// sessionTTL is how long a browser session survives without contact.
+	sessionTTL = 10 * time.Minute
+)
+
+// Server serves the API and the web client.
+type Server struct {
+	svc    *room.Service
+	log    *slog.Logger
+	spec   []byte
+	web    fs.FS
+	mux    *http.ServeMux
+	peers  http.Handler      // mounted at /peer/, nil when running standalone
+	links  *peer.Manager     // link health and agent write routing
+	agents *agent.Supervisor // live agent state, nil when this node hosts none
+}
+
+// Options configures a Server.
+type Options struct {
+	// Spec is the OpenAPI document served at /api/openapi.yaml.
+	Spec []byte
+	// Web is the static web client, served at /.
+	Web fs.FS
+	// Peers handles the node-to-node protocol under /peer/.
+	Peers http.Handler
+	// Links reports peer link health and routes agent writes to their home
+	// node. Optional: a standalone node has none.
+	Links *peer.Manager
+	// Agents supervises this node's agents and reports what they are doing.
+	// Optional: a node without Ollama hosts none.
+	Agents *agent.Supervisor
+	Log    *slog.Logger
+}
+
+// New wires up the routes.
+func New(svc *room.Service, opts Options) *Server {
+	log := opts.Log
+	if log == nil {
+		log = slog.Default()
+	}
+	s := &Server{svc: svc, log: log, spec: opts.Spec, web: opts.Web,
+		peers: opts.Peers, links: opts.Links, agents: opts.Agents}
+	s.mux = http.NewServeMux()
+
+	s.mux.HandleFunc("POST /api/session", s.handleCreateSession)
+	s.mux.HandleFunc("DELETE /api/session", s.handleDeleteSession)
+	s.mux.HandleFunc("GET /api/cluster", s.handleCluster)
+
+	s.mux.HandleFunc("GET /api/rooms", s.handleListRooms)
+	s.mux.HandleFunc("POST /api/rooms", s.handleCreateRoom)
+	s.mux.HandleFunc("GET /api/rooms/{id}", s.handleRoom)
+	s.mux.HandleFunc("PATCH /api/rooms/{id}", s.handlePatchRoom)
+	s.mux.HandleFunc("GET /api/rooms/{id}/messages", s.handleMessages)
+	s.mux.HandleFunc("POST /api/rooms/{id}/messages", s.handlePostMessage)
+	s.mux.HandleFunc("POST /api/rooms/{id}/actions", s.handlePostAction)
+	s.mux.HandleFunc("POST /api/rooms/{id}/join", s.handleJoin)
+	s.mux.HandleFunc("POST /api/rooms/{id}/leave", s.handleLeave)
+	s.mux.HandleFunc("GET /api/rooms/{id}/events", s.handleEvents)
+
+	s.mux.HandleFunc("GET /api/agents", s.handleListAgents)
+	s.mux.HandleFunc("POST /api/agents", s.handleCreateAgent)
+	s.mux.HandleFunc("PATCH /api/agents/{id}", s.handlePatchAgent)
+	s.mux.HandleFunc("DELETE /api/agents/{id}", s.handleDeleteAgent)
+
+	s.mux.HandleFunc("GET /api/openapi.yaml", s.handleSpec)
+	s.mux.HandleFunc("/api/", s.handleAPIFallback)
+
+	if s.peers != nil {
+		s.mux.Handle("/peer/", s.peers)
+	}
+	if s.web != nil {
+		s.mux.Handle("/", http.FileServerFS(s.web))
+	}
+	return s
+}
+
+// ServeHTTP logs each request and dispatches it.
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	lw := &statusWriter{ResponseWriter: w, status: http.StatusOK}
+	s.mux.ServeHTTP(lw, r)
+
+	// Event streams live for minutes; logging them on completion only would
+	// hide them entirely, so they are logged as they open instead.
+	level := slog.LevelDebug
+	if lw.status >= 400 {
+		level = slog.LevelWarn
+	}
+	s.log.Log(r.Context(), level, "request",
+		"method", r.Method, "path", r.URL.Path, "status", lw.status,
+		"from", r.RemoteAddr, "took", time.Since(start).Round(time.Microsecond))
+}
+
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+// Unwrap lets http.ResponseController reach the real writer for flushing.
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// --- sessions ---------------------------------------------------------------
+
+type sessionRequest struct {
+	Name string `json:"name"`
+}
+
+type sessionResponse struct {
+	Name  string        `json:"name"`
+	Token string        `json:"token"`
+	Node  chat.Identity `json:"node"`
+	Rooms []chat.Room   `json:"rooms"`
+}
+
+func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
+	var req sessionRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if !chat.ValidName(name) {
+		fail(w, http.StatusBadRequest, room.ErrBadName.Error())
+		return
+	}
+	if strings.EqualFold(name, chat.SystemAuthor) {
+		fail(w, http.StatusBadRequest, "that name is reserved for the room itself")
+		return
+	}
+	sess, err := s.svc.Store().CreateSession(r.Context(), name, sessionTTL)
+	if err != nil {
+		s.failErr(w, err)
+		return
+	}
+	rooms, err := s.svc.Rooms(r.Context())
+	if err != nil {
+		s.failErr(w, err)
+		return
+	}
+	s.log.Info("session opened", "name", sess.Name)
+	writeJSON(w, http.StatusOK, sessionResponse{
+		Name: sess.Name, Token: sess.Token, Node: s.svc.Identity(), Rooms: rooms,
+	})
+}
+
+func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
+	token := bearer(r)
+	sess, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	// Drop the name from every room before releasing it, so nobody is left
+	// showing as present on a node that has forgotten them.
+	rooms, err := s.svc.Store().RoomsWithParticipant(r.Context(), s.svc.Identity().NodeID, sess.Name, s.svc.TTL())
+	if err == nil {
+		for _, id := range rooms {
+			if err := s.svc.Leave(r.Context(), id, room.Author{Name: sess.Name, Kind: chat.AuthorHuman}); err != nil {
+				s.log.Warn("leaving room on session close", "room", id, "err", err)
+			}
+		}
+	}
+	if err := s.svc.Store().DeleteSession(r.Context(), token); err != nil {
+		s.failErr(w, err)
+		return
+	}
+	s.log.Info("session closed", "name", sess.Name)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// --- cluster ----------------------------------------------------------------
+
+type clusterResponse struct {
+	Node  chat.Identity `json:"node"`
+	Nodes []chat.Node   `json:"nodes"`
+	// Links is this node's view of its peer connections. Absent on a
+	// standalone node, which is how a client can tell the two apart.
+	Links []peer.Status `json:"links,omitempty"`
+	// HostsAgents is true when this node can run agents, which it cannot
+	// without a reachable Ollama. A client needs this to explain why the
+	// model list is empty.
+	HostsAgents bool `json:"hosts_agents"`
+}
+
+func (s *Server) handleCluster(w http.ResponseWriter, r *http.Request) {
+	nodes, err := s.svc.Store().Nodes(r.Context())
+	if err != nil {
+		s.failErr(w, err)
+		return
+	}
+	self := s.svc.Identity()
+	for i := range nodes {
+		nodes[i].Self = nodes[i].ID == self.NodeID
+	}
+	res := clusterResponse{Node: self, Nodes: nodes, HostsAgents: s.agents != nil}
+	if s.links != nil {
+		res.Links = s.links.Status()
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// --- rooms ------------------------------------------------------------------
+
+func (s *Server) handleListRooms(w http.ResponseWriter, r *http.Request) {
+	rooms, err := s.svc.Rooms(r.Context())
+	if err != nil {
+		s.failErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"rooms": rooms})
+}
+
+type createRoomRequest struct {
+	Name  string `json:"name"`
+	Topic string `json:"topic"`
+}
+
+func (s *Server) handleCreateRoom(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.authenticate(w, r); !ok {
+		return
+	}
+	var req createRoomRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	rm, err := s.svc.CreateRoom(r.Context(), req.Name, req.Topic)
+	if err != nil {
+		s.failErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, rm)
+}
+
+func (s *Server) handleRoom(w http.ResponseWriter, r *http.Request) {
+	after, ok := cursorParam(w, r)
+	if !ok {
+		return
+	}
+	snap, err := s.svc.Snapshot(r.Context(), r.PathValue("id"), after, limitParam(r))
+	if err != nil {
+		s.failErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
+type patchRoomRequest struct {
+	Name  string         `json:"name"`
+	Topic string         `json:"topic"`
+	State chat.RoomState `json:"state"`
+}
+
+func (s *Server) handlePatchRoom(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	var req patchRoomRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	id := r.PathValue("id")
+	before, err := s.svc.Room(r.Context(), id)
+	if err != nil {
+		s.failErr(w, err)
+		return
+	}
+	rm, err := s.svc.SetRoomMeta(r.Context(), id, req.Name, req.Topic, req.State)
+	if err != nil {
+		s.failErr(w, err)
+		return
+	}
+	// Say who changed the state, so a closed room explains itself.
+	if req.State != "" && req.State != before.State {
+		if _, err := s.svc.Notice(r.Context(), id,
+			fmt.Sprintf("%s %s the room", sess.Name, stateVerb(req.State))); err != nil {
+			s.log.Warn("announcing room state change", "room", id, "err", err)
+		}
+	}
+	writeJSON(w, http.StatusOK, rm)
+}
+
+func stateVerb(state chat.RoomState) string {
+	switch state {
+	case chat.RoomOpen:
+		return "reopened"
+	case chat.RoomClosed:
+		return "closed"
+	case chat.RoomArchived:
+		return "archived"
+	}
+	return "changed"
+}
+
+// --- messages ---------------------------------------------------------------
+
+func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
+	after, ok := cursorParam(w, r)
+	if !ok {
+		return
+	}
+	id := r.PathValue("id")
+	if _, err := s.svc.Room(r.Context(), id); err != nil {
+		s.failErr(w, err)
+		return
+	}
+	msgs, err := s.svc.Messages(r.Context(), id, after, limitParam(r))
+	if err != nil {
+		s.failErr(w, err)
+		return
+	}
+	cursor := after
+	if len(msgs) > 0 {
+		cursor = msgs[len(msgs)-1].Stamp
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"messages": msgs,
+		"cursor":   cursor.String(),
+		"more":     len(msgs) == chat.PageSize,
+	})
+}
+
+type postMessageRequest struct {
+	Text string `json:"text"`
+}
+
+func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	var req postMessageRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	author := room.Author{Name: sess.Name, Kind: chat.AuthorHuman}
+	id := r.PathValue("id")
+	// Posting counts as presence, so an active writer never lapses.
+	if err := s.svc.Touch(r.Context(), id, author); err != nil {
+		s.failErr(w, err)
+		return
+	}
+	m, err := s.svc.Post(r.Context(), id, author, req.Text)
+	if err != nil {
+		s.failErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, m)
+}
+
+type postActionRequest struct {
+	Text      string `json:"text"`
+	Recipient string `json:"recipient"`
+}
+
+func (s *Server) handlePostAction(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	var req postActionRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	author := room.Author{Name: sess.Name, Kind: chat.AuthorHuman}
+	id := r.PathValue("id")
+	if err := s.svc.Touch(r.Context(), id, author); err != nil {
+		s.failErr(w, err)
+		return
+	}
+	m, err := s.svc.PostAction(r.Context(), id, author, req.Text, req.Recipient)
+	if err != nil {
+		s.failErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, m)
+}
+
+// --- presence ---------------------------------------------------------------
+
+func (s *Server) handleJoin(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	id := r.PathValue("id")
+	if err := s.svc.Join(r.Context(), id, room.Author{Name: sess.Name, Kind: chat.AuthorHuman}); err != nil {
+		s.failErr(w, err)
+		return
+	}
+	snap, err := s.svc.Snapshot(r.Context(), id, hlc.Stamp{}, limitParam(r))
+	if err != nil {
+		s.failErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleLeave(w http.ResponseWriter, r *http.Request) {
+	sess, ok := s.authenticate(w, r)
+	if !ok {
+		return
+	}
+	if err := s.svc.Leave(r.Context(), r.PathValue("id"),
+		room.Author{Name: sess.Name, Kind: chat.AuthorHuman}); err != nil {
+		s.failErr(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// --- plumbing ---------------------------------------------------------------
+
+func (s *Server) handleSpec(w http.ResponseWriter, r *http.Request) {
+	if len(s.spec) == 0 {
+		fail(w, http.StatusNotFound, "no specification was embedded in this build")
+		return
+	}
+	w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Write(s.spec)
+}
+
+// apiRoutes maps each API path to the methods it accepts, so that a wrong
+// method gets a 405 naming the right one rather than a bare 404.
+var apiRoutes = map[string]string{
+	"/api/session":      "POST, DELETE",
+	"/api/cluster":      "GET",
+	"/api/rooms":        "GET, POST",
+	"/api/agents":       "GET, POST",
+	"/api/openapi.yaml": "GET",
+}
+
+func (s *Server) handleAPIFallback(w http.ResponseWriter, r *http.Request) {
+	if methods, ok := apiRoutes[r.URL.Path]; ok {
+		w.Header().Set("Allow", methods)
+		fail(w, http.StatusMethodNotAllowed, "method not allowed; use "+methods)
+		return
+	}
+	// Room and agent sub-paths carry an id, so they are matched by shape.
+	if parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/"); len(parts) >= 3 {
+		switch parts[1] {
+		case "rooms":
+			fail(w, http.StatusMethodNotAllowed, "method not allowed on this room endpoint")
+			return
+		case "agents":
+			fail(w, http.StatusMethodNotAllowed, "method not allowed on this agent endpoint")
+			return
+		}
+	}
+	fail(w, http.StatusNotFound, "no such endpoint; see /api/openapi.yaml")
+}
+
+// authenticate resolves the bearer token to a live session, refreshing it.
+func (s *Server) authenticate(w http.ResponseWriter, r *http.Request) (store.Session, bool) {
+	token := bearer(r)
+	if token == "" {
+		fail(w, http.StatusUnauthorized, "a session token is required; POST /api/session first")
+		return store.Session{}, false
+	}
+	sess, err := s.svc.Store().TouchSession(r.Context(), token, sessionTTL)
+	if errors.Is(err, store.ErrNotFound) {
+		fail(w, http.StatusUnauthorized, "session is unknown or has expired; join again")
+		return store.Session{}, false
+	}
+	if err != nil {
+		s.failErr(w, err)
+		return store.Session{}, false
+	}
+	return sess, true
+}
+
+// bearer reads the token from the Authorization header, falling back to a
+// query parameter because EventSource cannot set headers.
+func bearer(r *http.Request) string {
+	if h := r.Header.Get("Authorization"); h != "" {
+		if token, ok := strings.CutPrefix(h, "Bearer "); ok {
+			return strings.TrimSpace(token)
+		}
+	}
+	return strings.TrimSpace(r.URL.Query().Get("token"))
+}
+
+func cursorParam(w http.ResponseWriter, r *http.Request) (hlc.Stamp, bool) {
+	raw := r.URL.Query().Get("after")
+	st, err := hlc.ParseStamp(raw)
+	if err != nil {
+		fail(w, http.StatusBadRequest, "invalid cursor: "+err.Error())
+		return hlc.Stamp{}, false
+	}
+	return st, true
+}
+
+func limitParam(r *http.Request) int {
+	n, err := strconv.Atoi(r.URL.Query().Get("limit"))
+	if err != nil || n <= 0 {
+		return chat.PageSize
+	}
+	return min(n, chat.PageSize)
+}
+
+func decode(w http.ResponseWriter, r *http.Request, dst any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		fail(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		return false
+	}
+	return true
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		slog.Default().Warn("writing response", "err", err)
+	}
+}
+
+func fail(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+// failErr maps a domain error to a status code. Anything unrecognised is a
+// 500 and is logged, since it means a bug rather than a bad request.
+func (s *Server) failErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		fail(w, http.StatusNotFound, "not found")
+	case errors.Is(err, store.ErrNameTaken):
+		fail(w, http.StatusConflict, "that name is in use on this node; pick another")
+	case errors.Is(err, store.ErrRoomExists):
+		fail(w, http.StatusConflict, store.ErrRoomExists.Error())
+	case errors.Is(err, room.ErrClosed):
+		fail(w, http.StatusConflict, err.Error())
+	case errors.Is(err, room.ErrEmpty), errors.Is(err, room.ErrTooLong),
+		errors.Is(err, room.ErrBadName), errors.Is(err, room.ErrInvalid):
+		fail(w, http.StatusBadRequest, err.Error())
+	default:
+		s.log.Error("request failed", "err", err)
+		fail(w, http.StatusInternalServerError, "internal error")
+	}
+}

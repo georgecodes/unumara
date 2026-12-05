@@ -1,0 +1,111 @@
+// Client for the node API. One module so the Vue app never builds a URL or
+// reads a status code itself.
+
+const TOKEN_KEY = 'chatagents.token';
+const NAME_KEY = 'chatagents.name';
+const OBSERVE_KEY = 'chatagents.observing';
+
+export class ApiError extends Error {
+  constructor(message, status) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+  }
+
+  // Unauthorized means the session lapsed and the client must claim its name
+  // again; every caller treats that the same way.
+  get expired() {
+    return this.status === 401;
+  }
+}
+
+export const session = {
+  get token() {
+    return localStorage.getItem(TOKEN_KEY) || '';
+  },
+  get name() {
+    return localStorage.getItem(NAME_KEY) || '';
+  },
+  save(name, token) {
+    localStorage.setItem(NAME_KEY, name);
+    localStorage.setItem(TOKEN_KEY, token);
+  },
+  // forget drops the token but keeps the name, so rejoining after an expiry
+  // only takes one click.
+  forget() {
+    localStorage.removeItem(TOKEN_KEY);
+  },
+
+  // Observing is remembered, so a reload does not silently put a lurker back
+  // in the room under their old name.
+  get observing() {
+    return localStorage.getItem(OBSERVE_KEY) === '1';
+  },
+  setObserving(on) {
+    if (on) localStorage.setItem(OBSERVE_KEY, '1');
+    else localStorage.removeItem(OBSERVE_KEY);
+  },
+};
+
+async function request(method, path, body) {
+  const headers = {};
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (session.token) headers.Authorization = `Bearer ${session.token}`;
+
+  const res = await fetch(path, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (res.status === 204) return null;
+
+  const data = await res.json().catch(() => null);
+  if (!res.ok) {
+    throw new ApiError((data && data.error) || res.statusText || 'request failed', res.status);
+  }
+  return data;
+}
+
+const query = (params) => {
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(params)) {
+    if (v !== undefined && v !== null && v !== '') q.set(k, v);
+  }
+  const s = q.toString();
+  return s ? `?${s}` : '';
+};
+
+export const api = {
+  openSession: (name) => request('POST', '/api/session', { name }),
+  closeSession: () => request('DELETE', '/api/session'),
+
+  cluster: () => request('GET', '/api/cluster'),
+
+  rooms: () => request('GET', '/api/rooms'),
+  createRoom: (name, topic) => request('POST', '/api/rooms', { name, topic }),
+  room: (id, after) => request('GET', `/api/rooms/${encodeURIComponent(id)}${query({ after })}`),
+  patchRoom: (id, patch) => request('PATCH', `/api/rooms/${encodeURIComponent(id)}`, patch),
+
+  messages: (id, after) =>
+    request('GET', `/api/rooms/${encodeURIComponent(id)}/messages${query({ after })}`),
+  post: (id, text) => request('POST', `/api/rooms/${encodeURIComponent(id)}/messages`, { text }),
+  action: (id, text, recipient) =>
+    request('POST', `/api/rooms/${encodeURIComponent(id)}/actions`, { text, recipient }),
+
+  join: (id) => request('POST', `/api/rooms/${encodeURIComponent(id)}/join`),
+  leave: (id) => request('POST', `/api/rooms/${encodeURIComponent(id)}/leave`),
+
+  // Agents are read from whichever node serves this page, because every node
+  // holds the whole fleet's configuration. Writes go to the same place and are
+  // forwarded to the agent's home node by the server.
+  agents: () => request('GET', '/api/agents'),
+  createAgent: (spec) => request('POST', '/api/agents', spec),
+  patchAgent: (id, spec) => request('PATCH', `/api/agents/${encodeURIComponent(id)}`, spec),
+  deleteAgent: (id) => request('DELETE', `/api/agents/${encodeURIComponent(id)}`),
+
+  // eventsURL is handed to EventSource, which cannot set an Authorization
+  // header, so the token travels as a parameter instead. `after` is an
+  // arrival number, not a message cursor — see log.js.
+  eventsURL: (id, after) =>
+    `/api/rooms/${encodeURIComponent(id)}/events${query({ after, token: session.token })}`,
+};

@@ -1,0 +1,360 @@
+package peer
+
+import (
+	"crypto/subtle"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+
+	"chatagents/internal/room"
+)
+
+const (
+	// maxPeerBody caps a push or sync request body. Catch-up batches are the
+	// largest thing a peer sends and they are bounded by syncLimit.
+	maxPeerBody = 8 << 20
+	// syncLimit is the default number of envelopes in one catch-up batch.
+	syncLimit = 200
+	// peerHeartbeat keeps an idle link from being mistaken for a dead one.
+	peerHeartbeat = 15 * time.Second
+	// peerSubBuffer is how far behind a peer stream may fall before it is cut
+	// off. It is generous compared with a browser's: a peer catching up after
+	// a netsplit legitimately has a lot to take in, and cutting it off means
+	// another full sync.
+	peerSubBuffer = 1024
+)
+
+// Handler serves the node-to-node protocol under /peer/.
+type Handler struct {
+	svc *room.Service
+	// key is the shared cluster secret. Every node in a cluster has the same
+	// one, and it is the only thing standing between a room and anyone who can
+	// reach the port.
+	key   string
+	addr  string
+	log   *slog.Logger
+	peers *Manager
+	mux   *http.ServeMux
+}
+
+// NewHandler returns the peer-facing HTTP handler. addr is how this node
+// advertises itself to others.
+func NewHandler(svc *room.Service, mgr *Manager, key, addr string, log *slog.Logger) *Handler {
+	if log == nil {
+		log = slog.Default()
+	}
+	h := &Handler{svc: svc, key: key, addr: addr, log: log, peers: mgr, mux: http.NewServeMux()}
+	h.mux.HandleFunc("POST /peer/hello", h.handleHello)
+	h.mux.HandleFunc("POST /peer/sync", h.handleSync)
+	h.mux.HandleFunc("POST /peer/push", h.handlePush)
+	h.mux.HandleFunc("POST /peer/agents", h.handleAgentWrite)
+	h.mux.HandleFunc("GET /peer/events", h.handleEvents)
+	h.mux.HandleFunc("/peer/", func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "no such peer endpoint", http.StatusNotFound)
+	})
+	return h
+}
+
+// ServeHTTP authenticates every peer request before dispatching it.
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !h.authorised(r) {
+		h.log.Warn("peer request rejected", "path", r.URL.Path, "from", r.RemoteAddr)
+		// Deliberately unhelpful: a caller without the key learns only that
+		// it was refused, not whether the key was wrong or absent.
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	h.mux.ServeHTTP(w, r)
+}
+
+// authorised compares the presented secret in constant time, so a wrong key
+// cannot be discovered a byte at a time by timing the reply.
+func (h *Handler) authorised(r *http.Request) bool {
+	presented, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	presented = strings.TrimSpace(presented)
+	if h.key == "" || presented == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(presented), []byte(h.key)) == 1
+}
+
+// handleHello answers a greeting with our own, and treats the greeting as a
+// source of peers to dial.
+func (h *Handler) handleHello(w http.ResponseWriter, r *http.Request) {
+	var in Hello
+	if !decode(w, r, &in) {
+		return
+	}
+	h.absorbHello(r, in)
+
+	out, err := h.greeting(r)
+	if err != nil {
+		h.log.Error("building hello", "err", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, out)
+}
+
+// absorbHello records what a greeting told us: the peer's record, the rooms it
+// holds, and the addresses it knows.
+func (h *Handler) absorbHello(r *http.Request, in Hello) {
+	ctx := r.Context()
+	if in.Node.ID != "" {
+		if _, err := h.svc.ApplyNode(ctx, in.Node, in.Node.ID); err != nil {
+			h.log.Warn("applying a peer's node record", "peer", in.Node.ID, "err", err)
+		}
+	}
+	for _, rm := range in.Rooms {
+		if _, err := h.svc.ApplyRoom(ctx, rm, in.Node.ID); err != nil {
+			h.log.Warn("applying a peer's room", "room", rm.ID, "err", err)
+		}
+	}
+	if h.peers != nil {
+		h.peers.Learn(in.Node.Addr)
+		for _, addr := range in.Peers {
+			h.peers.Learn(addr)
+		}
+	}
+}
+
+// greeting builds this node's side of a hello.
+func (h *Handler) greeting(r *http.Request) (Hello, error) {
+	ctx := r.Context()
+	rooms, err := h.svc.Rooms(ctx)
+	if err != nil {
+		return Hello{}, err
+	}
+	streams, err := h.svc.Store().Streams(ctx)
+	if err != nil {
+		return Hello{}, err
+	}
+	var known []string
+	if h.peers != nil {
+		known = h.peers.Known()
+	}
+	return Hello{
+		Node:    h.svc.SelfNode(ctx, h.addr, h.peers.Models()),
+		Peers:   known,
+		Rooms:   rooms,
+		Streams: streams,
+	}, nil
+}
+
+// handleSync answers a catch-up request with what the caller lacks.
+func (h *Handler) handleSync(w http.ResponseWriter, r *http.Request) {
+	var req SyncRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	limit := req.Limit
+	if limit <= 0 || limit > syncLimit {
+		limit = syncLimit
+	}
+
+	res, err := h.catchUp(r, req.Have, limit)
+	if err != nil {
+		h.log.Error("building sync batch", "err", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	writeJSON(w, res)
+}
+
+// catchUp collects messages the caller is missing from every origin we hold.
+//
+// It walks each origin's stream from the caller's watermark, which is why a
+// node's own log must be gapless: one number per origin is enough to describe
+// what a peer has, however it arrived.
+func (h *Handler) catchUp(r *http.Request, have map[string]int64, limit int) (SyncResponse, error) {
+	ctx := r.Context()
+	ours, err := h.svc.Store().Streams(ctx)
+	if err != nil {
+		return SyncResponse{}, err
+	}
+
+	res := SyncResponse{Envelopes: []Envelope{}}
+	// Rooms first: a message for a room the caller has never heard of is of
+	// little use to it, and room records are few.
+	rooms, err := h.svc.Rooms(ctx)
+	if err != nil {
+		return SyncResponse{}, err
+	}
+	for i := range rooms {
+		res.Envelopes = append(res.Envelopes, Envelope{Kind: KindRoom, Room: &rooms[i]})
+	}
+	nodes, err := h.svc.Store().Nodes(ctx)
+	if err != nil {
+		return SyncResponse{}, err
+	}
+	for i := range nodes {
+		n := nodes[i]
+		n.Self = false // meaningful only to whoever served it
+		res.Envelopes = append(res.Envelopes, Envelope{Kind: KindNode, Node: &n})
+	}
+	// Tombstones included: a deleted agent that was simply omitted would be
+	// handed straight back by whichever peer still held the live record.
+	agents, err := h.svc.Store().AgentsAll(ctx)
+	if err != nil {
+		return SyncResponse{}, err
+	}
+	for i := range agents {
+		res.Envelopes = append(res.Envelopes, Envelope{Kind: KindAgent, Agent: &agents[i]})
+	}
+
+	for origin, stream := range ours {
+		from := have[origin]
+		if from >= stream.Contiguous {
+			continue
+		}
+		room := limit - len(res.Envelopes)
+		if room <= 0 {
+			res.More = true
+			break
+		}
+		msgs, err := h.svc.Store().Range(ctx, origin, from, room)
+		if err != nil {
+			return SyncResponse{}, err
+		}
+		for i := range msgs {
+			res.Envelopes = append(res.Envelopes, Envelope{Kind: KindMessage, Message: &msgs[i]})
+		}
+		if len(msgs) == room && stream.Contiguous > from+int64(len(msgs)) {
+			res.More = true
+		}
+	}
+
+	// Presence last: it is soft state, and a peer that has not caught up on
+	// messages has no use for who is in a room yet.
+	if !res.More {
+		for _, rm := range rooms {
+			people, err := h.svc.LocalPresence(ctx, rm.ID)
+			if err != nil {
+				return SyncResponse{}, err
+			}
+			if len(people) == 0 {
+				continue
+			}
+			res.Envelopes = append(res.Envelopes, Envelope{
+				Kind: KindPresence,
+				Presence: &PresenceState{
+					Node: h.svc.Identity().NodeID, Room: rm.ID, Participants: people,
+				},
+			})
+		}
+	}
+	return res, nil
+}
+
+// handlePush applies envelopes a peer sent us.
+func (h *Handler) handlePush(w http.ResponseWriter, r *http.Request) {
+	var batch []Envelope
+	if !decode(w, r, &batch) {
+		return
+	}
+	from := peerID(r)
+	applied := 0
+	for _, env := range batch {
+		ok, err := applyEnvelope(r.Context(), h.peers, env, from)
+		if err != nil {
+			// One unusable item must not cost the peer the rest of the batch.
+			h.log.Warn("applying a pushed envelope", "kind", env.Kind, "peer", from, "err", err)
+			continue
+		}
+		if ok {
+			applied++
+		}
+	}
+	writeJSON(w, map[string]int{"applied": applied})
+}
+
+// handleEvents streams this node's changes to a peer as they happen.
+//
+// Unlike the browser stream there is no backfill: a peer catches up through
+// sync, which is watermark-driven and therefore exact, and then listens here
+// for what comes next. Mixing the two would mean sending history twice.
+func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
+	peer := peerID(r)
+	sub := h.svc.SubscribeBuffered("", peerSubBuffer)
+	defer sub.Close()
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	rc := http.NewResponseController(w)
+	rc.Flush()
+	h.log.Info("peer stream opened", "peer", peer, "from", r.RemoteAddr)
+	defer func() { h.log.Info("peer stream closed", "peer", peer) }()
+
+	ticker := time.NewTicker(peerHeartbeat)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ticker.C:
+			if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
+				return
+			}
+			rc.Flush()
+		case <-sub.Done():
+			if sub.Lagged() {
+				// The peer must re-sync; ending the stream makes its link
+				// reconnect, which starts with exactly that.
+				h.log.Warn("peer stream fell behind; forcing a resync", "peer", peer)
+			}
+			return
+		case ev := <-sub.Events():
+			// Never send a change straight back to where it came from.
+			if peer != "" && ev.From == peer {
+				continue
+			}
+			env, ok := envelopeForEvent(h.svc, ev)
+			if !ok {
+				continue
+			}
+			body, err := json.Marshal(env)
+			if err != nil {
+				continue
+			}
+			if _, err := fmt.Fprintf(w, "event: envelope\ndata: %s\n\n", body); err != nil {
+				return
+			}
+			rc.Flush()
+		}
+	}
+}
+
+// peerID reads the caller's node id from the request. It is advisory — the
+// cluster key is what authenticates — and is used only to avoid echoing a
+// peer's own changes back to it.
+func peerID(r *http.Request) string {
+	if id := r.Header.Get(HeaderNode); id != "" {
+		return id
+	}
+	return r.URL.Query().Get("node")
+}
+
+// HeaderNode carries the calling node's id on peer requests.
+const HeaderNode = "X-Chatagents-Node"
+
+func decode(w http.ResponseWriter, r *http.Request, dst any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxPeerBody)
+	if err := json.NewDecoder(r.Body).Decode(dst); err != nil {
+		http.Error(w, "invalid body: "+err.Error(), http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		slog.Default().Warn("writing peer response", "err", err)
+	}
+}

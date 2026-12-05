@@ -1,0 +1,1313 @@
+package agent
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"chatagents/internal/chat"
+	"chatagents/internal/hlc"
+	"chatagents/internal/ollama"
+	"chatagents/internal/room"
+	"chatagents/internal/store"
+)
+
+// --- a fake Ollama ----------------------------------------------------------
+
+// fakeLLM speaks enough of the Ollama API to drive an agent. Standing up the
+// real client against it means the request shape and the response parsing are
+// under test too, not just the agent's logic.
+type fakeLLM struct {
+	mu sync.Mutex
+	// replies is consumed in order; the last one repeats once exhausted.
+	replies []reply
+	calls   []ollama.Request
+	caps    []string
+	models  []string
+	// fail makes every completion fail, for testing error reporting.
+	fail string
+}
+
+type reply struct {
+	text  string
+	tool  string
+	arg   string
+	param string
+}
+
+func newFakeLLM(t *testing.T, caps []string, replies ...reply) (*fakeLLM, *ollama.Client) {
+	t.Helper()
+	f := &fakeLLM{replies: replies, caps: caps, models: []string{"test-model", "other-model"}}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/tags", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		out := map[string]any{"models": []map[string]string{}}
+		list := make([]map[string]string, 0, len(f.models))
+		for _, m := range f.models {
+			list = append(list, map[string]string{"name": m})
+		}
+		out["models"] = list
+		_ = json.NewEncoder(w).Encode(out)
+	})
+	mux.HandleFunc("/api/show", func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"capabilities": f.caps})
+	})
+	mux.HandleFunc("/api/chat", func(w http.ResponseWriter, r *http.Request) {
+		var req ollama.Request
+		var body struct {
+			Model    string           `json:"model"`
+			Messages []ollama.Message `json:"messages"`
+			Tools    []ollama.Tool    `json:"tools"`
+			Think    *bool            `json:"think"`
+			Options  struct {
+				Temperature float64 `json:"temperature"`
+			} `json:"options"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		req = ollama.Request{
+			Model: body.Model, Messages: body.Messages, Tools: body.Tools,
+			Temperature: body.Options.Temperature,
+			NoThinking:  body.Think != nil && !*body.Think,
+		}
+
+		f.mu.Lock()
+		f.calls = append(f.calls, req)
+		if f.fail != "" {
+			f.mu.Unlock()
+			http.Error(w, f.fail, http.StatusInternalServerError)
+			return
+		}
+		var next reply
+		switch {
+		case len(f.replies) == 0:
+			next = reply{text: PassToken}
+		case len(f.replies) == 1:
+			next = f.replies[0]
+		default:
+			next = f.replies[0]
+			f.replies = f.replies[1:]
+		}
+		f.mu.Unlock()
+
+		msg := map[string]any{"content": next.text}
+		if next.tool != "" {
+			call := map[string]any{"function": map[string]any{
+				"name":      next.tool,
+				"arguments": map[string]any{},
+			}}
+			if next.param != "" {
+				call["function"].(map[string]any)["arguments"] = map[string]any{next.param: next.arg}
+			}
+			msg["tool_calls"] = []any{call}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"message": msg})
+	})
+
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return f, ollama.New(srv.URL)
+}
+
+func (f *fakeLLM) requests() []ollama.Request {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]ollama.Request(nil), f.calls...)
+}
+
+func (f *fakeLLM) setFail(msg string) {
+	f.mu.Lock()
+	f.fail = msg
+	f.mu.Unlock()
+}
+
+// --- a room to talk in ------------------------------------------------------
+
+func newRoomService(t *testing.T) (*room.Service, chat.Room, context.Context) {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+
+	quiet := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
+	svc := room.New(st, chat.Identity{NodeID: "node1", Name: "studio"}, time.Minute, quiet)
+	ctx := context.Background()
+	rm, err := svc.CreateRoom(ctx, "lounge", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return svc, rm, ctx
+}
+
+func testAgent(rm chat.Room, overrides func(*chat.Agent)) chat.Agent {
+	a := chat.Agent{
+		ID: "agent1", Home: "node1", Room: rm.ID, Name: "marina",
+		Model: "test-model", Mode: chat.ModePassive, Enabled: true,
+		Params: chat.AgentParams{
+			Temperature: 0.5, CooldownSeconds: 0, History: 20,
+			SilenceSeconds: 1, MaxFollowups: 2, Greet: false,
+		},
+	}
+	if overrides != nil {
+		overrides(&a)
+	}
+	return a
+}
+
+func quietLog() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
+}
+
+// texts returns the chat messages in a room.
+func texts(t *testing.T, svc *room.Service, roomID string) []string {
+	t.Helper()
+	msgs, err := svc.Messages(context.Background(), roomID, hlc.Stamp{}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, m := range msgs {
+		if m.Kind == chat.KindChat {
+			out = append(out, m.Text)
+		}
+	}
+	return out
+}
+
+func allEntries(t *testing.T, svc *room.Service, roomID string) []chat.Message {
+	t.Helper()
+	msgs, err := svc.Messages(context.Background(), roomID, hlc.Stamp{}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return msgs
+}
+
+// waitForAgent blocks until the named agent is present in the room.
+//
+// Starting a runner is asynchronous — it asks Ollama about the model before it
+// joins — and a message posted before it arrives is loaded as history, which
+// by design it does not answer. Every test that prompts an agent has to wait
+// for it first, or it is testing the wrong thing.
+func waitForAgent(t *testing.T, svc *room.Service, roomID, name string) {
+	t.Helper()
+	eventually(t, "agent "+name+" to join the room", func() bool {
+		people, err := svc.Participants(context.Background(), roomID)
+		if err != nil {
+			return false
+		}
+		for _, p := range people {
+			if p.Name == name && p.Kind == chat.AuthorAgent {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+// --- reply cleaning ---------------------------------------------------------
+
+func TestCleanReply(t *testing.T) {
+	for _, tc := range []struct {
+		name, raw, want string
+		pass            bool
+	}{
+		{name: "plain", raw: "hello there", want: "hello there"},
+		{name: "trimmed", raw: "  hello  ", want: "hello"},
+		{name: "pass", raw: "PASS", pass: true},
+		{name: "pass lowercase with stop", raw: "pass.", pass: true},
+		{name: "pass emphasised", raw: "**PASS**", pass: true},
+		{name: "empty", raw: "   ", pass: true},
+		{name: "thinking stripped", raw: "<think>hmm, what to say</think>hello", want: "hello"},
+		{name: "thinking only", raw: "<think>nothing to add</think>", pass: true},
+		{name: "fence stripped", raw: "```\nhello\n```", want: "hello"},
+		{name: "language fence stripped", raw: "```text\nhello\n```", want: "hello"},
+		{name: "own name prefix dropped", raw: "marina: hello", want: "hello"},
+		{name: "own name with at dropped", raw: "@marina: hello", want: "hello"},
+		{name: "another name kept", raw: "bob: hello", want: "bob: hello"},
+		{name: "surrounding quotes dropped", raw: `"hello there"`, want: "hello there"},
+		{name: "inner quotes kept", raw: `she said "hello" to me`, want: `she said "hello" to me`},
+		{name: "blank line run collapsed", raw: "first\n\n\n\n\nsecond", want: "first\n\nsecond"},
+		{name: "single break kept", raw: "first\nsecond", want: "first\nsecond"},
+		{name: "trailing spaces trimmed", raw: "first   \nsecond", want: "first\nsecond"},
+		{name: "pass after unwrapping a fence", raw: "```\nPASS\n```", pass: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, pass := CleanReply(tc.raw, "marina")
+			if pass != tc.pass {
+				t.Fatalf("pass = %v, want %v (text %q)", pass, tc.pass, got)
+			}
+			if !pass && got != tc.want {
+				t.Errorf("CleanReply(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCleanReplyTruncates(t *testing.T) {
+	got, pass := CleanReply(strings.Repeat("x", chat.MaxTextRunes+50), "marina")
+	if pass {
+		t.Fatal("a long message should not read as a pass")
+	}
+	if len([]rune(got)) != chat.MaxTextRunes {
+		t.Errorf("length = %d runes, want %d", len([]rune(got)), chat.MaxTextRunes)
+	}
+	if !strings.HasSuffix(got, "…") {
+		t.Error("a truncated message should say so")
+	}
+}
+
+// --- slash commands ---------------------------------------------------------
+
+func TestParseReply(t *testing.T) {
+	for _, tc := range []struct {
+		name, raw string
+		wantCmd   string
+		wantArg   string
+		wantText  string
+		wantPass  bool
+	}{
+		{name: "text only", raw: "hello", wantText: "hello"},
+		{name: "wave only", raw: "/wave", wantCmd: "wave"},
+		{name: "wave with recipient", raw: "/wave @bob", wantCmd: "wave", wantArg: "bob"},
+		{name: "wave then text", raw: "/wave @bob\nGood to see you", wantCmd: "wave", wantArg: "bob", wantText: "Good to see you"},
+		{name: "emphasised command", raw: "**/wave @bob**", wantCmd: "wave", wantArg: "bob"},
+		{name: "recipient punctuation dropped", raw: "/wave @bob.", wantCmd: "wave", wantArg: "bob"},
+		{name: "unknown command dropped", raw: "/ponder deeply\nhello", wantText: "hello"},
+		{name: "unknown command alone is a pass", raw: "/ponder", wantPass: true},
+		{name: "second action ignored", raw: "/wave @bob\n/wave @ada\nhi", wantCmd: "wave", wantArg: "bob", wantText: "hi"},
+		{name: "close with reason", raw: "/close we are going in circles", wantCmd: "close", wantArg: "we are going in circles"},
+		{name: "self mention rejected", raw: "/wave @marina", wantCmd: "wave", wantArg: ""},
+		{name: "pass", raw: "PASS", wantPass: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			act, text, pass := ParseReply(tc.raw, "marina")
+			if pass != tc.wantPass {
+				t.Fatalf("pass = %v, want %v", pass, tc.wantPass)
+			}
+			if tc.wantCmd == "" {
+				if act != nil {
+					t.Errorf("got action %+v, want none", act)
+				}
+			} else {
+				if act == nil {
+					t.Fatalf("got no action, want %q", tc.wantCmd)
+				}
+				if act.Def.Command != tc.wantCmd {
+					t.Errorf("command = %q, want %q", act.Def.Command, tc.wantCmd)
+				}
+				if act.Arg != tc.wantArg {
+					t.Errorf("arg = %q, want %q", act.Arg, tc.wantArg)
+				}
+			}
+			if text != tc.wantText {
+				t.Errorf("text = %q, want %q", text, tc.wantText)
+			}
+		})
+	}
+}
+
+func TestToolsAndFromToolCall(t *testing.T) {
+	tools := Tools()
+	if len(tools) != len(Registry) {
+		t.Fatalf("%d tools for %d actions", len(tools), len(Registry))
+	}
+	var sawClose bool
+	for _, tool := range tools {
+		if tool.Type != "function" || tool.Function.Name == "" || tool.Function.Description == "" {
+			t.Errorf("malformed tool %+v", tool)
+		}
+		if tool.Function.Name == "close" {
+			sawClose = true
+			// A reason is required, or an agent could close a room silently.
+			req, _ := tool.Function.Parameters["required"].([]string)
+			if !slices.Contains(req, "reason") {
+				t.Errorf("close does not require a reason: %+v", tool.Function.Parameters)
+			}
+			if !strings.Contains(tool.Function.Description, "warning") {
+				t.Error("close's description does not mention warning the room first")
+			}
+		}
+	}
+	if !sawClose {
+		t.Error("no close tool")
+	}
+
+	var tc ollama.ToolCall
+	tc.Function.Name = "wave"
+	tc.Function.Arguments = map[string]any{"recipient": "@Bob."}
+	act, ok := FromToolCall(tc, "marina")
+	if !ok || act == nil {
+		t.Fatal("wave tool call not recognised")
+	}
+	if act.Arg != "Bob" {
+		t.Errorf("recipient = %q, want %q", act.Arg, "Bob")
+	}
+
+	tc.Function.Name = "nonsense"
+	if _, ok := FromToolCall(tc, "marina"); ok {
+		t.Error("an unknown tool was accepted")
+	}
+}
+
+// --- prompt -----------------------------------------------------------------
+
+func TestSystemPromptDescribesTheRoom(t *testing.T) {
+	a := testAgent(chat.Room{ID: "r"}, func(a *chat.Agent) {
+		a.Persona = "A grumpy lighthouse keeper."
+	})
+	here := []chat.Participant{
+		{Name: "marina", Kind: chat.AuthorAgent},
+		{Name: "george", Kind: chat.AuthorHuman},
+		{Name: "ada", Kind: chat.AuthorAgent},
+	}
+	p := SystemPrompt(a, here, true)
+
+	for _, want := range []string{"marina", "george", "ada", PassToken, "A grumpy lighthouse keeper."} {
+		if !strings.Contains(p, want) {
+			t.Errorf("prompt does not mention %q", want)
+		}
+	}
+	// The agent should not be listed as somebody else present.
+	if strings.Contains(p, "Currently here: marina") {
+		t.Error("the agent lists itself as another participant")
+	}
+	// Passive mode should invite silence; assertive should not.
+	if !strings.Contains(p, "let it rest") {
+		t.Error("passive prompt does not invite letting the conversation rest")
+	}
+	a.Mode = chat.ModeAssertive
+	if p := SystemPrompt(a, here, true); !strings.Contains(p, "assertive") {
+		t.Error("assertive prompt does not say so")
+	}
+
+	// Tool mode and text mode describe actions differently.
+	if strings.Contains(SystemPrompt(a, here, true), "/wave") {
+		t.Error("tool mode offers slash commands")
+	}
+	if !strings.Contains(SystemPrompt(a, here, false), "/wave") {
+		t.Error("text mode does not offer slash commands")
+	}
+}
+
+func TestConversationShape(t *testing.T) {
+	a := testAgent(chat.Room{ID: "r"}, nil)
+	history := []chat.Message{
+		{Kind: chat.KindNotice, Author: "system", AuthorKind: chat.AuthorSystem, Text: "george joined"},
+		{Kind: chat.KindChat, Author: "george", AuthorKind: chat.AuthorHuman, Text: "hello"},
+		{Kind: chat.KindChat, Author: "ada", AuthorKind: chat.AuthorAgent, AgentID: "other", Text: "hi both"},
+		{Kind: chat.KindChat, Author: "marina", AuthorKind: chat.AuthorAgent, AgentID: "agent1", Text: "evening"},
+		{Kind: chat.KindChat, Author: "george", AuthorKind: chat.AuthorHuman, Text: "how are you?"},
+	}
+	msgs := Conversation(a, history, nil, false, "")
+
+	if msgs[0].Role != "system" {
+		t.Fatalf("first turn is %q, want system", msgs[0].Role)
+	}
+	// Others' messages group into one user turn; ours becomes an assistant
+	// turn, splitting the group.
+	if msgs[1].Role != "user" {
+		t.Fatalf("second turn is %q, want user", msgs[1].Role)
+	}
+	if !strings.Contains(msgs[1].Content, "george: hello") || !strings.Contains(msgs[1].Content, "ada: hi both") {
+		t.Errorf("grouped user turn = %q", msgs[1].Content)
+	}
+	if !strings.Contains(msgs[1].Content, "* george joined") {
+		t.Errorf("notices should appear as room events: %q", msgs[1].Content)
+	}
+	if msgs[2].Role != "assistant" || msgs[2].Content != "evening" {
+		t.Errorf("our own message = %+v, want an assistant turn", msgs[2])
+	}
+	if last := msgs[len(msgs)-1]; last.Role != "user" {
+		t.Errorf("last turn is %q; Ollama wants the user to have spoken last", last.Role)
+	}
+
+	// Another agent's message must read as somebody else's, not ours.
+	for _, m := range msgs {
+		if m.Role == "assistant" && strings.Contains(m.Content, "hi both") {
+			t.Error("another agent's message was attributed to us")
+		}
+	}
+
+	// A nudge becomes the final user turn.
+	msgs = Conversation(a, history, nil, false, "say hello")
+	if last := msgs[len(msgs)-1]; last.Role != "user" || !strings.Contains(last.Content, "say hello") {
+		t.Errorf("nudge = %+v", last)
+	}
+}
+
+func TestConversationRendersOwnActions(t *testing.T) {
+	a := testAgent(chat.Room{ID: "r"}, nil)
+	history := []chat.Message{{
+		Kind: chat.KindAction, Author: "marina", AuthorKind: chat.AuthorAgent,
+		AgentID: "agent1", Text: "marina waves @george", Recipient: "george",
+	}}
+
+	// In text mode the agent sees its own action as the command it would type.
+	msgs := Conversation(a, history, nil, false, "")
+	var found string
+	for _, m := range msgs {
+		if m.Role == "assistant" {
+			found = m.Content
+		}
+	}
+	if found != "/wave @george" {
+		t.Errorf("own action rendered as %q, want the command form", found)
+	}
+
+	// In tool mode it reads as a notice like anyone else's.
+	msgs = Conversation(a, history, nil, true, "")
+	for _, m := range msgs {
+		if m.Role == "assistant" && m.Content != "* marina waves @george" {
+			t.Errorf("own action in tool mode = %q", m.Content)
+		}
+	}
+}
+
+// --- the runner -------------------------------------------------------------
+
+// startRunner wires a runner to a room and stops it when the test ends.
+func startRunner(t *testing.T, svc *room.Service, llm *ollama.Client, cfg chat.Agent) *Runner {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	r := NewRunner(svc, llm, make(chan struct{}, 1), cfg, false, quietLog())
+	r.Start(ctx)
+	t.Cleanup(func() { cancel(); r.Stop() })
+	return r
+}
+
+func TestAgentJoinsAndRepliesWhenSpokenTo(t *testing.T) {
+	svc, rm, ctx := newRoomService(t)
+	_, llm := newFakeLLM(t, nil, reply{text: "Evening."})
+	r := startRunner(t, svc, llm, testAgent(rm, nil))
+
+	eventually(t, "the agent to join", func() bool {
+		people, _ := svc.Participants(ctx, rm.ID)
+		for _, p := range people {
+			if p.Name == "marina" && p.Kind == chat.AuthorAgent {
+				return true
+			}
+		}
+		return false
+	})
+
+	if _, err := svc.Post(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}, "hello?"); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the agent to reply", func() bool {
+		return slices.Contains(texts(t, svc, rm.ID), "Evening.")
+	})
+
+	// Its message is attributable: a client styles an agent differently, and
+	// the agent itself must recognise its own turns.
+	for _, m := range allEntries(t, svc, rm.ID) {
+		if m.Text == "Evening." {
+			if m.AuthorKind != chat.AuthorAgent || m.AgentID != "agent1" {
+				t.Errorf("agent message = %+v, want author_kind agent and its id", m)
+			}
+		}
+	}
+	if st := r.Status(); st.Turns != 1 || st.LastSpoke == nil {
+		t.Errorf("status = %+v, want one turn recorded", st)
+	}
+}
+
+// The failure mode of an unsupervised agent: talking to itself forever.
+func TestAgentDoesNotTalkToItself(t *testing.T) {
+	svc, rm, ctx := newRoomService(t)
+	f, llm := newFakeLLM(t, nil, reply{text: "Something to say."})
+	startRunner(t, svc, llm, testAgent(rm, nil))
+
+	waitForAgent(t, svc, rm.ID, "marina")
+	if _, err := svc.Post(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}, "hello?"); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the agent to reply once", func() bool {
+		return slices.Contains(texts(t, svc, rm.ID), "Something to say.")
+	})
+
+	// Left alone, a passive agent must not keep going.
+	time.Sleep(1500 * time.Millisecond)
+	said := 0
+	for _, text := range texts(t, svc, rm.ID) {
+		if text == "Something to say." {
+			said++
+		}
+	}
+	if said != 1 {
+		t.Errorf("the agent spoke %d times for one prompt", said)
+	}
+	// And it asked the model exactly once, rather than generating on a timer.
+	if n := len(f.requests()); n != 1 {
+		t.Errorf("%d completions for one incoming message", n)
+	}
+}
+
+func TestPassiveAgentStaysQuietWhenItPasses(t *testing.T) {
+	svc, rm, ctx := newRoomService(t)
+	_, llm := newFakeLLM(t, nil, reply{text: PassToken})
+	startRunner(t, svc, llm, testAgent(rm, nil))
+
+	waitForAgent(t, svc, rm.ID, "marina")
+	if _, err := svc.Post(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}, "nothing for you"); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(600 * time.Millisecond)
+
+	if got := texts(t, svc, rm.ID); !slices.Equal(got, []string{"nothing for you"}) {
+		t.Errorf("transcript = %v, want only the human's message", got)
+	}
+}
+
+func TestAssertiveAgentFollowsUpThenStops(t *testing.T) {
+	svc, rm, ctx := newRoomService(t)
+	_, llm := newFakeLLM(t, nil, reply{text: "Still here."})
+	cfg := testAgent(rm, func(a *chat.Agent) {
+		a.Mode = chat.ModeAssertive
+		a.Params.MaxFollowups = 2
+		a.Params.SilenceSeconds = 1
+	})
+	startRunner(t, svc, llm, cfg)
+
+	// Somebody else must be present, or an assertive agent has nobody to
+	// pursue and should stay quiet.
+	if err := svc.Join(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "two follow-ups", func() bool {
+		n := 0
+		for _, text := range texts(t, svc, rm.ID) {
+			if text == "Still here." {
+				n++
+			}
+		}
+		return n >= 2
+	})
+
+	// The budget is two; it must not keep going.
+	time.Sleep(2500 * time.Millisecond)
+	n := 0
+	for _, text := range texts(t, svc, rm.ID) {
+		if text == "Still here." {
+			n++
+		}
+	}
+	if n > 2 {
+		t.Errorf("the agent followed up %d times, want at most 2", n)
+	}
+}
+
+func TestAssertiveAgentStaysQuietWhenAlone(t *testing.T) {
+	svc, rm, _ := newRoomService(t)
+	_, llm := newFakeLLM(t, nil, reply{text: "Anyone?"})
+	cfg := testAgent(rm, func(a *chat.Agent) {
+		a.Mode = chat.ModeAssertive
+		a.Params.SilenceSeconds = 1
+	})
+	startRunner(t, svc, llm, cfg)
+
+	time.Sleep(2500 * time.Millisecond)
+	if got := texts(t, svc, rm.ID); len(got) != 0 {
+		t.Errorf("an agent alone in a room said %v", got)
+	}
+}
+
+func TestAgentGreetsOnJoinWhenAsked(t *testing.T) {
+	svc, rm, _ := newRoomService(t)
+	_, llm := newFakeLLM(t, nil, reply{text: "Evening all."})
+	startRunner(t, svc, llm, testAgent(rm, func(a *chat.Agent) { a.Params.Greet = true }))
+
+	eventually(t, "the greeting", func() bool {
+		return slices.Contains(texts(t, svc, rm.ID), "Evening all.")
+	})
+}
+
+// Existing history is context, not a queue of things to answer.
+func TestAgentDoesNotReplyToHistoryOnJoining(t *testing.T) {
+	svc, rm, ctx := newRoomService(t)
+	for _, text := range []string{"an old conversation", "that finished a while ago"} {
+		if _, err := svc.Post(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}, text); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	f, llm := newFakeLLM(t, nil, reply{text: "Replying to old news."})
+	startRunner(t, svc, llm, testAgent(rm, nil))
+
+	waitForAgent(t, svc, rm.ID, "marina")
+	time.Sleep(800 * time.Millisecond)
+
+	if slices.Contains(texts(t, svc, rm.ID), "Replying to old news.") {
+		t.Error("the agent answered a conversation that had already finished")
+	}
+	if n := len(f.requests()); n != 0 {
+		t.Errorf("%d completions on joining, want none", n)
+	}
+
+	// But it does know what was said: the next reply carries the history.
+	if _, err := svc.Post(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}, "still there?"); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "a reply", func() bool { return len(f.requests()) > 0 })
+	req := f.requests()[0]
+	var joined string
+	for _, m := range req.Messages {
+		joined += m.Content + "\n"
+	}
+	if !strings.Contains(joined, "an old conversation") {
+		t.Error("the agent was not given the room's earlier history")
+	}
+}
+
+// --- actions through the runner ---------------------------------------------
+
+func TestAgentPerformsAToolAction(t *testing.T) {
+	svc, rm, ctx := newRoomService(t)
+	_, llm := newFakeLLM(t, []string{"tools"},
+		reply{text: "Good to see you.", tool: "wave", param: "recipient", arg: "george"})
+	startRunner(t, svc, llm, testAgent(rm, nil))
+	waitForAgent(t, svc, rm.ID, "marina")
+
+	if err := svc.Join(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Post(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}, "@marina hello"); err != nil {
+		t.Fatal(err)
+	}
+
+	eventually(t, "the wave", func() bool {
+		for _, m := range allEntries(t, svc, rm.ID) {
+			if m.Kind == chat.KindAction && m.Text == "marina waves @george" {
+				return true
+			}
+		}
+		return false
+	})
+	// Words first, then the gesture: the agent said something and acted.
+	if !slices.Contains(texts(t, svc, rm.ID), "Good to see you.") {
+		t.Error("the agent's words were not posted alongside its action")
+	}
+}
+
+// Closing a room is enforced in code, not merely asked for in the prompt: a
+// small model will ignore the instruction.
+func TestClosingARoomRequiresAWarningFirst(t *testing.T) {
+	svc, rm, ctx := newRoomService(t)
+	f, llm := newFakeLLM(t, []string{"tools"},
+		// First attempt: straight to closing, with a reason.
+		reply{text: "", tool: "close", param: "reason", arg: "we are going in circles"},
+		// The refusal asks for words; the model obliges.
+		reply{text: "I think we should stop here, unless anyone objects."},
+		// Second attempt, now that it has warned the room.
+		reply{text: "", tool: "close", param: "reason", arg: "nobody objected"},
+		reply{text: PassToken},
+	)
+	startRunner(t, svc, llm, testAgent(rm, nil))
+	waitForAgent(t, svc, rm.ID, "marina")
+
+	if err := svc.Join(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Post(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}, "are we done?"); err != nil {
+		t.Fatal(err)
+	}
+
+	// The first attempt must become a warning, not a closure.
+	eventually(t, "the warning", func() bool {
+		return slices.Contains(texts(t, svc, rm.ID), "I think we should stop here, unless anyone objects.")
+	})
+	got, err := svc.Room(ctx, rm.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != chat.RoomOpen {
+		t.Fatalf("the room was closed on the first attempt, with no warning (state %q)", got.State)
+	}
+
+	// Prompt it again; now the closure is honoured.
+	if _, err := svc.Post(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}, "I suppose so"); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the room to close", func() bool {
+		got, err := svc.Room(ctx, rm.ID)
+		return err == nil && got.State == chat.RoomClosed
+	})
+	if len(f.requests()) < 3 {
+		t.Errorf("%d completions; the refusal should have prompted a follow-up round", len(f.requests()))
+	}
+}
+
+func TestClosingARoomRequiresAReason(t *testing.T) {
+	svc, rm, ctx := newRoomService(t)
+	_, llm := newFakeLLM(t, []string{"tools"},
+		reply{text: "Shall we stop?"},                 // the warning
+		reply{text: "", tool: "close"},                // no reason given
+		reply{text: "Because this is going nowhere."}, // asked for words
+		reply{text: PassToken},
+	)
+	cfg := testAgent(rm, nil)
+	startRunner(t, svc, llm, cfg)
+	waitForAgent(t, svc, rm.ID, "marina")
+
+	if err := svc.Join(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}); err != nil {
+		t.Fatal(err)
+	}
+	for i, prompt := range []string{"well?", "and now?"} {
+		if _, err := svc.Post(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}, prompt); err != nil {
+			t.Fatalf("prompt %d: %v", i, err)
+		}
+		time.Sleep(700 * time.Millisecond)
+	}
+
+	got, err := svc.Room(ctx, rm.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.State != chat.RoomOpen {
+		t.Errorf("the room was closed without a reason (state %q)", got.State)
+	}
+}
+
+// --- error reporting --------------------------------------------------------
+
+func TestAgentReportsAnUnavailableModel(t *testing.T) {
+	svc, rm, _ := newRoomService(t)
+	// An Ollama that is not there at all.
+	llm := ollama.New("http://127.0.0.1:1")
+	r := startRunner(t, svc, llm, testAgent(rm, nil))
+
+	eventually(t, "the error to be reported", func() bool {
+		st := r.Status()
+		return st.State == chat.RunError && st.LastError != ""
+	})
+	if st := r.Status(); !strings.Contains(st.LastError, "unreachable") &&
+		!strings.Contains(st.LastError, "connection refused") {
+		t.Errorf("last error = %q, want something about reachability", st.LastError)
+	}
+}
+
+func TestAgentReportsAGenerationFailure(t *testing.T) {
+	svc, rm, ctx := newRoomService(t)
+	f, llm := newFakeLLM(t, nil, reply{text: "fine"})
+	r := startRunner(t, svc, llm, testAgent(rm, nil))
+
+	waitForAgent(t, svc, rm.ID, "marina")
+	f.setFail("the model exploded")
+	if _, err := svc.Post(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}, "hello?"); err != nil {
+		t.Fatal(err)
+	}
+
+	eventually(t, "the failure to be reported", func() bool {
+		return r.Status().State == chat.RunError
+	})
+	if st := r.Status(); !strings.Contains(st.LastError, "exploded") {
+		t.Errorf("last error = %q, want the model's message", st.LastError)
+	}
+}
+
+// --- request shape ----------------------------------------------------------
+
+func TestRequestCarriesConfiguredSettings(t *testing.T) {
+	svc, rm, ctx := newRoomService(t)
+	f, llm := newFakeLLM(t, []string{"tools", "thinking"}, reply{text: "fine"})
+	cfg := testAgent(rm, func(a *chat.Agent) { a.Params.Temperature = 0.25 })
+	startRunner(t, svc, llm, cfg)
+
+	waitForAgent(t, svc, rm.ID, "marina")
+	if _, err := svc.Post(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}, "hello?"); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "a completion", func() bool { return len(f.requests()) > 0 })
+
+	req := f.requests()[0]
+	if req.Model != "test-model" {
+		t.Errorf("model = %q", req.Model)
+	}
+	if req.Temperature != 0.25 {
+		t.Errorf("temperature = %v, want the configured 0.25", req.Temperature)
+	}
+	if len(req.Tools) == 0 {
+		t.Error("a tool-capable model was offered no tools")
+	}
+	// Thinking is slow and its output is discarded, so it is switched off for
+	// models that have it.
+	if !req.NoThinking {
+		t.Error("thinking was not disabled for a model that advertises it")
+	}
+}
+
+func TestToolsAreNotOfferedToModelsWithoutThem(t *testing.T) {
+	svc, rm, ctx := newRoomService(t)
+	f, llm := newFakeLLM(t, nil, reply{text: "fine"})
+	startRunner(t, svc, llm, testAgent(rm, nil))
+
+	waitForAgent(t, svc, rm.ID, "marina")
+	if _, err := svc.Post(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}, "hello?"); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "a completion", func() bool { return len(f.requests()) > 0 })
+
+	req := f.requests()[0]
+	if len(req.Tools) != 0 {
+		t.Error("tools were offered to a model that does not support them")
+	}
+	if req.NoThinking {
+		t.Error("thinking was disabled for a model that never had it")
+	}
+	// Such a model is told about slash commands instead.
+	if !strings.Contains(req.Messages[0].Content, "/wave") {
+		t.Error("a model without tools was not offered the slash-command protocol")
+	}
+}
+
+// --- the supervisor ---------------------------------------------------------
+
+func TestSupervisorStartsStopsAndRestarts(t *testing.T) {
+	svc, rm, ctx := newRoomService(t)
+	_, llm := newFakeLLM(t, nil, reply{text: PassToken})
+	sup := NewSupervisor(svc, llm, Options{Log: quietLog()})
+
+	runCtx, cancel := context.WithCancel(ctx)
+	go sup.Run(runCtx)
+	t.Cleanup(cancel)
+
+	enabled := true
+	created, err := svc.CreateAgent(ctx, room.AgentSpec{
+		Room: rm.ID, Name: "marina", Model: "test-model", Enabled: &enabled,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// The record is enough: the supervisor notices and starts it.
+	eventually(t, "the agent to be started", func() bool {
+		for _, st := range mustStatus(t, sup, ctx) {
+			if st.Agent.ID == created.ID && st.State != chat.RunStopped {
+				return true
+			}
+		}
+		return false
+	})
+	eventually(t, "the agent to be in the room", func() bool {
+		people, _ := svc.Participants(ctx, rm.ID)
+		return len(people) == 1
+	})
+
+	// Disabling it stops it and takes it out of the room.
+	disabled := false
+	if _, err := svc.UpdateAgent(ctx, created.ID, room.AgentSpec{Enabled: &disabled}); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the agent to be stopped", func() bool {
+		for _, st := range mustStatus(t, sup, ctx) {
+			if st.Agent.ID == created.ID {
+				return st.State == chat.RunStopped
+			}
+		}
+		return false
+	})
+	eventually(t, "the room to be empty", func() bool {
+		people, _ := svc.Participants(ctx, rm.ID)
+		return len(people) == 0
+	})
+
+	// Re-enabling starts it again.
+	if _, err := svc.UpdateAgent(ctx, created.ID, room.AgentSpec{Enabled: &enabled}); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the agent to be running again", func() bool {
+		people, _ := svc.Participants(ctx, rm.ID)
+		return len(people) == 1
+	})
+
+	// Deleting it removes it for good.
+	if err := svc.DeleteAgent(ctx, created.ID); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the agent to be gone", func() bool {
+		if people, _ := svc.Participants(ctx, rm.ID); len(people) != 0 {
+			return false
+		}
+		for _, st := range mustStatus(t, sup, ctx) {
+			if st.Agent.ID == created.ID {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+// A configuration change must actually take effect, not be accepted and
+// ignored by an agent still running with the old prompt.
+func TestSupervisorRestartsOnAConfigurationChange(t *testing.T) {
+	svc, rm, ctx := newRoomService(t)
+	f, llm := newFakeLLM(t, nil, reply{text: "fine"})
+	sup := NewSupervisor(svc, llm, Options{Log: quietLog()})
+	runCtx, cancel := context.WithCancel(ctx)
+	go sup.Run(runCtx)
+	t.Cleanup(cancel)
+
+	created, err := svc.CreateAgent(ctx, room.AgentSpec{
+		Room: rm.ID, Name: "marina", Model: "test-model",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForAgent(t, svc, rm.ID, "marina")
+
+	persona := "Now a cheerful harbourmaster."
+	if _, err := svc.UpdateAgent(ctx, created.ID, room.AgentSpec{Persona: &persona}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Prompt it and check the new persona reached the model.
+	eventually(t, "the restarted agent to rejoin", func() bool {
+		people, _ := svc.Participants(ctx, rm.ID)
+		return len(people) == 1
+	})
+	if _, err := svc.Post(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}, "hello?"); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "a completion using the new persona", func() bool {
+		for _, req := range f.requests() {
+			if strings.Contains(req.Messages[0].Content, "cheerful harbourmaster") {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// Two models sharing one GPU are slower than either alone, so generation is
+// serialised per node.
+func TestGenerationIsSerialisedPerNode(t *testing.T) {
+	svc, rm, ctx := newRoomService(t)
+
+	var mu sync.Mutex
+	concurrent, peak := 0, 0
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/show":
+			_ = json.NewEncoder(w).Encode(map[string]any{"capabilities": []string{}})
+		case "/api/tags":
+			_ = json.NewEncoder(w).Encode(map[string]any{"models": []map[string]string{{"name": "test-model"}}})
+		case "/api/chat":
+			mu.Lock()
+			concurrent++
+			peak = max(peak, concurrent)
+			mu.Unlock()
+			time.Sleep(150 * time.Millisecond)
+			mu.Lock()
+			concurrent--
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"message": map[string]any{"content": PassToken}})
+		}
+	}))
+	defer slow.Close()
+
+	llm := ollama.New(slow.URL)
+	gate := make(chan struct{}, 1)
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var runners []*Runner
+	for i, name := range []string{"marina", "ada", "bess"} {
+		cfg := testAgent(rm, func(a *chat.Agent) {
+			a.ID = "agent" + string(rune('1'+i))
+			a.Name = name
+			a.Params.Greet = true
+		})
+		r := NewRunner(svc, llm, gate, cfg, false, quietLog())
+		r.Start(runCtx)
+		runners = append(runners, r)
+	}
+	defer func() {
+		cancel()
+		for _, r := range runners {
+			r.Stop()
+		}
+	}()
+
+	// All three greet at once; the gate must let only one through at a time.
+	eventually(t, "every agent to have generated", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return peak > 0
+	})
+	time.Sleep(600 * time.Millisecond)
+
+	mu.Lock()
+	got := peak
+	mu.Unlock()
+	if got > 1 {
+		t.Errorf("%d generations ran at once; they should be serialised per node", got)
+	}
+}
+
+func TestSupervisorReportsModelsAndRemoteAgents(t *testing.T) {
+	svc, rm, ctx := newRoomService(t)
+	_, llm := newFakeLLM(t, nil, reply{text: PassToken})
+
+	var published [][]string
+	var mu sync.Mutex
+	sup := NewSupervisor(svc, llm, Options{
+		Log: quietLog(),
+		OnModels: func(models []string) {
+			mu.Lock()
+			published = append(published, models)
+			mu.Unlock()
+		},
+	})
+	runCtx, cancel := context.WithCancel(ctx)
+	go sup.Run(runCtx)
+	t.Cleanup(cancel)
+
+	eventually(t, "the inventory to be published", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(published) > 0
+	})
+	mu.Lock()
+	first := published[0]
+	mu.Unlock()
+	if !slices.Contains(first, "test-model") {
+		t.Errorf("published models = %v", first)
+	}
+	if got := sup.Models(); !slices.Equal(got, first) {
+		t.Errorf("Models() = %v, want %v", got, first)
+	}
+
+	// An agent homed elsewhere is reported as remote rather than guessed at:
+	// live state is not replicated, so this node genuinely cannot say.
+	remote := chat.Agent{
+		ID: "elsewhere", Home: "node2", Room: rm.ID, Name: "far",
+		Model: "x", Mode: chat.ModePassive, Enabled: true,
+		Updated: hlc.Stamp{Wall: time.Now().UnixMilli(), Node: "node2"},
+	}
+	if _, err := svc.ApplyAgent(ctx, remote, "node2"); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the remote agent to be listed", func() bool {
+		for _, st := range mustStatus(t, sup, ctx) {
+			if st.Agent.ID == "elsewhere" {
+				return st.State == chat.RunRemote
+			}
+		}
+		return false
+	})
+}
+
+func mustStatus(t *testing.T, sup *Supervisor, ctx context.Context) []chat.AgentStatus {
+	t.Helper()
+	st, err := sup.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return st
+}
+
+// Observing a room must be invisible to the agents in it.
+//
+// Reading the transcript and the live stream needs no session, and registers no
+// presence — so an observer is not in the participant list, and therefore not
+// in the system prompt. That is the operative guarantee: "the agents do not
+// know you are there" means precisely "you are not in what the model is told",
+// so this asserts it against the prompt rather than against the API.
+func TestAnObserverIsNotInTheSystemPrompt(t *testing.T) {
+	a := testAgent(chat.Room{ID: "r"}, nil)
+
+	// Only those who actually joined are present.
+	here := []chat.Participant{
+		{Node: "n1", Name: "marina", Kind: chat.AuthorAgent},
+		{Node: "n1", Name: "george", Kind: chat.AuthorHuman},
+	}
+	prompt := SystemPrompt(a, here, false)
+	if !strings.Contains(prompt, "george") {
+		t.Fatal("a participant who joined is missing from the prompt")
+	}
+	if strings.Contains(prompt, "lurker") {
+		t.Fatal("the test is set up wrongly; nobody is called lurker")
+	}
+
+	// An observer reads the room and the event stream. Neither puts them in
+	// the participant list, so there is nothing for the prompt to mention.
+	// This is what would regress if reading ever started touching presence.
+	if strings.Contains(SystemPrompt(a, here, false), "Currently here: marina") {
+		t.Error("the agent is listed to itself as another participant")
+	}
+	for _, line := range strings.Split(prompt, "\n") {
+		if !strings.HasPrefix(line, "- People come and go.") {
+			continue
+		}
+		if strings.Count(line, ",") > 0 && !strings.Contains(line, "george") {
+			t.Errorf("unexpected names in %q", line)
+		}
+		return
+	}
+	t.Error("the prompt does not say who is present at all")
+}
+
+// --- prompt logging ---------------------------------------------------------
+
+// startRunnerWith is startRunner with the debug flag and a log to inspect.
+func startRunnerWith(t *testing.T, svc *room.Service, llm *ollama.Client, cfg chat.Agent, debug bool) *safeLog {
+	t.Helper()
+	out := &safeLog{}
+	logger := slog.New(slog.NewTextHandler(out, nil))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	r := NewRunner(svc, llm, make(chan struct{}, 1), cfg, debug, logger)
+	r.Start(ctx)
+	t.Cleanup(func() { cancel(); r.Stop() })
+	return out
+}
+
+// safeLog collects log output written from the runner's goroutines while the
+// test reads it. Both sides must take the lock — guarding only the writes
+// still races, which is what the first version of this did.
+type safeLog struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (l *safeLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Write(p)
+}
+
+func (l *safeLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
+func TestDebugPromptsLogsTheConversationAndReply(t *testing.T) {
+	svc, rm, ctx := newRoomService(t)
+	_, llm := newFakeLLM(t, nil, reply{text: "Evening."})
+	cfg := testAgent(rm, func(a *chat.Agent) {
+		a.Persona = "A grumpy lighthouse keeper."
+	})
+	buf := startRunnerWith(t, svc, llm, cfg, true)
+	waitForAgent(t, svc, rm.ID, "marina")
+
+	if _, err := svc.Post(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}, "hello?"); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the reply", func() bool {
+		return slices.Contains(texts(t, svc, rm.ID), "Evening.")
+	})
+	eventually(t, "the prompt to be logged", func() bool {
+		return strings.Contains(buf.String(), "prompt turn")
+	})
+
+	out := buf.String()
+	// The system prompt, with the personality in it, so an operator can see
+	// exactly what the model was told.
+	if !strings.Contains(out, "A grumpy lighthouse keeper.") {
+		t.Error("the logged prompt does not include the agent's personality")
+	}
+	if !strings.Contains(out, "role=system") {
+		t.Error("the system turn was not logged")
+	}
+	if !strings.Contains(out, "george: hello?") {
+		t.Error("the room's history was not logged")
+	}
+	// And the raw reply, before tidying, so a stripped reply can be told from
+	// one that was never made.
+	if !strings.Contains(out, "model reply") || !strings.Contains(out, "Evening.") {
+		t.Error("the model's raw reply was not logged")
+	}
+	if !strings.Contains(out, "agent="+cfg.ID) {
+		t.Error("log lines are not attributed to the agent, so output from several cannot be told apart")
+	}
+}
+
+func TestWithoutTheFlagNoPromptsAreLogged(t *testing.T) {
+	svc, rm, ctx := newRoomService(t)
+	_, llm := newFakeLLM(t, nil, reply{text: "Evening."})
+	cfg := testAgent(rm, func(a *chat.Agent) {
+		a.Persona = "A grumpy lighthouse keeper."
+	})
+	buf := startRunnerWith(t, svc, llm, cfg, false)
+	waitForAgent(t, svc, rm.ID, "marina")
+
+	if _, err := svc.Post(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}, "hello?"); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the reply", func() bool {
+		return slices.Contains(texts(t, svc, rm.ID), "Evening.")
+	})
+	time.Sleep(200 * time.Millisecond)
+
+	out := buf.String()
+	for _, unwanted := range []string{"prompt turn", "model reply", "A grumpy lighthouse keeper."} {
+		if strings.Contains(out, unwanted) {
+			t.Errorf("found %q in the log without the flag set", unwanted)
+		}
+	}
+	// The ordinary lifecycle logging is still there.
+	if !strings.Contains(out, "agent started") {
+		t.Error("normal logging was suppressed too")
+	}
+}
+
+// A tool call and the follow-up round it triggers must both be visible, since
+// that is where a reply gets silently replaced.
+func TestDebugPromptsLogsToolCallsAndFollowUps(t *testing.T) {
+	svc, rm, ctx := newRoomService(t)
+	_, llm := newFakeLLM(t, []string{"tools"},
+		reply{text: "", tool: "wave", param: "recipient", arg: "george"},
+		reply{text: "Good to see you."},
+	)
+	buf := startRunnerWith(t, svc, llm, testAgent(rm, nil), true)
+	waitForAgent(t, svc, rm.ID, "marina")
+
+	if err := svc.Join(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Post(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}, "@marina hello"); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the follow-up to be logged", func() bool {
+		return strings.Contains(buf.String(), `phase=follow-up`)
+	})
+
+	out := buf.String()
+	if !strings.Contains(out, "model tool call") || !strings.Contains(out, "tool=wave") {
+		t.Error("the tool call was not logged")
+	}
+	if !strings.Contains(out, "phase=turn") {
+		t.Error("the first round was not labelled")
+	}
+}

@@ -1,0 +1,575 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"time"
+
+	"chatagents/internal/chat"
+	"chatagents/internal/hlc"
+	"chatagents/internal/ollama"
+	"chatagents/internal/room"
+)
+
+// tick is how often the runner reconsiders whether to speak. The decision is
+// cheap and time-based — has the cooldown passed, has the room been quiet long
+// enough — so polling a clock beats trying to schedule each case exactly.
+const tick = time.Second
+
+// Runner runs one agent.
+//
+// Two goroutines, deliberately: a pump that folds room events into state, and
+// a loop that decides and generates. Generation can take minutes on a large
+// model, and if it ran in the same goroutine as the subscription the room's
+// events would back up behind it until the subscriber was cut off for lagging.
+type Runner struct {
+	svc  *room.Service
+	llm  *ollama.Client
+	gate chan struct{} // the node's generation slots
+	log  *slog.Logger
+	// debug logs the exact conversation handed to the model and what came
+	// back. Off by default: a prompt is the system prompt plus the room's
+	// recent history, so this is both bulky and a copy of the transcript in
+	// the log.
+	debug bool
+
+	cfg  chat.Agent
+	caps ollama.Capabilities
+
+	cancel context.CancelFunc
+	done   chan struct{}
+
+	mu sync.Mutex
+	// --- conversation state ---
+	history []chat.Message
+	here    []chat.Participant
+	// cursor is how far through the room we have read.
+	cursor int64
+	// pendingFromOthers is set when somebody else has spoken since our last
+	// turn. It is what stops an agent talking to itself in an empty room.
+	pendingFromOthers bool
+	lastPost          time.Time
+	lastActivity      time.Time
+	// followups counts consecutive unprompted turns since anyone else spoke.
+	followups int
+	// warnedClose records that the agent has told the room it may close it.
+	// The first attempt is converted into that warning instead.
+	warnedClose bool
+
+	// --- reported status ---
+	state     chat.AgentRunState
+	lastErr   string
+	lastSpoke *time.Time
+	turns     int
+}
+
+// NewRunner prepares a runner. Call Start to set it going.
+func NewRunner(svc *room.Service, llm *ollama.Client, gate chan struct{}, cfg chat.Agent, debug bool, log *slog.Logger) *Runner {
+	return &Runner{
+		svc: svc, llm: llm, gate: gate, cfg: cfg, debug: debug,
+		log:   log.With("agent", cfg.ID, "name", cfg.Name),
+		done:  make(chan struct{}),
+		state: chat.RunStopped,
+	}
+}
+
+// logPrompt writes out the exact conversation the model is given.
+//
+// At info rather than debug on purpose: this is switched on by its own flag,
+// and routing it through the debug level would mean also turning on every HTTP
+// request on the node to see it. Each turn is a line of its own so the output
+// can be grepped by agent, by phase or by role.
+func (r *Runner) logPrompt(phase string, msgs []ollama.Message) {
+	if !r.debug {
+		return
+	}
+	r.log.Info("prompt", "phase", phase, "turns", len(msgs), "model", r.cfg.Model)
+	for i, m := range msgs {
+		r.log.Info("prompt turn", "phase", phase, "n", i, "role", m.Role, "content", m.Content)
+	}
+}
+
+// logReply writes out what the model answered, before any tidying, so a reply
+// that was stripped or refused can be told apart from one never made.
+func (r *Runner) logReply(phase string, res *ollama.Result) {
+	if !r.debug || res == nil {
+		return
+	}
+	r.log.Info("model reply", "phase", phase, "raw", res.Content, "tool_calls", len(res.ToolCalls))
+	for _, tc := range res.ToolCalls {
+		r.log.Info("model tool call", "phase", phase,
+			"tool", tc.Function.Name, "args", fmt.Sprint(tc.Function.Arguments))
+	}
+}
+
+// Config returns the configuration this runner was started with.
+func (r *Runner) Config() chat.Agent { return r.cfg }
+
+// Status reports what the agent is doing.
+func (r *Runner) Status() chat.AgentStatus {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return chat.AgentStatus{
+		Agent: r.cfg, State: r.state, LastError: r.lastErr,
+		LastSpoke: r.lastSpoke, Turns: r.turns,
+	}
+}
+
+func (r *Runner) setState(state chat.AgentRunState, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.state = state
+	if err != nil {
+		r.lastErr = err.Error()
+	} else if state != chat.RunError {
+		r.lastErr = ""
+	}
+}
+
+// Start begins participating. It returns once the agent has joined the room.
+func (r *Runner) Start(ctx context.Context) {
+	ctx, r.cancel = context.WithCancel(ctx)
+	go r.run(ctx)
+}
+
+// Stop ends the agent and waits for it to finish.
+func (r *Runner) Stop() {
+	if r.cancel != nil {
+		r.cancel()
+	}
+	<-r.done
+}
+
+func (r *Runner) run(ctx context.Context) {
+	defer close(r.done)
+	defer r.setState(chat.RunStopped, nil)
+
+	// A model that does not exist, or an Ollama that is not running, should
+	// show up as the agent's status rather than as silence.
+	caps, err := r.llm.Capabilities(ctx, r.cfg.Model)
+	if err != nil {
+		r.log.Error("model unavailable", "model", r.cfg.Model, "err", err)
+		r.setState(chat.RunError, err)
+		// Keep the runner alive so the operator sees the error and can fix
+		// the configuration, which restarts us.
+		<-ctx.Done()
+		return
+	}
+	r.caps = caps
+
+	sub := r.svc.SubscribeBuffered(r.cfg.Room, 256)
+	defer sub.Close()
+
+	if err := r.loadHistory(ctx); err != nil {
+		r.log.Error("loading room history", "err", err)
+		r.setState(chat.RunError, err)
+	}
+	if err := r.join(ctx); err != nil {
+		r.log.Error("joining room", "err", err)
+		r.setState(chat.RunError, err)
+	}
+	r.log.Info("agent started", "model", r.cfg.Model, "room", r.cfg.Room,
+		"mode", r.cfg.Mode, "tools", caps.Tools)
+
+	// The pump keeps state current while the loop may be busy generating.
+	pumped := make(chan struct{}, 1)
+	go r.pump(ctx, sub, pumped)
+
+	if r.cfg.Params.Greet {
+		r.takeTurn(ctx, "You have just joined the room. Say a brief hello in character. "+
+			"If you would rather lurk, reply "+PassToken+".")
+	}
+
+	ticker := time.NewTicker(tick)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			r.leave()
+			return
+		case <-sub.Done():
+			// Cut off for lagging, which for an agent means its view of the
+			// room is incomplete. Reload rather than carry on half-informed.
+			r.log.Warn("fell behind the room; reloading history")
+			if err := r.loadHistory(ctx); err != nil {
+				r.setState(chat.RunError, err)
+			}
+			return
+		case <-pumped:
+		case <-ticker.C:
+		}
+
+		nudge, speak := r.decide()
+		if !speak {
+			continue
+		}
+		r.takeTurn(ctx, nudge)
+	}
+}
+
+// pump folds room events into the runner's state. It never generates, so the
+// subscription is drained promptly however long a reply takes.
+func (r *Runner) pump(ctx context.Context, sub *room.Subscriber, woke chan<- struct{}) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-sub.Done():
+			return
+		case ev := <-sub.Events():
+			switch {
+			case ev.Kind == room.EventMessage && ev.Message != nil:
+				r.absorb(*ev.Message)
+			case ev.Kind == room.EventPresence:
+				r.mu.Lock()
+				r.here = ev.Participants
+				r.mu.Unlock()
+			default:
+				continue
+			}
+			// Nudge the loop awake, without blocking if it is already busy.
+			select {
+			case woke <- struct{}{}:
+			default:
+			}
+		}
+	}
+}
+
+// absorb folds one message into the conversation state.
+func (r *Runner) absorb(m chat.Message) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if m.Arrived <= r.cursor {
+		return
+	}
+	r.cursor = m.Arrived
+	r.history = appendBounded(r.history, m, r.cfg.Params.History)
+	r.lastActivity = time.Now()
+
+	if r.isMine(m) {
+		// Our own words, arriving back through the room. Not something to
+		// answer, and not somebody else speaking.
+		r.pendingFromOthers = false
+		return
+	}
+	if m.Kind == chat.KindNotice {
+		// Joins and departures are context, not an invitation to speak.
+		return
+	}
+	r.pendingFromOthers = true
+	r.followups = 0
+}
+
+func (r *Runner) isMine(m chat.Message) bool {
+	return m.AuthorKind == chat.AuthorAgent && m.AgentID == r.cfg.ID
+}
+
+// decide reports whether to take a turn, and any extra instruction to give the
+// model. It holds the lock only to read state.
+func (r *Runner) decide() (nudge string, speak bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.state == chat.RunThinking {
+		return "", false
+	}
+	if time.Since(r.lastPost) < r.cfg.Params.Cooldown() {
+		return "", false
+	}
+	if r.pendingFromOthers {
+		return "", true
+	}
+	if !r.shouldFollowUpLocked() {
+		return "", false
+	}
+	r.followups++
+	silence := r.cfg.Params.Silence().Round(time.Second)
+	r.log.Info("room quiet; following up", "after", silence,
+		"followup", r.followups, "of", r.cfg.Params.MaxFollowups)
+	return fmt.Sprintf("Nobody has said anything for %s. If you still have a point to pursue, "+
+		"follow up now without repeating yourself; otherwise reply %s.", silence, PassToken), true
+}
+
+// shouldFollowUpLocked reports whether an assertive agent may speak unprompted:
+// the room has been quiet long enough, its follow-up budget is not spent, and
+// somebody else is actually here to hear it.
+func (r *Runner) shouldFollowUpLocked() bool {
+	if r.cfg.Mode != chat.ModeAssertive || r.followups >= r.cfg.Params.MaxFollowups {
+		return false
+	}
+	quiet := r.cfg.Params.Silence()
+	if time.Since(r.lastActivity) < quiet || time.Since(r.lastPost) < quiet {
+		return false
+	}
+	for _, p := range r.here {
+		if !strings.EqualFold(p.Name, r.cfg.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+// takeTurn asks the model for a turn and acts on it.
+func (r *Runner) takeTurn(ctx context.Context, nudge string) {
+	// One generation at a time per node by default: two models on one machine
+	// otherwise thrash the same GPU and both run slower than either alone.
+	select {
+	case r.gate <- struct{}{}:
+	case <-ctx.Done():
+		return
+	}
+	defer func() { <-r.gate }()
+
+	r.mu.Lock()
+	history := append([]chat.Message(nil), r.history...)
+	here := append([]chat.Participant(nil), r.here...)
+	r.mu.Unlock()
+
+	r.setState(chat.RunThinking, nil)
+	act, text, err := r.think(ctx, Conversation(r.cfg, history, here, r.caps.Tools, nudge))
+
+	// Whether it spoke or passed, this was its turn: the cooldown starts and
+	// the pending flag clears, or a model that keeps passing would be asked
+	// again on every tick.
+	r.mu.Lock()
+	r.pendingFromOthers = false
+	r.lastPost = time.Now()
+	r.mu.Unlock()
+
+	if err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		r.log.Error("generating a reply", "err", err)
+		r.setState(chat.RunError, err)
+		return
+	}
+	if act == nil && text == "" {
+		r.log.Debug("stayed quiet")
+		r.setState(chat.RunIdle, nil)
+		return
+	}
+
+	if err := r.perform(ctx, act, text); err != nil && ctx.Err() == nil {
+		r.log.Error("posting", "err", err)
+		r.setState(chat.RunError, err)
+		return
+	}
+	r.setState(chat.RunIdle, nil)
+}
+
+// perform posts the agent's turn: any words first, then the action.
+func (r *Runner) perform(ctx context.Context, act *Call, text string) error {
+	author := room.Author{Name: r.cfg.Name, Kind: chat.AuthorAgent, AgentID: r.cfg.ID}
+
+	if text != "" {
+		r.log.Info("speaking", "text", text)
+		if _, err := r.svc.Post(ctx, r.cfg.Room, author, text); err != nil {
+			return err
+		}
+		r.noteSpoke()
+	}
+	if act == nil {
+		return nil
+	}
+
+	switch act.Def.Kind {
+	case KindCloseRoom:
+		r.log.Info("closing the room", "reason", act.Reason())
+		if _, err := r.svc.Notice(ctx, r.cfg.Room,
+			fmt.Sprintf("%s closed the room: %s", r.cfg.Name, act.Reason())); err != nil {
+			return err
+		}
+		_, err := r.svc.SetRoomMeta(ctx, r.cfg.Room, "", "", chat.RoomClosed)
+		return err
+	default:
+		r.log.Info("acting", "action", act.Describe(r.cfg.Name))
+		if _, err := r.svc.PostAction(ctx, r.cfg.Room, author, act.Def.Text, act.Recipient()); err != nil {
+			return err
+		}
+		r.noteSpoke()
+		return nil
+	}
+}
+
+func (r *Runner) noteSpoke() {
+	now := time.Now()
+	r.mu.Lock()
+	r.turns++
+	r.lastSpoke = &now
+	r.mu.Unlock()
+}
+
+// think asks the model for a turn and interprets it as an optional action plus
+// optional text. A tool call with no words gets one follow-up round so the
+// model can add something to the gesture, or decline.
+func (r *Runner) think(ctx context.Context, msgs []ollama.Message) (*Call, string, error) {
+	req := ollama.Request{
+		Model:       r.cfg.Model,
+		Messages:    msgs,
+		Temperature: r.cfg.Params.Temperature,
+		NoThinking:  r.caps.Thinking,
+	}
+	if r.caps.Tools {
+		req.Tools = Tools()
+	}
+	r.logPrompt("turn", msgs)
+	res, err := r.llm.Chat(ctx, req)
+	if err != nil {
+		return nil, "", err
+	}
+	r.logReply("turn", res)
+
+	var act *Call
+	var text string
+	for _, tc := range res.ToolCalls {
+		if act == nil {
+			act, _ = FromToolCall(tc, r.cfg.Name)
+		}
+	}
+	if act != nil {
+		text, _ = CleanReply(res.Content, r.cfg.Name)
+	} else {
+		// Slash commands are the fallback protocol; parsing them even in tool
+		// mode is harmless and catches a model that ignores its tools.
+		act, text, _ = ParseReply(res.Content, r.cfg.Name)
+	}
+	if act == nil {
+		return nil, text, nil
+	}
+
+	if act.Def.Kind == KindCloseRoom {
+		if note := r.refuseClose(act); note != "" {
+			r.log.Info("refused to close the room", "why", note)
+			if text == "" {
+				text = r.followUp(ctx, msgs, res, act, note)
+			}
+			if text != "" {
+				r.mu.Lock()
+				r.warnedClose = true
+				r.mu.Unlock()
+			}
+			return nil, text, nil
+		}
+	}
+	if text == "" {
+		text = r.followUp(ctx, msgs, res, act,
+			"done: "+act.Describe(r.cfg.Name)+". Now write your message text, or "+PassToken+" to say nothing.")
+	}
+	return act, text, nil
+}
+
+// refuseClose returns why a closure cannot be honoured yet, or "".
+//
+// Two of the rules the prompt states are enforced here rather than trusted to
+// the model, because a small model will cheerfully ignore them: it must warn
+// the room first, and it must give a reason.
+func (r *Runner) refuseClose(act *Call) string {
+	r.mu.Lock()
+	warned := r.warnedClose
+	r.mu.Unlock()
+
+	switch {
+	case !warned:
+		return "Not closed. You must warn the room first: write a normal message saying you think it is time to stop and why, and give everyone a chance to respond. If you still believe it afterwards, close it again with your reason."
+	case strings.TrimSpace(act.Reason()) == "":
+		return "Not closed: a reason is required. Explain to the room why you believe the conversation is finished, and close it again with that reason."
+	}
+	return ""
+}
+
+// followUp gives the model the outcome of its action, or the refusal, and asks
+// for message text. Any further action in that reply is ignored.
+func (r *Runner) followUp(ctx context.Context, msgs []ollama.Message, res *ollama.Result, act *Call, note string) string {
+	if r.caps.Tools && len(res.ToolCalls) > 0 {
+		msgs = append(msgs,
+			ollama.Message{Role: "assistant", Content: res.Content, ToolCalls: res.ToolCalls},
+			ollama.Message{Role: "tool", ToolName: act.Def.Command, Content: note},
+		)
+	} else {
+		msgs = append(msgs,
+			ollama.Message{Role: "assistant", Content: res.Content},
+			ollama.Message{Role: "user", Content: "[" + note + "]"},
+		)
+	}
+	r.logPrompt("follow-up", msgs)
+	again, err := r.llm.Chat(ctx, ollama.Request{
+		Model: r.cfg.Model, Messages: msgs,
+		Temperature: r.cfg.Params.Temperature, NoThinking: r.caps.Thinking,
+	})
+	if err != nil {
+		r.log.Warn("follow-up after an action", "err", err)
+		return ""
+	}
+	r.logReply("follow-up", again)
+	_, text, _ := ParseReply(again.Content, r.cfg.Name)
+	return text
+}
+
+// loadHistory reads the room's recent messages as context without replying to
+// any of them, so an agent joining a conversation in progress knows what has
+// been said.
+func (r *Runner) loadHistory(ctx context.Context) error {
+	msgs, err := r.svc.Messages(ctx, r.cfg.Room, hlc.Stamp{}, chat.PageSize)
+	if err != nil {
+		return err
+	}
+	here, err := r.svc.Participants(ctx, r.cfg.Room)
+	if err != nil {
+		return err
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(msgs) > r.cfg.Params.History {
+		msgs = msgs[len(msgs)-r.cfg.Params.History:]
+	}
+	r.history = msgs
+	r.here = here
+	for _, m := range msgs {
+		r.cursor = max(r.cursor, m.Arrived)
+	}
+	// Existing history is context, not a prompt: an agent that answered every
+	// message it found on joining would restart a finished conversation.
+	r.pendingFromOthers = false
+	r.lastActivity = time.Now()
+	r.state = chat.RunIdle
+	return nil
+}
+
+func (r *Runner) join(ctx context.Context) error {
+	return r.svc.Join(ctx, r.cfg.Room, room.Author{
+		Name: r.cfg.Name, Kind: chat.AuthorAgent, AgentID: r.cfg.ID,
+	})
+}
+
+// leave takes the agent out of the room on a clean stop, with a fresh context
+// because the one it was running under has just been cancelled.
+func (r *Runner) leave() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := r.svc.Leave(ctx, r.cfg.Room, room.Author{
+		Name: r.cfg.Name, Kind: chat.AuthorAgent, AgentID: r.cfg.ID,
+	})
+	if err != nil && !errors.Is(err, context.Canceled) {
+		r.log.Warn("leaving the room", "err", err)
+	}
+	r.log.Info("agent stopped")
+}
+
+// appendBounded appends m and keeps at most limit entries.
+func appendBounded(history []chat.Message, m chat.Message, limit int) []chat.Message {
+	if limit < 1 {
+		limit = 1
+	}
+	history = append(history, m)
+	if len(history) > limit {
+		history = history[len(history)-limit:]
+	}
+	return history
+}

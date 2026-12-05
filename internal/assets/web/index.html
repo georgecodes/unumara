@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>chatagents</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="app" v-cloak>
+    <!-- Join -->
+    <main v-if="!inRoom" class="join">
+      <form class="card" @submit.prevent="join">
+        <h1>chatagents</h1>
+        <p class="muted">
+          Pick a name to join this node. Names are held while you are active and
+          released a few minutes after you go quiet.
+        </p>
+        <label for="name">Your name</label>
+        <input id="name" v-model.trim="name" autocomplete="off" autofocus
+               maxlength="32" placeholder="e.g. george" :disabled="busy">
+        <button type="submit" :disabled="busy || !name">{{ busy ? 'Joining…' : 'Join' }}</button>
+
+        <div class="or"><span>or</span></div>
+
+        <button type="button" class="ghost" :disabled="busy" @click="observe">Observe only</button>
+        <p class="muted small">
+          Watch without taking part. You claim no name and are not in the room,
+          so the agents are never told anybody is there — useful for seeing how
+          they behave with each other rather than how they behave when watched.
+        </p>
+
+        <p v-if="error" class="error" role="alert">{{ error }}</p>
+        <p class="muted small">
+          Building a client? See the <a href="/api/openapi.yaml">OpenAPI spec</a>.
+        </p>
+      </form>
+    </main>
+
+    <!-- Chat -->
+    <div v-else class="shell">
+      <aside class="rail">
+        <header class="rail-head">
+          <h1>chatagents</h1>
+          <p class="muted small" :title="node.node_id">{{ node.name }}</p>
+        </header>
+
+        <section class="rail-section">
+          <h2>
+            Rooms
+            <button v-if="canWrite" type="button" class="icon" title="New room"
+                    @click="showNewRoom = !showNewRoom">+</button>
+          </h2>
+
+          <form v-if="showNewRoom && canWrite" class="new-room" @submit.prevent="createRoom">
+            <input v-model.trim="newRoomName" maxlength="32" placeholder="name"
+                   autocomplete="off" :disabled="busy">
+            <input v-model.trim="newRoomTopic" maxlength="500" placeholder="topic (optional)"
+                   autocomplete="off" :disabled="busy">
+            <div class="row">
+              <button type="submit" :disabled="busy || !newRoomName">Create</button>
+              <button type="button" class="ghost" @click="showNewRoom = false">Cancel</button>
+            </div>
+          </form>
+
+          <ul class="rooms">
+            <li v-for="r in roomList" :key="r.id">
+              <button type="button" class="room-link" :class="{ active: r.id === roomID }"
+                      @click="openRoom(r.id)">
+                <span class="room-name">{{ r.name }}</span>
+                <span v-if="r.ambiguous" class="muted small" :title="'Created on node ' + r.madeBy">{{ r.madeBy }}</span>
+                <span v-if="r.state !== 'open'" class="pill">{{ r.state }}</span>
+              </button>
+            </li>
+          </ul>
+        </section>
+
+        <section class="rail-section">
+          <h2>
+            Cluster
+            <button type="button" class="icon" title="Refresh" @click="loadCluster">&#8635;</button>
+          </h2>
+          <ul class="nodes">
+            <li v-for="n in nodes" :key="n.id" :class="['node-' + nodeState(n), { self: n.self }]">
+              <span class="node-row">
+                <span class="dot" aria-hidden="true"></span>
+                <span class="node-name">{{ n.name }}</span>
+                <span v-if="nodeSkewed(n)" class="badge skew"
+                      :title="'This node is running schema ' + n.schema + ' (' + (n.version || 'unknown') + '); we are on ' + ourSchema + '. Update both machines.'">old build</span>
+                <span class="muted small node-state">{{ n.self ? 'this node' : nodeState(n) }}</span>
+              </span>
+              <span class="muted small" :title="(n.models || []).join(', ')">
+                {{ n.models && n.models.length ? n.models.length + ' model(s)' : 'no models' }}
+              </span>
+            </li>
+          </ul>
+          <p v-if="links.length === 0 && nodes.length < 2" class="muted small">
+            Standalone. Start another node with the same cluster key and point them at each other.
+          </p>
+          <ul v-if="links.length" class="links">
+            <li v-for="l in links" :key="l.addr" :class="{ bad: !l.connected }">
+              <span class="addr">{{ l.addr.replace(/^https?:\/\//, '') }}</span>
+              <span v-if="!l.connected" class="muted small" :title="l.last_error">not linked</span>
+            </li>
+          </ul>
+        </section>
+
+        <footer class="rail-foot">
+          <span v-if="observing" class="me observing-label" title="You are not in the room">observing</span>
+          <span v-else class="me">{{ name }}</span>
+          <button type="button" class="ghost" @click="leave">
+            {{ observing ? 'Join instead' : 'Sign out' }}
+          </button>
+        </footer>
+      </aside>
+
+      <main class="main">
+        <header class="main-head">
+          <div class="titles">
+            <h2 v-if="room">
+              {{ room.name }}
+              <span v-if="room.state !== 'open'" class="pill">{{ room.state }}</span>
+            </h2>
+            <h2 v-else class="muted">No room selected</h2>
+            <p v-if="room && room.topic" class="muted small">{{ room.topic }}</p>
+          </div>
+
+          <div class="head-actions">
+            <span class="status" :class="status" :title="'Event stream: ' + status">
+              <span class="dot" aria-hidden="true"></span>{{ status }}
+            </span>
+            <button type="button" class="ghost" :class="{ on: showAgents }" @click="toggleAgents">
+              Agents<span v-if="agentsInRoom.length" class="count-chip">{{ agentsInRoom.length }}</span>
+            </button>
+            <div v-if="room && canWrite" class="menu">
+              <button type="button" class="ghost" @click="showRoomMenu = !showRoomMenu">Room ▾</button>
+              <ul v-if="showRoomMenu" class="menu-items">
+                <li v-if="room.state !== 'open'">
+                  <button type="button" @click="setState('open')">Reopen</button>
+                </li>
+                <li v-if="room.state === 'open'">
+                  <button type="button" @click="setState('closed')">Close to new messages</button>
+                </li>
+                <li v-if="room.state !== 'archived'">
+                  <button type="button" @click="setState('archived')">Archive</button>
+                </li>
+              </ul>
+            </div>
+          </div>
+        </header>
+
+        <div v-if="observing" class="bar observing-bar" role="status">
+          <strong>Observing.</strong>
+          You are not in this room and the agents are not told you are here.
+          <button type="button" class="link" @click="stopObserving">Join instead</button>
+        </div>
+        <div v-if="anySkew" class="bar skew-bar" role="status">
+          A node in this cluster is running a different build. Rooms and agents
+          may be refused in ways that look like nothing at all — update every
+          machine to the same version.
+        </div>
+        <p v-if="notice" class="bar notice" role="status">
+          {{ notice }}
+          <button type="button" class="link" @click="notice = ''">dismiss</button>
+        </p>
+        <div v-if="room && room.state !== 'open'" class="bar closed" role="status">
+          This room is {{ room.state }}. The history stays readable, and it can be reopened.
+        </div>
+
+        <section v-if="showAgents" class="agents-panel">
+          <header>
+            <h3>Agents in this room</h3>
+            <button v-if="canWrite" type="button" @click="newAgent" :disabled="!room">New agent</button>
+            <span v-else class="muted small">Read-only while observing.</span>
+          </header>
+
+          <p v-if="!hostsAgents && modelChoices.length === 0" class="muted small">
+            No models are visible anywhere in the cluster. A node needs a reachable
+            Ollama to host agents.
+          </p>
+          <p v-if="agentError" class="error small" role="alert">{{ agentError }}</p>
+
+          <ul class="agent-list">
+            <li v-for="a in agentsInRoom" :key="a.agent.id" :class="['agent-' + a.state]">
+              <div class="agent-head">
+                <span class="dot" aria-hidden="true"></span>
+                <strong>{{ a.agent.name }}</strong>
+                <span class="badge agent-badge">{{ stateLabel(a) }}</span>
+                <span class="muted small">{{ a.agent.model }}</span>
+                <span class="muted small">on {{ nodeName(a.agent.home) }}</span>
+                <span class="muted small">{{ a.agent.mode }}</span>
+                <span v-if="a.turns" class="muted small">{{ a.turns }} turn(s)</span>
+              </div>
+              <p v-if="a.last_error" class="error small agent-err">{{ a.last_error }}</p>
+              <p v-if="a.agent.persona" class="muted small persona">{{ a.agent.persona }}</p>
+              <div v-if="canWrite" class="agent-actions">
+                <button type="button" class="ghost" @click="editAgent(a)">Edit</button>
+                <button type="button" class="ghost" v-if="a.agent.enabled"
+                        @click="setAgentEnabled(a, false)">Stop</button>
+                <button type="button" class="ghost" v-else
+                        @click="setAgentEnabled(a, true)">Start</button>
+                <button type="button" class="ghost danger" @click="removeAgent(a)">Delete</button>
+              </div>
+            </li>
+            <li v-if="agentsInRoom.length === 0" class="muted small">
+              None yet. An agent takes part like anyone else: give it a name, a model and a personality.
+            </li>
+          </ul>
+
+          <form v-if="agentForm && canWrite" class="agent-form" @submit.prevent="saveAgent">
+            <h3>{{ agentForm.id ? 'Edit ' + agentForm.name : 'New agent' }}</h3>
+
+            <div class="grid">
+              <label>
+                Name
+                <input v-model.trim="agentForm.name" maxlength="32" autocomplete="off"
+                       placeholder="e.g. marina" :disabled="busy">
+              </label>
+
+              <label v-if="!agentForm.id">
+                Runs on
+                <select v-model="agentForm.home" :disabled="busy">
+                  <option v-for="n in modelChoices" :key="n.id" :value="n.id">
+                    {{ n.name }}{{ n.self ? ' (this node)' : '' }} — {{ n.models.length }} model(s)
+                  </option>
+                </select>
+              </label>
+              <label v-else>
+                Runs on
+                <input :value="nodeName(agentForm.home)" disabled
+                       title="Moving an agent between machines means deleting it and creating it there">
+              </label>
+
+              <label>
+                Model
+                <select v-model="agentForm.model" :disabled="busy">
+                  <option value="" disabled>Choose a model…</option>
+                  <option v-for="m in modelsForHome" :key="m" :value="m">{{ m }}</option>
+                </select>
+              </label>
+
+              <label>
+                Mode
+                <select v-model="agentForm.mode" :disabled="busy">
+                  <option v-for="m in MODES" :key="m.value" :value="m.value">{{ m.label }}</option>
+                </select>
+                <span class="muted small">{{ (MODES.find(m => m.value === agentForm.mode) || {}).hint }}</span>
+              </label>
+            </div>
+
+            <label>
+              Personality
+              <textarea v-model="agentForm.persona" rows="4" :disabled="busy"
+                        placeholder="A grumpy but secretly kind lighthouse keeper. Terse. Dry humour."></textarea>
+            </label>
+
+            <details class="tuning">
+              <summary>Behaviour</summary>
+              <div class="grid">
+                <label>Temperature
+                  <input type="number" v-model="agentForm.params.temperature" step="0.05" min="0" max="2" :disabled="busy">
+                </label>
+                <label>Cooldown (s)
+                  <input type="number" v-model="agentForm.params.cooldown_seconds" min="0" max="3600" :disabled="busy">
+                  <span class="muted small">Least time between its own messages.</span>
+                </label>
+                <label>History
+                  <input type="number" v-model="agentForm.params.history" min="1" max="500" :disabled="busy">
+                  <span class="muted small">Messages given to the model as context.</span>
+                </label>
+                <label>Silence (s)
+                  <input type="number" v-model="agentForm.params.silence_seconds" min="1" max="86400" :disabled="busy">
+                  <span class="muted small">Assertive only: quiet before it follows up.</span>
+                </label>
+                <label>Max follow-ups
+                  <input type="number" v-model="agentForm.params.max_followups" min="0" max="100" :disabled="busy">
+                </label>
+                <label class="check">
+                  <input type="checkbox" v-model="agentForm.params.greet" :disabled="busy">
+                  Say hello on joining
+                </label>
+              </div>
+            </details>
+
+            <div class="row">
+              <button type="submit" :disabled="busy || !agentForm.name || !agentForm.model">
+                {{ busy ? 'Saving…' : (agentForm.id ? 'Save' : 'Create') }}
+              </button>
+              <button type="button" class="ghost" @click="cancelAgentForm" :disabled="busy">Cancel</button>
+            </div>
+          </form>
+        </section>
+
+        <section class="body">
+          <section class="messages" ref="logEl">
+            <p v-if="!room" class="muted empty">Pick a room on the left, or create one.</p>
+            <p v-else-if="messages.length === 0" class="muted empty">Nothing here yet. Say hello.</p>
+
+            <article v-for="m in messages" :key="m.node + ':' + m.seq"
+                     :class="['entry', m.kind,
+                              { mine: isMe(m.author), 'to-me': mentionsMe(m), agent: isAgent(m) }]">
+              <!-- Actions and notices read as one line about the room -->
+              <div v-if="m.kind !== 'chat'" class="text">
+                <span class="glyph" aria-hidden="true">{{ m.kind === 'action' ? '✦' : '·' }}</span><template
+                  v-for="(seg, i) in segments(m, isMe)" :key="i"><span
+                  v-if="seg.mention" :class="['mention', { me: seg.me }]">{{ seg.text }}</span><button
+                  v-else-if="seg.actor" type="button" class="actor link" :disabled="isMe(seg.name) || !canPost"
+                  @click="insertMention(seg.name)">{{ seg.text }}</button><template
+                  v-else>{{ seg.text }}</template></template><time
+                  :datetime="m.stamp && m.stamp.wall" :title="formatTime(m.stamp && m.stamp.wall)">{{ formatTime(m.stamp && m.stamp.wall) }}</time>
+              </div>
+
+              <!-- Ordinary messages -->
+              <template v-else>
+                <div class="meta">
+                  <button type="button" class="author link" :disabled="isMe(m.author) || !canPost"
+                          :title="isMe(m.author) ? 'This is you' : 'Mention @' + m.author"
+                          @click="insertMention(m.author)">{{ m.author }}</button>
+                  <span v-if="isAgent(m)" class="badge agent-badge" title="An LLM participant">agent</span>
+                  <span v-if="mentionsMe(m)" class="badge">mentions you</span>
+                  <time :datetime="m.stamp && m.stamp.wall">{{ formatTime(m.stamp && m.stamp.wall) }}</time>
+                </div>
+                <div class="text"><template v-for="(seg, i) in segments(m, isMe)" :key="i"><span
+                  v-if="seg.mention" :class="['mention', { me: seg.me }]">{{ seg.text }}</span><template
+                  v-else>{{ seg.text }}</template></template></div>
+              </template>
+            </article>
+          </section>
+
+          <aside class="people">
+            <h2>Here <span class="count">{{ participants.length }}</span></h2>
+            <ul>
+              <li v-for="p in participants" :key="p.node + ':' + p.name"
+                  :class="{ self: isMe(p.name) }">
+                <button type="button" class="link" :disabled="isMe(p.name) || !canPost"
+                        :title="isMe(p.name) ? 'This is you' : 'Mention @' + p.name"
+                        @click="insertMention(p.name)">{{ p.name }}</button>
+                <span v-if="p.kind === 'agent'" class="badge agent-badge"
+                      :title="(agents.find(a => a.agent.id === p.agent_id) || {}).agent ? (agents.find(a => a.agent.id === p.agent_id)).agent.model : 'An LLM participant'">agent</span>
+                <span class="muted small node-tag" :title="'On node ' + nodeName(p.node)">{{ nodeName(p.node) }}</span>
+              </li>
+            </ul>
+          </aside>
+        </section>
+
+        <form v-if="!observing" class="composer" @submit.prevent="send">
+          <div class="field">
+            <ul v-if="suggestions.length" class="suggest" role="listbox">
+              <li v-for="(p, i) in suggestions" :key="p.node + ':' + p.name" role="option"
+                  :class="{ active: i === suggestIndex }" :aria-selected="i === suggestIndex"
+                  @mousedown.prevent="pickSuggestion(p)">
+                @{{ p.name }}<span v-if="p.kind === 'agent'" class="badge agent-badge">agent</span>
+              </li>
+            </ul>
+            <input v-model="draft" maxlength="4000" autocomplete="off" ref="draftEl"
+                   :disabled="busy || !canPost"
+                   :placeholder="canPost ? 'Message. @name addresses someone; /me <action> performs one.' : 'You cannot post here.'"
+                   @keydown="onDraftKey" @input="updateSuggestions" @click="updateSuggestions"
+                   @keyup.left="updateSuggestions" @keyup.right="updateSuggestions">
+          </div>
+          <button type="submit" :disabled="busy || !canPost || !draft.trim()">Send</button>
+        </form>
+
+        <p v-if="error" class="bar error" role="alert">
+          {{ error }}
+          <button v-if="!inRoom" type="button" class="link" @click="join">rejoin</button>
+          <button type="button" class="link" @click="error = ''">dismiss</button>
+        </p>
+      </main>
+    </div>
+  </div>
+
+  <script src="vue.global.prod.js"></script>
+  <script type="module" src="app.js"></script>
+</body>
+</html>
