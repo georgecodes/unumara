@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -38,6 +39,9 @@ type fakeLLM struct {
 	// fail makes every completion fail, for testing error reporting.
 	fail string
 }
+
+// wordRe splits a reply into the fragments the fake streams it as.
+var wordRe = regexp.MustCompile(`\S+\s*`)
 
 type reply struct {
 	text  string
@@ -74,6 +78,7 @@ func newFakeLLM(t *testing.T, caps []string, replies ...reply) (*fakeLLM, *ollam
 			Messages []ollama.Message `json:"messages"`
 			Tools    []ollama.Tool    `json:"tools"`
 			Think    *bool            `json:"think"`
+			Stream   bool             `json:"stream"`
 			Options  struct {
 				Temperature float64 `json:"temperature"`
 			} `json:"options"`
@@ -107,7 +112,7 @@ func newFakeLLM(t *testing.T, caps []string, replies ...reply) (*fakeLLM, *ollam
 		}
 		f.mu.Unlock()
 
-		msg := map[string]any{"content": next.text}
+		var calls []any
 		if next.tool != "" {
 			call := map[string]any{"function": map[string]any{
 				"name":      next.tool,
@@ -116,9 +121,33 @@ func newFakeLLM(t *testing.T, caps []string, replies ...reply) (*fakeLLM, *ollam
 			if next.param != "" {
 				call["function"].(map[string]any)["arguments"] = map[string]any{next.param: next.arg}
 			}
-			msg["tool_calls"] = []any{call}
+			calls = []any{call}
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"message": msg})
+		if !body.Stream {
+			msg := map[string]any{"content": next.text}
+			if calls != nil {
+				msg["tool_calls"] = calls
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"message": msg})
+			return
+		}
+		// Streaming: one object per line, a word at a time, as Ollama does,
+		// with the tool calls and the done marker on the last. No pause
+		// between words: a draft is published before the message it becomes
+		// whatever the timing, and a delay here would only slow every test.
+		enc := json.NewEncoder(w)
+		words := wordRe.FindAllString(next.text, -1)
+		if len(words) == 0 {
+			words = []string{""}
+		}
+		for i, word := range words {
+			msg := map[string]any{"content": word}
+			last := i == len(words)-1
+			if last && calls != nil {
+				msg["tool_calls"] = calls
+			}
+			_ = enc.Encode(map[string]any{"message": msg, "done": last})
+		}
 	})
 
 	srv := httptest.NewServer(mux)
@@ -1375,6 +1404,10 @@ func TestFourAgentsProduceAReadableConversationThatEnds(t *testing.T) {
 	eventually(t, "the exchange to reach the loop limit", func() bool {
 		return floor.Quieted(allEntries(t, svc, rm.ID))
 	})
+	// A turn already generating when the limit was reached still lands: the
+	// floor is a function of the log and cannot see a model mid-reply. Let
+	// those finish before taking the count that must not grow.
+	time.Sleep(300 * time.Millisecond)
 	settled := len(texts(t, svc, rm.ID))
 	time.Sleep(600 * time.Millisecond)
 	if after := len(texts(t, svc, rm.ID)); after != settled {
@@ -1628,5 +1661,134 @@ func TestMovingAnAgentTakesItFromOneRoomToAnother(t *testing.T) {
 	}
 	if len(statuses) != 1 || statuses[0].Agent.Room != study.ID || statuses[0].State == chat.RunStopped {
 		t.Errorf("status after the move = %+v", statuses)
+	}
+}
+
+// --- drafts -------------------------------------------------------------------
+
+// collectUntil reads a subscriber until stop returns true or the deadline
+// passes, returning everything it saw.
+func collectUntil(t *testing.T, sub *room.Subscriber, stop func(room.Event) bool) []room.Event {
+	t.Helper()
+	deadline := time.After(5 * time.Second)
+	var out []room.Event
+	for {
+		select {
+		case ev := <-sub.Events():
+			out = append(out, ev)
+			if stop(ev) {
+				return out
+			}
+		case <-sub.Done():
+			t.Fatal("subscriber cut off")
+		case <-deadline:
+			t.Fatalf("timed out after %d events: %+v", len(out), out)
+		}
+	}
+}
+
+// What issue #5 asked for: while an agent composes, the room hears what it has
+// written so far; the finished message then arrives as usual and the
+// transcript is unchanged.
+func TestAgentPublishesDraftsWhileComposing(t *testing.T) {
+	svc, rm, ctx := newRoomService(t)
+	_, llm := newFakeLLM(t, nil, reply{text: "marina: Evening, all. Lovely weather for it."})
+	startRunner(t, svc, llm, testAgent(rm, nil))
+	waitForAgent(t, svc, rm.ID, "marina")
+
+	sub := svc.Subscribe(rm.ID)
+	defer sub.Close()
+	if _, err := svc.Post(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}, "hello?"); err != nil {
+		t.Fatal(err)
+	}
+
+	final := "Evening, all. Lovely weather for it."
+	events := collectUntil(t, sub, func(ev room.Event) bool {
+		return ev.Kind == room.EventMessage && ev.Message.Text == final
+	})
+	var drafts []chat.Draft
+	for _, ev := range events {
+		if ev.Kind == room.EventDraft {
+			drafts = append(drafts, *ev.Draft)
+		}
+	}
+	if len(drafts) == 0 {
+		t.Fatalf("no draft before the message; events: %+v", events)
+	}
+	for _, d := range drafts {
+		if d.AgentID != "agent1" || d.Author != "marina" || d.Room != rm.ID {
+			t.Errorf("draft attribution = %+v", d)
+		}
+		// Cleaned like the reply will be: the model's "marina:" prefix is
+		// not shown, and each draft is a prefix of what was finally said.
+		if d.Text == "" || !strings.HasPrefix(final, d.Text) {
+			t.Errorf("draft %q is not a prefix of the message %q", d.Text, final)
+		}
+	}
+
+	// The draft is retracted once the turn is over, so a client that missed
+	// the message still takes the tentative line down.
+	after := collectUntil(t, sub, func(ev room.Event) bool {
+		return ev.Kind == room.EventDraft && ev.Draft.Text == ""
+	})
+	for _, ev := range after[:len(after)-1] {
+		if ev.Kind == room.EventMessage {
+			t.Errorf("unexpected message after the reply: %+v", ev.Message)
+		}
+	}
+
+	// Nothing of it reached the log.
+	for _, m := range allEntries(t, svc, rm.ID) {
+		if m.Text != final && strings.HasPrefix(final, m.Text) && m.AuthorKind == chat.AuthorAgent {
+			t.Errorf("a draft was written to the log: %+v", m)
+		}
+	}
+}
+
+// A model working up to PASS must not flash a word that then vanishes, and a
+// turn that showed nothing has nothing to retract.
+func TestNoDraftForAPass(t *testing.T) {
+	svc, rm, ctx := newRoomService(t)
+	f, llm := newFakeLLM(t, nil, reply{text: PassToken})
+	r := startRunner(t, svc, llm, testAgent(rm, nil))
+	waitForAgent(t, svc, rm.ID, "marina")
+
+	sub := svc.Subscribe(rm.ID)
+	defer sub.Close()
+	if _, err := svc.Post(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}, "hello?"); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the agent to take its turn and settle", func() bool {
+		return len(f.requests()) > 0 && r.Status().State == chat.RunIdle
+	})
+	for {
+		select {
+		case ev := <-sub.Events():
+			if ev.Kind == room.EventDraft {
+				t.Errorf("a pass produced a draft: %+v", ev.Draft)
+			}
+			continue
+		default:
+		}
+		break
+	}
+}
+
+func TestDraftText(t *testing.T) {
+	for _, tc := range []struct{ raw, want string }{
+		{"", ""},
+		{"P", ""},
+		{"PAS", ""},
+		{"PASS", ""},
+		{"Pa", ""},
+		{"Paris is lovely", "Paris is lovely"},
+		{"marina: Evening", "Evening"},
+		{"<think>should I", ""},
+		{"<think>yes</think>Hello", "Hello"},
+		{"/wave @bob\nHello", "Hello"},
+	} {
+		if got := draftText(tc.raw, "marina"); got != tc.want {
+			t.Errorf("draftText(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
 	}
 }

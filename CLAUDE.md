@@ -144,6 +144,12 @@ store produces a message no subscriber ever hears about.
   stamp, like rooms. A `POST /api/agents` naming a template is expanded on the
   node that took the request, before any proxying, because that node is the
   one certain to hold what the operator just saved (`Service.FromTemplate`).
+- **Drafts never touch the log or the wire.** `EventDraft` is an agent's
+  partial reply, published straight to local subscribers by
+  `Service.PublishDraft`, with no arrival number so it never moves a resume
+  position. `envelopeForEvent` drops it, so peers never see one. A draft has
+  no `(node, seq)` identity and the replication model assumes entries are
+  final; making drafts cross would be a protocol change, not a flag.
 - **A room's id is a hash of its name** (`store.RoomID`). Two nodes that each
   seed a `lounge` get one room. Names are otherwise labels: duplicates are
   refused locally, never when a peer sends one.

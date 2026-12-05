@@ -102,6 +102,14 @@ func envelopeForEvent(svc *room.Service, ev room.Event) (Envelope, bool) {
 		return Envelope{Kind: KindPresence, Presence: &PresenceState{
 			Node: self, Room: ev.Room, Participants: ours,
 		}}, true
+
+	case room.EventDraft:
+		// Deliberately not replicated. A draft has no (node, seq) identity
+		// and the whole replication model assumes entries are final, so it
+		// would need a second class of event in the protocol and a token's
+		// worth of traffic for every token generated. Watching a remote agent
+		// compose is a possible later move; local-only is the cheap first one.
+		return Envelope{}, false
 	}
 	return Envelope{}, false
 }

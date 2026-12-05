@@ -354,7 +354,7 @@
         <section class="body">
           <section class="messages" ref="logEl">
             <p v-if="!room" class="muted empty">Pick a room on the left, or create one.</p>
-            <p v-else-if="messages.length === 0" class="muted empty">Nothing here yet. Say hello.</p>
+            <p v-else-if="messages.length === 0 && composing.length === 0" class="muted empty">Nothing here yet. Say hello.</p>
 
             <article v-for="m in messages" :key="m.node + ':' + m.seq"
                      :class="['entry', m.kind,
@@ -384,6 +384,18 @@
                   v-if="seg.mention" :class="['mention', { me: seg.me }]">{{ seg.text }}</span><template
                   v-else>{{ seg.text }}</template></template></div>
               </template>
+            </article>
+
+            <!-- What agents on this node are composing right now. Tentative:
+                 not in the log, replaced by the real message when it lands. -->
+            <article v-for="d in composing" :key="'draft:' + d.agent_id"
+                     class="entry chat agent composing" aria-live="polite">
+              <div class="meta">
+                <span class="author">{{ d.author }}</span>
+                <span class="badge agent-badge" title="An LLM participant">agent</span>
+                <span class="badge composing-badge">composing</span>
+              </div>
+              <div class="text">{{ d.text }}<span class="caret" aria-hidden="true"></span></div>
             </article>
           </section>
 

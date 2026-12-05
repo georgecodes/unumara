@@ -631,6 +631,17 @@ func TestApplyEnvelopeRejectsMalformedItems(t *testing.T) {
 	}
 }
 
+// A draft is local by design: it has no identity, so the replication model
+// has no place for it. If this ever changes, it is a protocol change.
+func TestDraftsAreNotReplicated(t *testing.T) {
+	ev := room.Event{Kind: room.EventDraft, Room: "r", Draft: &chat.Draft{
+		Room: "r", AgentID: "agent1", Author: "marina", Text: "half a",
+	}}
+	if env, ok := envelopeForEvent(nil, ev); ok {
+		t.Errorf("a draft became envelope %+v; it must stay on this node", env)
+	}
+}
+
 func TestNormaliseAddresses(t *testing.T) {
 	for _, tc := range []struct {
 		in, want string

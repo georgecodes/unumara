@@ -31,6 +31,13 @@ const (
 	// so only whole-service subscribers — peer links — hear it; a browser
 	// re-reads the list when it opens the panel.
 	EventTemplate EventKind = "template"
+	// EventDraft carries the text an agent has generated so far. It is
+	// ephemeral: nothing is written, nothing is replicated, and a subscriber
+	// that misses one has missed nothing, because the message it was a draft
+	// of arrives as an ordinary EventMessage. It carries no arrival number,
+	// so it never moves a reader's resume position. Peer links drop it, so a
+	// remote agent is seen composing only on its own node.
+	EventDraft EventKind = "draft"
 )
 
 // Event is one change, as delivered to browsers over SSE and to local agents.
@@ -51,6 +58,7 @@ type Event struct {
 	AgentInfo    *chat.Agent         `json:"agent_info,omitempty"`
 	NodeInfo     *chat.Node          `json:"node_info,omitempty"`
 	TemplateInfo *chat.AgentTemplate `json:"template_info,omitempty"`
+	Draft        *chat.Draft         `json:"draft,omitempty"`
 	Participants []chat.Participant  `json:"participants,omitempty"`
 	// From is the id of the peer node this change was learned from, empty when
 	// it originated here. A peer link skips what it would be sending straight
@@ -180,4 +188,14 @@ func (s *Service) publishPresence(ctx context.Context, roomID string) {
 		return
 	}
 	s.publish(Event{Kind: EventPresence, Room: roomID, Participants: participants})
+}
+
+// PublishDraft tells the room's subscribers what an agent has written so far.
+//
+// This is the one event that bypasses the log on purpose. A draft is not a
+// message — it has no identity and may never be posted — so it is handed to
+// subscribers and forgotten. Callers send an empty Text when the draft is
+// abandoned, so a client can take the tentative line down.
+func (s *Service) PublishDraft(d chat.Draft) {
+	s.publish(Event{Kind: EventDraft, Room: d.Room, Draft: &d})
 }

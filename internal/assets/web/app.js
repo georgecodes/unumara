@@ -51,6 +51,13 @@ createApp({
     // fresh arrival, so resuming by stamp would skip it entirely.
     let streamFrom = 0;
     const draft = ref('');
+    // What each agent in the room is composing right now, keyed by agent id.
+    // A draft is tentative: it is shown below the log and replaced by the
+    // real message when that arrives, so nothing here is ever a message and
+    // nothing in the log is ever a draft. It is never persisted, so a stale
+    // one — the stream dropped mid-reply — is swept after DRAFT_TTL_MS.
+    const composing = ref([]);
+    let draftTimer = null;
     const logEl = ref(null);
     const draftEl = ref(null);
 
@@ -258,6 +265,9 @@ createApp({
     function teardown() {
       if (stream) stream.close();
       stream = null;
+      if (draftTimer) clearInterval(draftTimer);
+      draftTimer = null;
+      composing.value = [];
       if (presenceTimer) clearInterval(presenceTimer);
       presenceTimer = null;
       status.value = 'offline';
@@ -334,17 +344,54 @@ createApp({
       else rooms.value.push(snap.room);
     }
 
+    // --- drafts ---------------------------------------------------------------
+
+    // An agent's draft that has not changed for this long is abandoned: the
+    // retraction was lost with the stream, or its node has gone. Large models
+    // can pause between tokens, so this is generous.
+    const DRAFT_TTL_MS = 60_000;
+
+    function dropDraft(agentID) {
+      const i = composing.value.findIndex((d) => d.agent_id === agentID);
+      if (i >= 0) composing.value.splice(i, 1);
+    }
+
+    function onDraft(d) {
+      if (!d || !d.agent_id || d.room !== roomID.value) return;
+      if (!d.text) {
+        dropDraft(d.agent_id);
+        return;
+      }
+      const entry = { agent_id: d.agent_id, author: d.author, text: d.text, at: Date.now() };
+      const i = composing.value.findIndex((x) => x.agent_id === d.agent_id);
+      if (i >= 0) composing.value[i] = entry;
+      else composing.value.push(entry);
+      scrollToBottom();
+    }
+
+    function sweepDrafts() {
+      const cutoff = Date.now() - DRAFT_TTL_MS;
+      composing.value = composing.value.filter((d) => d.at > cutoff);
+    }
+
     function connect() {
+      composing.value = [];
+      if (draftTimer) clearInterval(draftTimer);
+      draftTimer = setInterval(sweepDrafts, 5000);
       stream = openStream(roomID.value, streamFrom, {
         onMessage(message, arrived) {
           // Track the position even for a message already held: the point of
           // resuming is not to re-read what we have.
           if (arrived) streamFrom = Math.max(streamFrom, arrived);
+          // The message an agent was composing has arrived, or at least a
+          // message from it has; either way the draft is no longer current.
+          if (message.agent_id) dropDraft(message.agent_id);
           if (!log.add(message)) return;
           messages.value = log.items;
           bumpUnread(message);
           scrollToBottom();
         },
+        onDraft,
         onPresence(people) {
           participants.value = people;
           if (suggestions.value.length) updateSuggestions();
@@ -361,6 +408,9 @@ createApp({
           reload();
         },
         onStatus(next) {
+          // Whatever was being composed when the connection dropped is
+          // unknowable now; the message, if there was one, is replayed.
+          if (next !== 'live') composing.value = [];
           status.value = next;
         },
       });
@@ -748,7 +798,7 @@ createApp({
     return {
       name, joined, observing, inRoom, canWrite, busy, error, notice,
       node, nodes, links, rooms, roomList, roomID, room,
-      participants, status, messages, draft, logEl, draftEl, suggestions, suggestIndex,
+      participants, status, messages, composing, draft, logEl, draftEl, suggestions, suggestIndex,
       showNewRoom, newRoomName, newRoomTopic, showRoomMenu, canPost,
       join, observe, stopObserving, leave, openRoom, createRoom, setState, send, reload,
       updateSuggestions, pickSuggestion, onDraftKey, insertMention,

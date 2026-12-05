@@ -701,3 +701,40 @@ func TestLocalPresenceIsOnlyOurs(t *testing.T) {
 		t.Errorf("local presence = %+v, want just alice", ours)
 	}
 }
+
+// A draft is the one event that bypasses the log: subscribers hear it, the
+// store never does, and it carries no arrival number to move a cursor.
+func TestDraftReachesSubscribersAndIsNotStored(t *testing.T) {
+	s, ctx := newTest(t)
+	r := mustRoom(t, s, ctx, "lounge")
+	sub := s.Subscribe(r.ID)
+	defer sub.Close()
+	other := s.Subscribe("some-other-room")
+	defer other.Close()
+
+	s.PublishDraft(chat.Draft{Room: r.ID, AgentID: "agent1", Author: "marina", Text: "I was just"})
+
+	events := drain(sub)
+	if len(events) != 1 || events[0].Kind != EventDraft || events[0].Draft == nil {
+		t.Fatalf("events = %+v, want one draft", events)
+	}
+	if d := events[0].Draft; d.Text != "I was just" || d.AgentID != "agent1" || d.Author != "marina" {
+		t.Errorf("draft = %+v", d)
+	}
+	if events[0].Arrived != 0 {
+		t.Errorf("a draft carries arrival %d; it must carry none", events[0].Arrived)
+	}
+	if got := drain(other); len(got) != 0 {
+		t.Errorf("another room heard the draft: %+v", got)
+	}
+
+	got, err := s.Messages(ctx, r.ID, hlc.Stamp{}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range got {
+		if m.Text == "I was just" {
+			t.Fatal("the draft was written to the log")
+		}
+	}
+}

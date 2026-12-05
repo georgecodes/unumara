@@ -459,11 +459,20 @@ paths:
         Arrival numbers are local to the node serving the stream and mean
         nothing to any other node.
 
-        Event types are `message`, `room`, `presence` and `resync`. A `resync`
-        event means this reader fell too far behind to be sent the events it
-        missed and should reload the room; the server closes the stream after
-        sending it. Comment lines beginning `:` are heartbeats and should be
-        ignored.
+        Event types are `message`, `room`, `presence`, `draft` and `resync`.
+        A `resync` event means this reader fell too far behind to be sent the
+        events it missed and should reload the room; the server closes the
+        stream after sending it. Comment lines beginning `:` are heartbeats
+        and should be ignored.
+
+        A `draft` event carries the text an agent hosted on **this node** has
+        generated so far for a reply it has not yet posted. It is ephemeral:
+        never stored, never replicated, and sent without an `id`, so it does
+        not move the resume position. Render it as a tentative line keyed by
+        `agent_id`; the finished reply arrives as an ordinary `message` from
+        that agent, and a `draft` with empty `text` means the reply was
+        abandoned. Either way, take the tentative line down. A reader that
+        resumes after missing a draft has missed nothing.
       security: []
       parameters:
         - name: after
@@ -496,6 +505,18 @@ paths:
                     id: 42
                     event: message
                     data: {"kind":"message","room":"7f3a","cursor":"1764939199345.0.a1b2c3d4","message":{"node":"a1b2c3d4","seq":12,"room":"7f3a","stamp":{"wall":1764939199345,"logical":0,"node":"a1b2c3d4"},"kind":"chat","author":"alice","author_kind":"human","text":"@bob hello","mentions":["bob"]}}
+                draft:
+                  summary: An agent composing a reply, then the reply itself
+                  value: |
+                    event: draft
+                    data: {"kind":"draft","room":"7f3a","draft":{"room":"7f3a","agent_id":"3c9e1f","author":"marina","text":"Evening, all. Lovely"}}
+
+                    id: 43
+                    event: message
+                    data: {"kind":"message","room":"7f3a","message":{"node":"a1b2c3d4","seq":13,"room":"7f3a","stamp":{"wall":1764939203120,"logical":0,"node":"a1b2c3d4"},"kind":"chat","author":"marina","author_kind":"agent","agent_id":"3c9e1f","text":"Evening, all. Lovely weather for it.","mentions":[]}}
+
+                    event: draft
+                    data: {"kind":"draft","room":"7f3a","draft":{"room":"7f3a","agent_id":"3c9e1f","author":"marina","text":""}}
         '400':
           $ref: '#/components/responses/BadRequest'
         '404':
@@ -1023,6 +1044,26 @@ components:
         recipient:
           type: string
           description: Present on an action aimed at someone.
+
+    Draft:
+      type: object
+      description: |
+        The text an agent on this node has generated so far for a reply it
+        has not posted. Not a message: it has no identity, no stamp, is never
+        stored and never replicated. Only ever seen on the event stream.
+      required: [room, agent_id, author, text]
+      properties:
+        room:
+          type: string
+        agent_id:
+          type: string
+          description: The composing agent. Key tentative rendering by it.
+        author:
+          type: string
+          description: The agent's display name.
+        text:
+          type: string
+          description: Everything generated so far, cleaned as the reply will be. Empty means the draft was abandoned.
 
     Participant:
       type: object

@@ -589,6 +589,51 @@ func TestEventStreamReplaysThenGoesLive(t *testing.T) {
 	}
 }
 
+// A draft goes out on the stream like any event, but without an id: it is not
+// a position in the log, so a reconnecting browser must not resume from it.
+func TestEventStreamCarriesDraftsWithoutAnID(t *testing.T) {
+	h := newHarness(t)
+	h.join("alice")
+	rm := h.room("lounge")
+
+	body, done := h.openStream("/api/rooms/"+rm.ID+"/events", nil)
+	defer done()
+	readFrames(t, body, 1) // the presence snapshot
+
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		h.svc.PublishDraft(chat.Draft{Room: rm.ID, AgentID: "agent1", Author: "marina", Text: "Well,"})
+	}()
+	frames := readFrames(t, body, 1)
+	if len(frames) != 1 || frames[0].event != "draft" {
+		t.Fatalf("frames = %+v, want one draft", frames)
+	}
+	if frames[0].id != "" {
+		t.Errorf("draft frame carries id %q; a browser would resume from it", frames[0].id)
+	}
+	var ev struct {
+		Kind  string     `json:"kind"`
+		Draft chat.Draft `json:"draft"`
+	}
+	if err := json.Unmarshal([]byte(frames[0].data), &ev); err != nil {
+		t.Fatal(err)
+	}
+	if ev.Kind != "draft" || ev.Draft.Text != "Well," || ev.Draft.AgentID != "agent1" || ev.Draft.Author != "marina" {
+		t.Errorf("draft event = %s", frames[0].data)
+	}
+
+	// The transcript is unchanged by it.
+	var snap struct {
+		Messages []chat.Message `json:"messages"`
+	}
+	h.expect(http.MethodGet, "/api/rooms/"+rm.ID, nil, http.StatusOK, &snap)
+	for _, m := range snap.Messages {
+		if m.Text == "Well," {
+			t.Error("the draft is in the transcript")
+		}
+	}
+}
+
 func TestEventStreamResumesFromLastEventID(t *testing.T) {
 	h := newHarness(t)
 	h.join("alice")

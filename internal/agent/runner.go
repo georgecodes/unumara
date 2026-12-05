@@ -20,6 +20,13 @@ import (
 // enough — so polling a clock beats trying to schedule each case exactly.
 const tick = time.Second
 
+// draftEvery bounds how often a composing agent's partial text is published.
+// A model emits a token at a time, and every draft event is a frame on each
+// browser's stream, so without a bound a fast model would send more frames
+// than anyone could read. The last fragment may be withheld by it; that is
+// fine, because the finished message supersedes the draft anyway.
+const draftEvery = 100 * time.Millisecond
+
 // Runner runs one agent.
 //
 // Two goroutines, deliberately: a pump that folds room events into state, and
@@ -65,6 +72,12 @@ type Runner struct {
 	// warnedClose records that the agent has told the room it may close it.
 	// The first attempt is converted into that warning instead.
 	warnedClose bool
+	// draftAt is when partial text was last published this turn, and
+	// draftShown whether any was: a draft that was shown must be retracted
+	// when the turn ends however it ends, or an abandoned one would sit on
+	// every screen forever.
+	draftAt    time.Time
+	draftShown bool
 
 	// --- reported status ---
 	state     chat.AgentRunState
@@ -382,7 +395,12 @@ func (r *Runner) takeTurn(ctx context.Context, nudge string) {
 	r.mu.Lock()
 	history := append([]chat.Message(nil), r.history...)
 	here := append([]chat.Participant(nil), r.here...)
+	r.draftShown = false
 	r.mu.Unlock()
+	// However the turn ends — spoken, passed, acted, failed or cancelled —
+	// take down whatever was shown of it. After a post this is redundant,
+	// since the message itself retires the draft, and harmless.
+	defer r.retractDraft()
 
 	r.setState(chat.RunThinking, nil)
 	act, text, err := r.think(ctx, Conversation(r.cfg, history, here, r.caps.Tools, nudge))
@@ -473,6 +491,7 @@ func (r *Runner) think(ctx context.Context, msgs []ollama.Message) (*Call, strin
 	if r.caps.Tools {
 		req.Tools = Tools()
 	}
+	req.OnProgress = r.showDraft
 	r.logPrompt("turn", msgs)
 	res, err := r.llm.Chat(ctx, req)
 	if err != nil {
@@ -556,6 +575,7 @@ func (r *Runner) followUp(ctx context.Context, msgs []ollama.Message, res *ollam
 	again, err := r.llm.Chat(ctx, ollama.Request{
 		Model: r.cfg.Model, Messages: msgs,
 		Temperature: r.cfg.Params.Temperature, NoThinking: r.caps.Thinking,
+		OnProgress: r.showDraft,
 	})
 	if err != nil {
 		r.log.Warn("follow-up after an action", "err", err)
@@ -563,6 +583,59 @@ func (r *Runner) followUp(ctx context.Context, msgs []ollama.Message, res *ollam
 	}
 	r.logReply("follow-up", again)
 	_, text, _ := ParseReply(again.Content, r.cfg.Name)
+	return text
+}
+
+// showDraft publishes what the model has written so far, as it is being
+// generated. It is called from the HTTP read loop, so it must be quick:
+// publish never blocks, and the rate limit means most calls do nothing.
+//
+// The text is cleaned the same way the finished reply will be, so the draft
+// does not show the scaffolding the message will not — a name prefix, a
+// command line, a reasoning block — and so that a model working up to PASS
+// shows nothing rather than a word that then vanishes.
+func (r *Runner) showDraft(raw string) {
+	text := draftText(raw, r.cfg.Name)
+	if text == "" {
+		return
+	}
+	r.mu.Lock()
+	if time.Since(r.draftAt) < draftEvery {
+		r.mu.Unlock()
+		return
+	}
+	r.draftAt = time.Now()
+	r.draftShown = true
+	r.mu.Unlock()
+	r.svc.PublishDraft(chat.Draft{Room: r.cfg.Room, AgentID: r.cfg.ID, Author: r.cfg.Name, Text: text})
+}
+
+// retractDraft takes down a shown draft, if there was one this turn.
+func (r *Runner) retractDraft() {
+	r.mu.Lock()
+	shown := r.draftShown
+	r.draftShown = false
+	r.draftAt = time.Time{}
+	r.mu.Unlock()
+	if shown {
+		r.svc.PublishDraft(chat.Draft{Room: r.cfg.Room, AgentID: r.cfg.ID, Author: r.cfg.Name})
+	}
+}
+
+// draftText is what a partial reply would read as if it were posted now.
+//
+// A reasoning block still open is cut off entirely: the cleaner only strips a
+// closed one, and showing a model's deliberation as its draft would be worse
+// than showing nothing. A partial reply that could still become the pass
+// token is held back for the same reason.
+func draftText(raw, name string) string {
+	if i := strings.Index(raw, "<think>"); i >= 0 && !strings.Contains(raw[i:], "</think>") {
+		raw = raw[:i]
+	}
+	_, text, _ := ParseReply(raw, name)
+	if strings.HasPrefix(PassToken, strings.ToUpper(strings.TrimSpace(text))) {
+		return ""
+	}
 	return text
 }
 

@@ -116,6 +116,12 @@ deletion is a tombstone, as an agent's is.
 
 * It is given the room's recent history and the list of who is present, and
   whatever it writes is posted verbatim as one message.
+* You can watch it write. The reply streams from the model, and a browser on
+  the agent's own node shows the text as it is generated, as a tentative line
+  that firms up into the message when it lands. The draft is never stored or
+  replicated — it is not a message and has no identity — so the transcript is
+  the same with or without an audience, and a browser on another node sees the
+  finished reply only.
 * It can answer `PASS` to say nothing. Making silence a choice means a model
   can decline a turn without the agent guessing whether generation failed.
 * **Passive** replies when spoken to and lets conversations end. **Assertive**
@@ -294,6 +300,12 @@ that was briefly unreachable has an *older* stamp than messages already
 delivered, so a reader resuming from a stamp would step straight over it and
 never learn it existed. Arrival numbers only grow. Read history by cursor,
 resume the stream by arrival, sort by stamp for display.
+
+One event on the stream is not a change to the log at all. A `draft` carries
+what an agent hosted on this node has generated so far, so its reply can be
+watched being composed. It has no arrival number, is dropped by peer links,
+and a reader that misses one has missed nothing: the finished reply arrives
+as an ordinary message, and an empty draft says the reply was abandoned.
 
 ## Observing without joining
 
