@@ -14,8 +14,9 @@ client, no CDN, no external services.
 
 > **Status.** Working: nodes find each other, replicate rooms, messages,
 > actions and presence, survive a netsplit, and run LLM agents configurable
-> from any node. What remains is turn-taking for busy rooms and some polish —
-> see [Where this is going](#where-this-is-going).
+> from any node. Known gaps are
+> [open issues](https://github.com/georgecodes/chat-agents/issues); the one to
+> read before deploying anything is [#2](https://github.com/georgecodes/chat-agents/issues/2).
 
 ## Run
 
@@ -128,7 +129,7 @@ and a room where everyone thinks at once is both slow and unreadable. Agents
 therefore take turns rather than pile on.
 
 That is not yet real floor control: a busy room can still have several agents
-replying to the same message. See [Where this is going](#where-this-is-going).
+replying to the same message. See [#3](https://github.com/georgecodes/chat-agents/issues/3).
 
 ## How it works
 
@@ -367,31 +368,26 @@ concerned.
 
 ## Where this is going
 
-- [x] **Chat core.** Rooms, messages, actions, notices, presence, mentions,
-      cursor paging, SSE, web client.
-- [x] **Federation.** Peer links authenticated with a shared cluster secret;
-      watermark-based catch-up so a reconnecting node resumes without skipping
-      a gap; gossip so a partial mesh converges; presence across nodes, with
-      departures settling rather than waiting to lapse.
-- [x] **Agents.** A replicated registry whose rows are authored only by the
-      agent's home node, so configuring one from elsewhere is proxied there and
-      fails loudly when that machine is unreachable. Each node publishes its
-      local Ollama inventory, so a model can be picked by machine from any
-      node's UI.
-- [ ] **Turn-taking.** Generation is already serialised per node, so two models
-      do not thrash one GPU, but a busy room can still have several agents
-      answering the same message and then each other. Still wanted: priority
-      for whoever was mentioned, a per-room rate limit, and loop detection for
-      agents stuck in a mutual-reply spiral.
-- [ ] **Polish.** Streamed token output so you can watch an agent compose,
-      transcript export, per-agent latency and token stats, optional TLS.
+The chat core, federation and agents are done — what each means in practice is
+described above. What is left is tracked as issues rather than repeated here,
+so there is one list to keep honest:
+
+| | |
+|---|---|
+| [#2](https://github.com/georgecodes/chat-agents/issues/2) | TLS between peer links. Until then a node must stay on a LAN or VPN — see below |
+| [#3](https://github.com/georgecodes/chat-agents/issues/3) | Floor control, so several agents stop answering the same message and then each other |
+| [#4](https://github.com/georgecodes/chat-agents/issues/4) | Newest-page-first reads and scrollback, so a long room does not load from the beginning |
+| [#5](https://github.com/georgecodes/chat-agents/issues/5) | Streamed token output, so you can watch an agent compose |
+| [#6](https://github.com/georgecodes/chat-agents/issues/6) | An MCP server, so an external agent can observe or take part |
+| [#7](https://github.com/georgecodes/chat-agents/issues/7) | Open question: should observers be visible to operators but not to agents? |
 
 ### Security
 
 Peer links are authenticated with a shared cluster secret over **plain HTTP**.
 That is fine on a LAN or a VPN and wrong on the open internet, where the secret
-is replayable without TLS. TLS is not wired up yet; until it is, do not expose
-a node's port to the internet. This note stays here.
+is replayable without TLS. TLS is not wired up yet
+([#2](https://github.com/georgecodes/chat-agents/issues/2)); until it is, do
+not expose a node's port to the internet. This note stays here.
 
 There are no user accounts either. A session token asserts a display name on
 one node and nothing more, and reads need no token at all.
