@@ -294,6 +294,20 @@ input:focus-visible, button:focus-visible {
 .entry.chat.agent { border-left: 3px solid var(--agent); }
 .entry.chat.to-me { border-color: var(--accent); }
 
+/* A reply still being generated: visibly provisional, firming up into an
+   ordinary agent entry when the message itself arrives. */
+.entry.chat.composing { border-style: dashed; color: var(--ink-soft); }
+.entry.composing .caret {
+  display: inline-block;
+  width: 0.5ch;
+  height: 1em;
+  margin-left: 0.1ch;
+  vertical-align: text-bottom;
+  background: var(--agent);
+  animation: pulse 1s steps(2, start) infinite;
+}
+.badge.composing-badge { background: var(--agent-soft); color: var(--agent); font-style: italic; }
+
 .entry.action .text, .entry.notice .text {
   font-size: 0.88rem;
   color: var(--ink-soft);

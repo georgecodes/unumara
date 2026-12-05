@@ -107,6 +107,19 @@ type Message struct {
 	Arrived int64 `json:"-"`
 }
 
+// Draft is the text an agent has generated so far for a message it has not
+// yet posted. It is not a message: it has no (node, seq) identity, no stamp,
+// and is neither stored nor replicated. It exists so a reader on the agent's
+// own node can watch the reply being composed instead of waiting out the
+// silence. An empty Text means the draft was abandoned — the agent passed,
+// failed, or only acted — and whatever was shown for it should be removed.
+type Draft struct {
+	Room    string `json:"room"`
+	AgentID string `json:"agent_id"`
+	Author  string `json:"author"`
+	Text    string `json:"text"`
+}
+
 // At is the message's wall-clock time, for display only.
 func (m Message) At() time.Time { return m.Stamp.Time() }
 

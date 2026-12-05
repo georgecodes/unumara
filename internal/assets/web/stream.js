@@ -31,6 +31,10 @@ export function openStream(roomId, cursor, handlers) {
   on('message', (ev, arrived) => handlers.onMessage?.(ev.message, arrived));
   on('presence', (ev) => handlers.onPresence?.(ev.participants || []));
   on('room', (ev) => handlers.onRoom?.(ev.room_info));
+  // A draft is what an agent on this node has written so far. It carries no
+  // id on purpose: it is not a position in the log, and a reconnect must not
+  // try to resume from one.
+  on('draft', (ev) => handlers.onDraft?.(ev.draft));
   on('resync', () => {
     // The server closes the stream straight after this, so stop listening and
     // let the caller start again.

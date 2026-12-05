@@ -178,14 +178,28 @@ type Request struct {
 	Temperature float64
 	// NoThinking switches off a model's reasoning mode when it has one.
 	NoThinking bool
+	// OnProgress, when set, makes the completion stream and is called with
+	// the text generated so far each time more arrives. It is called from the
+	// goroutine running Chat and must not block for long: the socket is not
+	// being read while it runs. The final Result is the same either way, so a
+	// caller that only wants the answer leaves it nil.
+	OnProgress func(content string)
 }
 
-// Chat runs one non-streaming completion.
+// Chat runs one completion and returns the whole reply.
+//
+// With OnProgress set the request streams, and Ollama answers with one JSON
+// object per line, each carrying a fragment of the message, until one marked
+// done. Without it the request asks for a single object. Both are read by the
+// same loop: a decoder over the body yields one object or many, and the
+// fragments are folded into one Result, so the two shapes are one code path
+// and a server that ignores the stream flag — older Ollamas do, when tools
+// are supplied — is handled without noticing.
 func (c *Client) Chat(ctx context.Context, req Request) (*Result, error) {
 	body := map[string]any{
 		"model":    req.Model,
 		"messages": req.Messages,
-		"stream":   false,
+		"stream":   req.OnProgress != nil,
 		"options":  map[string]any{"temperature": req.Temperature},
 	}
 	if len(req.Tools) > 0 {
@@ -209,25 +223,50 @@ func (c *Client) Chat(ctx context.Context, req Request) (*Result, error) {
 		return nil, fmt.Errorf("ollama at %s: %w", c.base, err)
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
-	if err != nil {
-		return nil, err
-	}
 	if resp.StatusCode != http.StatusOK {
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		return nil, fmt.Errorf("ollama: %s: %s", resp.Status, strings.TrimSpace(string(data)))
 	}
-	var out struct {
+
+	// One chunk of a reply. A non-streaming answer is a single chunk with
+	// the whole message in it.
+	type chunk struct {
 		Message struct {
 			Content   string     `json:"content"`
 			ToolCalls []ToolCall `json:"tool_calls"`
 		} `json:"message"`
+		Done  bool   `json:"done"`
 		Error string `json:"error"`
 	}
-	if err := json.Unmarshal(data, &out); err != nil {
-		return nil, err
+	dec := json.NewDecoder(io.LimitReader(resp.Body, 32<<20))
+	var out Result
+	var content strings.Builder
+	for n := 0; ; n++ {
+		var ch chunk
+		if err := dec.Decode(&ch); err != nil {
+			if err == io.EOF && n > 0 {
+				// The stream ended without a done marker. Take what came:
+				// cutting a reply short at the boundary Ollama chose is
+				// better than throwing away a whole generation.
+				break
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, fmt.Errorf("ollama: reading reply: %w", err)
+		}
+		if ch.Error != "" {
+			return nil, fmt.Errorf("ollama: %s", ch.Error)
+		}
+		content.WriteString(ch.Message.Content)
+		out.ToolCalls = append(out.ToolCalls, ch.Message.ToolCalls...)
+		if req.OnProgress != nil && ch.Message.Content != "" {
+			req.OnProgress(content.String())
+		}
+		if ch.Done {
+			break
+		}
 	}
-	if out.Error != "" {
-		return nil, fmt.Errorf("ollama: %s", out.Error)
-	}
-	return &Result{Content: out.Message.Content, ToolCalls: out.Message.ToolCalls}, nil
+	out.Content = content.String()
+	return &out, nil
 }
