@@ -3,6 +3,7 @@
 
 const TOKEN_KEY = 'chatagents.token';
 const NAME_KEY = 'chatagents.name';
+const OBSERVE_KEY = 'chatagents.observing';
 
 export class ApiError extends Error {
   constructor(message, status) {
@@ -33,6 +34,16 @@ export const session = {
   // only takes one click.
   forget() {
     localStorage.removeItem(TOKEN_KEY);
+  },
+
+  // Observing is remembered, so a reload does not silently put a lurker back
+  // in the room under their old name.
+  get observing() {
+    return localStorage.getItem(OBSERVE_KEY) === '1';
+  },
+  setObserving(on) {
+    if (on) localStorage.setItem(OBSERVE_KEY, '1');
+    else localStorage.removeItem(OBSERVE_KEY);
   },
 };
 

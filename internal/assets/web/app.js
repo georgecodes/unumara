@@ -26,6 +26,10 @@ createApp({
   setup() {
     const name = ref(session.name);
     const joined = ref(false);
+    // Observing is a third state, not a flavour of being joined: there is no
+    // session, no name and no presence, so the agents are not told anybody is
+    // there. Everything an observer needs to read is unauthenticated.
+    const observing = ref(session.observing);
     const busy = ref(false);
     const error = ref('');
     const notice = ref('');
@@ -107,7 +111,11 @@ createApp({
       return link.connected ? 'linked' : 'offline';
     };
 
-    const canPost = computed(() => joined.value && room.value && room.value.state === 'open');
+    // Anything that writes needs a session. Observing has none, so the whole
+    // write surface is off rather than failing with a 401 when touched.
+    const canWrite = computed(() => joined.value && !observing.value);
+    const canPost = computed(() => canWrite.value && room.value && room.value.state === 'open');
+    const inRoom = computed(() => joined.value || observing.value);
     // Two rooms can share a name — a room renamed on one node and recreated
     // on another, say — so where that happens each is labelled with the node
     // that made it rather than showing two identical entries.
@@ -161,6 +169,8 @@ createApp({
       error.value = '';
       try {
         const res = await api.openSession(name.value);
+        session.setObserving(false);
+        observing.value = false;
         session.save(res.name, res.token);
         name.value = res.name;
         node.value = res.node;
@@ -177,12 +187,52 @@ createApp({
       }
     }
 
+    // observe enters a room without joining it: no session is claimed, so
+    // nothing is recorded and nothing is announced.
+    async function observe() {
+      if (busy.value) return;
+      busy.value = true;
+      error.value = '';
+      try {
+        session.forget();
+        session.setObserving(true);
+        observing.value = true;
+        joined.value = false;
+        await loadCluster();
+        clusterTimer = setInterval(loadCluster, CLUSTER_MS);
+        await openRoom(rooms.value[0] ? rooms.value[0].id : '');
+      } catch (err) {
+        handle(err);
+      } finally {
+        busy.value = false;
+      }
+    }
+
+    // stopObserving returns to the join screen so a name can be claimed.
+    function stopObserving() {
+      if (clusterTimer) clearInterval(clusterTimer);
+      clusterTimer = null;
+      teardown();
+      session.setObserving(false);
+      observing.value = false;
+      room.value = null;
+      roomID.value = '';
+      log.clear();
+      messages.value = log.items;
+      error.value = '';
+      showAgents.value = false;
+    }
+
     async function leave() {
       if (clusterTimer) clearInterval(clusterTimer);
       clusterTimer = null;
       if (agentTimer) clearInterval(agentTimer);
       agentTimer = null;
       showAgents.value = false;
+      if (observing.value) {
+        stopObserving();
+        return;
+      }
       teardown();
       try {
         await api.closeSession();
@@ -207,7 +257,8 @@ createApp({
     }
 
     async function keepPresence() {
-      if (!roomID.value) return;
+      // An observer has no presence to keep, which is the entire point.
+      if (!roomID.value || !canWrite.value) return;
       try {
         await api.join(roomID.value);
       } catch (err) {
@@ -247,14 +298,16 @@ createApp({
       error.value = '';
 
       try {
-        // join returns the same shape as a plain read, so entering a room and
-        // rendering it are one request.
-        const snap = await api.join(id);
-        applySnapshot(snap);
+        // Joining returns the same shape as a plain read, so entering a room
+        // and rendering it are one request. Observing takes the read, which
+        // registers nothing.
+        applySnapshot(observing.value ? await api.room(id) : await api.join(id));
         connect();
-        presenceTimer = setInterval(keepPresence, PRESENCE_MS);
+        if (canWrite.value) {
+          presenceTimer = setInterval(keepPresence, PRESENCE_MS);
+        }
         scrollToBottom();
-        focusDraft();
+        if (canWrite.value) focusDraft();
       } catch (err) {
         handle(err);
       }
@@ -317,7 +370,9 @@ createApp({
         applySnapshot(await api.room(id));
         messages.value = log.items;
         connect();
-        presenceTimer = setInterval(keepPresence, PRESENCE_MS);
+        if (canWrite.value) {
+          presenceTimer = setInterval(keepPresence, PRESENCE_MS);
+        }
       } catch (err) {
         handle(err);
       }
@@ -325,7 +380,7 @@ createApp({
 
     async function createRoom() {
       const roomName = newRoomName.value.trim();
-      if (!roomName || busy.value) return;
+      if (!roomName || busy.value || !canWrite.value) return;
       busy.value = true;
       try {
         const created = await api.createRoom(roomName, newRoomTopic.value.trim());
@@ -343,7 +398,7 @@ createApp({
 
     async function setState(state) {
       showRoomMenu.value = false;
-      if (!room.value) return;
+      if (!room.value || !canWrite.value) return;
       try {
         room.value = await api.patchRoom(roomID.value, { state });
       } catch (err) {
@@ -497,6 +552,7 @@ createApp({
     }
 
     function newAgent() {
+      if (!canWrite.value) return;
       agentError.value = '';
       // Default to this node, which is the one whose models we can be sure of.
       const self = nodes.value.find((n) => n.self);
@@ -504,6 +560,7 @@ createApp({
     }
 
     function editAgent(status) {
+      if (!canWrite.value) return;
       agentError.value = '';
       agentForm.value = formFor(status.agent);
     }
@@ -515,7 +572,7 @@ createApp({
 
     async function saveAgent() {
       const form = agentForm.value;
-      if (!form || busy.value) return;
+      if (!form || busy.value || !canWrite.value) return;
       const creating = !form.id;
       busy.value = true;
       agentError.value = '';
@@ -534,6 +591,7 @@ createApp({
     }
 
     async function setAgentEnabled(status, enabled) {
+      if (!canWrite.value) return;
       try {
         await api.patchAgent(status.agent.id, { enabled });
         await loadAgents();
@@ -544,6 +602,7 @@ createApp({
     }
 
     async function removeAgent(status) {
+      if (!canWrite.value) return;
       if (!window.confirm(`Delete the agent "${status.agent.name}"? Its messages stay in the room.`)) return;
       try {
         await api.deleteAgent(status.agent.id);
@@ -583,14 +642,17 @@ createApp({
       }
     });
 
-    // Rejoin automatically when a token is already in hand.
+    // Pick up where we left off: a token in hand means rejoin, and a
+    // remembered choice to observe means observe.
     if (session.token && session.name) join();
+    else if (session.observing) observe();
 
     return {
-      name, joined, busy, error, notice, node, nodes, links, rooms, roomList, roomID, room,
+      name, joined, observing, inRoom, canWrite, busy, error, notice,
+      node, nodes, links, rooms, roomList, roomID, room,
       participants, status, messages, draft, logEl, draftEl, suggestions, suggestIndex,
       showNewRoom, newRoomName, newRoomTopic, showRoomMenu, canPost,
-      join, leave, openRoom, createRoom, setState, send, reload,
+      join, observe, stopObserving, leave, openRoom, createRoom, setState, send, reload,
       updateSuggestions, pickSuggestion, onDraftKey, insertMention,
       isMe, mentionsMe, isAgent, nodeName, nodeState, nodeLink,
       segments, formatTime, stampToCursor, loadCluster,

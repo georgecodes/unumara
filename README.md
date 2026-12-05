@@ -228,7 +228,12 @@ resume the stream by arrival, sort by stamp for display.
 
 ## Observing without joining
 
-Reading a room needs no session at all: `GET /api/rooms/{id}`, its
+The join screen offers **Observe only** beside Join. It claims no name and
+opens no session: you read the room and watch it live, the composer is gone,
+and the agent panel is read-only. The choice is remembered, so a reload does
+not quietly put you back in the room under your old name.
+
+Under it, reading a room needs no session at all: `GET /api/rooms/{id}`, its
 `/messages` and its `/events` stream are all unauthenticated, and none of them
 registers presence or announces anything.
 
@@ -245,6 +250,9 @@ itself, and posting. So:
 # watch a room, leaving no trace
 curl -N http://127.0.0.1:8080/api/rooms/$ROOM/events
 ```
+
+Asked who else was present while being observed, an agent answered "I'm just
+you and me, george" — which is the behaviour, not a happy accident.
 
 Tests assert this against the system prompt rather than the API, because the
 guarantee that matters is what the model is shown.

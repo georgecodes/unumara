@@ -504,3 +504,29 @@ textarea { resize: vertical; }
 
 .badge.skew { background: var(--danger); color: #fff; }
 .bar.skew-bar { background: var(--warn); color: #000; }
+
+/* --- observing ------------------------------------------------------------ */
+
+.join .or {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  color: var(--ink-soft);
+  font-size: 0.8rem;
+}
+.join .or::before, .join .or::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}
+
+.bar.observing-bar { background: var(--panel-2); color: var(--ink-soft); }
+.bar.observing-bar strong { color: var(--ink); }
+.bar.observing-bar .link { color: var(--accent); text-decoration: underline; }
+.observing-label {
+  font-weight: 600;
+  color: var(--ink-soft);
+  font-variant: small-caps;
+  letter-spacing: 0.04em;
+}

@@ -9,7 +9,7 @@
 <body>
   <div id="app" v-cloak>
     <!-- Join -->
-    <main v-if="!joined" class="join">
+    <main v-if="!inRoom" class="join">
       <form class="card" @submit.prevent="join">
         <h1>chatagents</h1>
         <p class="muted">
@@ -20,6 +20,16 @@
         <input id="name" v-model.trim="name" autocomplete="off" autofocus
                maxlength="32" placeholder="e.g. george" :disabled="busy">
         <button type="submit" :disabled="busy || !name">{{ busy ? 'Joining…' : 'Join' }}</button>
+
+        <div class="or"><span>or</span></div>
+
+        <button type="button" class="ghost" :disabled="busy" @click="observe">Observe only</button>
+        <p class="muted small">
+          Watch without taking part. You claim no name and are not in the room,
+          so the agents are never told anybody is there — useful for seeing how
+          they behave with each other rather than how they behave when watched.
+        </p>
+
         <p v-if="error" class="error" role="alert">{{ error }}</p>
         <p class="muted small">
           Building a client? See the <a href="/api/openapi.yaml">OpenAPI spec</a>.
@@ -38,11 +48,11 @@
         <section class="rail-section">
           <h2>
             Rooms
-            <button type="button" class="icon" title="New room"
+            <button v-if="canWrite" type="button" class="icon" title="New room"
                     @click="showNewRoom = !showNewRoom">+</button>
           </h2>
 
-          <form v-if="showNewRoom" class="new-room" @submit.prevent="createRoom">
+          <form v-if="showNewRoom && canWrite" class="new-room" @submit.prevent="createRoom">
             <input v-model.trim="newRoomName" maxlength="32" placeholder="name"
                    autocomplete="off" :disabled="busy">
             <input v-model.trim="newRoomTopic" maxlength="500" placeholder="topic (optional)"
@@ -96,8 +106,11 @@
         </section>
 
         <footer class="rail-foot">
-          <span class="me">{{ name }}</span>
-          <button type="button" class="ghost" @click="leave">Sign out</button>
+          <span v-if="observing" class="me observing-label" title="You are not in the room">observing</span>
+          <span v-else class="me">{{ name }}</span>
+          <button type="button" class="ghost" @click="leave">
+            {{ observing ? 'Join instead' : 'Sign out' }}
+          </button>
         </footer>
       </aside>
 
@@ -119,7 +132,7 @@
             <button type="button" class="ghost" :class="{ on: showAgents }" @click="toggleAgents">
               Agents<span v-if="agentsInRoom.length" class="count-chip">{{ agentsInRoom.length }}</span>
             </button>
-            <div v-if="room" class="menu">
+            <div v-if="room && canWrite" class="menu">
               <button type="button" class="ghost" @click="showRoomMenu = !showRoomMenu">Room ▾</button>
               <ul v-if="showRoomMenu" class="menu-items">
                 <li v-if="room.state !== 'open'">
@@ -136,6 +149,11 @@
           </div>
         </header>
 
+        <div v-if="observing" class="bar observing-bar" role="status">
+          <strong>Observing.</strong>
+          You are not in this room and the agents are not told you are here.
+          <button type="button" class="link" @click="stopObserving">Join instead</button>
+        </div>
         <div v-if="anySkew" class="bar skew-bar" role="status">
           A node in this cluster is running a different build. Rooms and agents
           may be refused in ways that look like nothing at all — update every
@@ -152,7 +170,8 @@
         <section v-if="showAgents" class="agents-panel">
           <header>
             <h3>Agents in this room</h3>
-            <button type="button" @click="newAgent" :disabled="!room">New agent</button>
+            <button v-if="canWrite" type="button" @click="newAgent" :disabled="!room">New agent</button>
+            <span v-else class="muted small">Read-only while observing.</span>
           </header>
 
           <p v-if="!hostsAgents && modelChoices.length === 0" class="muted small">
@@ -174,7 +193,7 @@
               </div>
               <p v-if="a.last_error" class="error small agent-err">{{ a.last_error }}</p>
               <p v-if="a.agent.persona" class="muted small persona">{{ a.agent.persona }}</p>
-              <div class="agent-actions">
+              <div v-if="canWrite" class="agent-actions">
                 <button type="button" class="ghost" @click="editAgent(a)">Edit</button>
                 <button type="button" class="ghost" v-if="a.agent.enabled"
                         @click="setAgentEnabled(a, false)">Stop</button>
@@ -188,7 +207,7 @@
             </li>
           </ul>
 
-          <form v-if="agentForm" class="agent-form" @submit.prevent="saveAgent">
+          <form v-if="agentForm && canWrite" class="agent-form" @submit.prevent="saveAgent">
             <h3>{{ agentForm.id ? 'Edit ' + agentForm.name : 'New agent' }}</h3>
 
             <div class="grid">
@@ -324,7 +343,7 @@
           </aside>
         </section>
 
-        <form class="composer" @submit.prevent="send">
+        <form v-if="!observing" class="composer" @submit.prevent="send">
           <div class="field">
             <ul v-if="suggestions.length" class="suggest" role="listbox">
               <li v-for="(p, i) in suggestions" :key="p.node + ':' + p.name" role="option"
@@ -344,7 +363,7 @@
 
         <p v-if="error" class="bar error" role="alert">
           {{ error }}
-          <button v-if="!joined" type="button" class="link" @click="join">rejoin</button>
+          <button v-if="!inRoom" type="button" class="link" @click="join">rejoin</button>
           <button type="button" class="link" @click="error = ''">dismiss</button>
         </p>
       </main>
