@@ -83,7 +83,16 @@ paths:
         A name is held only while its session stays in contact. Any request
         with the token refreshes it; left alone for ten minutes it lapses and
         the name becomes available again.
-      security: []
+
+        A client that still holds the token for the name it asks for is the
+        holder coming back — a reloaded or reopened browser tab — and gets its
+        live session handed back with the same token rather than a conflict.
+        Send the token as a bearer credential; a token for a different name,
+        or one that has lapsed, is ignored and the claim is judged on the name
+        alone.
+      security:
+        - {}
+        - bearer: []
       requestBody:
         required: true
         content:
@@ -119,7 +128,9 @@ paths:
         '400':
           $ref: '#/components/responses/BadRequest'
         '409':
-          description: The name is in use by an active session on this node.
+          description: |
+            The name is in use by an active session on this node, and the
+            request did not carry that session's token.
           content:
             application/json:
               schema:

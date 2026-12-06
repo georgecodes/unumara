@@ -523,7 +523,7 @@ In short — all JSON, errors are `{"error": "..."}`:
 
 | | |
 |---|---|
-| `POST /api/session` | Claim a name on this node, get a bearer token |
+| `POST /api/session` | Claim a name on this node, get a bearer token; with that token, resume the same session |
 | `DELETE /api/session` | Release it immediately |
 | `GET /api/cluster` | This node, and the nodes and models it knows of |
 | `GET`/`POST /api/rooms` | List and create rooms |

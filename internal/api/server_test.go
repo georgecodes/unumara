@@ -142,6 +142,56 @@ func TestSessionLifecycle(t *testing.T) {
 	h.expect(http.MethodPost, "/api/session", map[string]string{"name": "alice"}, http.StatusOK, nil)
 }
 
+// A reload asks for the same name again while the old session is still live.
+// That is the holder coming back, and the token in hand proves it.
+func TestSessionResumesForItsHolder(t *testing.T) {
+	h := newHarness(t)
+
+	var first sessionResponse
+	h.expect(http.MethodPost, "/api/session", map[string]string{"name": "alice"}, http.StatusOK, &first)
+	h.token = first.Token
+	h.room("lounge")
+
+	var again sessionResponse
+	h.expect(http.MethodPost, "/api/session", map[string]string{"name": "alice"}, http.StatusOK, &again)
+	if again.Token != first.Token || again.Name != "alice" {
+		t.Errorf("resumed session = %+v, want the live one handed back", again)
+	}
+	// The name is compared the way the claim is: case does not make a stranger.
+	h.expect(http.MethodPost, "/api/session", map[string]string{"name": "ALICE"}, http.StatusOK, &again)
+	if again.Token != first.Token {
+		t.Errorf("token = %q after a differently-cased resume, want %q", again.Token, first.Token)
+	}
+	if len(again.Rooms) == 0 {
+		t.Error("a resumed session should list the rooms like a fresh one")
+	}
+
+	// A token for one name says nothing about another: it neither borrows a
+	// name somebody else holds nor is mistaken for that holder.
+	h.token = ""
+	h.join("bob")
+	bob := h.token
+	h.token = first.Token
+	h.expect(http.MethodPost, "/api/session", map[string]string{"name": "bob"}, http.StatusConflict, nil)
+	h.token = bob
+	h.expect(http.MethodPost, "/api/session", map[string]string{"name": "alice"}, http.StatusConflict, nil)
+
+	// A stale or made-up token is simply absent: the claim is judged on the
+	// name alone, as it would be with no token at all.
+	h.token = "not-a-token"
+	h.expect(http.MethodPost, "/api/session", map[string]string{"name": "alice"}, http.StatusConflict, nil)
+	h.expect(http.MethodPost, "/api/session", map[string]string{"name": "carol"}, http.StatusOK, nil)
+}
+
+func TestSessionResumeKeepsTheOldTokenAlive(t *testing.T) {
+	h := newHarness(t)
+	h.join("alice")
+	rm := h.room("lounge")
+	h.expect(http.MethodPost, "/api/session", map[string]string{"name": "alice"}, http.StatusOK, nil)
+	// Writes with the token in hand still work after the resume.
+	h.expect(http.MethodPost, "/api/rooms/"+rm.ID+"/join", nil, http.StatusOK, nil)
+}
+
 func TestSessionRejectsBadNames(t *testing.T) {
 	h := newHarness(t)
 	for _, name := range []string{"", "   ", "not a name", "system", "SYSTEM", strings.Repeat("x", 33)} {

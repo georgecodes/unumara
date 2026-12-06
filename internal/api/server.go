@@ -169,10 +169,29 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "that name is reserved for the room itself")
 		return
 	}
-	sess, err := s.svc.Store().CreateSession(r.Context(), name, sessionTTL)
-	if err != nil {
-		s.failErr(w, err)
-		return
+	// A client that still holds the token for this name is the holder coming
+	// back, not a stranger: a browser reload or a reopened tab asks for the
+	// same name within seconds, long before the old session lapses. Refusing
+	// that locked a person out of their own name for the whole TTL. The token
+	// is the proof, so the live session is handed back as it stands; a token
+	// for some other name proves nothing about this one and is ignored.
+	var sess store.Session
+	if token := bearer(r); token != "" {
+		held, err := s.svc.Store().TouchSession(r.Context(), token, sessionTTL)
+		if err == nil && strings.EqualFold(held.Name, name) {
+			sess = held
+		} else if err != nil && !errors.Is(err, store.ErrNotFound) {
+			s.failErr(w, err)
+			return
+		}
+	}
+	if sess.Token == "" {
+		var err error
+		sess, err = s.svc.Store().CreateSession(r.Context(), name, sessionTTL)
+		if err != nil {
+			s.failErr(w, err)
+			return
+		}
 	}
 	rooms, err := s.svc.Rooms(r.Context())
 	if err != nil {
