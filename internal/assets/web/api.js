@@ -1,9 +1,9 @@
 // Client for the node API. One module so the Vue app never builds a URL or
 // reads a status code itself.
 
-const TOKEN_KEY = 'chatagents.token';
-const NAME_KEY = 'chatagents.name';
-const OBSERVE_KEY = 'chatagents.observing';
+const TOKEN_KEY = 'unumara.token';
+const NAME_KEY = 'unumara.name';
+const OBSERVE_KEY = 'unumara.observing';
 
 export class ApiError extends Error {
   constructor(message, status) {

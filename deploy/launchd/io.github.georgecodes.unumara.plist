@@ -1,15 +1,15 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  One chatagents node as a launchd agent, started at login and kept running.
+  One unumara node as a launchd agent, started at login and kept running.
 
   Install, as the user who runs Ollama:
-    sudo install -m 0755 chatagents /usr/local/bin/chatagents
-    sudo install -d -o "$USER" -m 0750 /usr/local/etc/chatagents /usr/local/var/chatagents
-    install -m 0600 cluster.key /usr/local/etc/chatagents/cluster.key
-    cp io.github.georgecodes.chatagents.plist ~/Library/LaunchAgents/   # edit it first
-    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.github.georgecodes.chatagents.plist
-    tail -f /usr/local/var/chatagents/chatagents.log
+    sudo install -m 0755 unumara /usr/local/bin/unumara
+    sudo install -d -o "$USER" -m 0750 /usr/local/etc/unumara /usr/local/var/unumara
+    install -m 0600 cluster.key /usr/local/etc/unumara/cluster.key
+    cp io.github.georgecodes.unumara.plist ~/Library/LaunchAgents/   # edit it first
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.github.georgecodes.unumara.plist
+    tail -f /usr/local/var/unumara/unumara.log
 
   This is an agent, not a daemon, on purpose. Ollama on a Mac runs in the
   login session, whether as Ollama.app or `brew services`, so a node that
@@ -18,44 +18,44 @@
   key added, and would then start before anyone logs in.
 
   launchd has no env file, so the settings live in EnvironmentVariables below.
-  Every flag has a variable: `chatagents -h` lists them. The key is passed as
+  Every flag has a variable: `unumara -h` lists them. The key is passed as
   a file, never a variable, and the file is readable only by this user.
-  Edit a value, then `launchctl kickstart -k gui/$(id -u)/io.github.georgecodes.chatagents`.
+  Edit a value, then `launchctl kickstart -k gui/$(id -u)/io.github.georgecodes.unumara`.
 -->
 <plist version="1.0">
 <dict>
 	<key>Label</key>
-	<string>io.github.georgecodes.chatagents</string>
+	<string>io.github.georgecodes.unumara</string>
 
 	<key>ProgramArguments</key>
 	<array>
-		<string>/usr/local/bin/chatagents</string>
+		<string>/usr/local/bin/unumara</string>
 		<string>-cluster-key-file</string>
-		<string>/usr/local/etc/chatagents/cluster.key</string>
+		<string>/usr/local/etc/unumara/cluster.key</string>
 	</array>
 
 	<key>EnvironmentVariables</key>
 	<dict>
 		<!-- The replica. launchd gives the process no working directory of
 		     its own, so the path must be absolute. -->
-		<key>CHATAGENTS_DB</key>
-		<string>/usr/local/var/chatagents/chatagents.db</string>
+		<key>UNUMARA_DB</key>
+		<string>/usr/local/var/unumara/unumara.db</string>
 		<!-- Where browsers connect; the peer protocol listens one port higher. -->
-		<key>CHATAGENTS_ADDR</key>
+		<key>UNUMARA_ADDR</key>
 		<string>0.0.0.0:8080</string>
 		<!-- This machine's name or IP and the peer port, for other nodes to
 		     dial, e.g. studio.local:8081. Needed when listening on 0.0.0.0.
 		     Empty takes the default, which is the peer listen address. -->
-		<key>CHATAGENTS_ADVERTISE</key>
+		<key>UNUMARA_ADVERTISE</key>
 		<string></string>
 		<!-- Another node's peer address, e.g. barn.local:8081. One is enough;
 		     they gossip the rest. Empty means dial nobody. -->
-		<key>CHATAGENTS_PEER</key>
+		<key>UNUMARA_PEER</key>
 		<string></string>
 	</dict>
 
 	<key>WorkingDirectory</key>
-	<string>/usr/local/var/chatagents</string>
+	<string>/usr/local/var/unumara</string>
 
 	<key>RunAtLoad</key>
 	<true/>
@@ -66,8 +66,8 @@
 	<!-- The node logs to stderr. Nothing rotates this file; use newsyslog or
 	     logrotate if the node is chatty for months. -->
 	<key>StandardErrorPath</key>
-	<string>/usr/local/var/chatagents/chatagents.log</string>
+	<string>/usr/local/var/unumara/unumara.log</string>
 	<key>StandardOutPath</key>
-	<string>/usr/local/var/chatagents/chatagents.log</string>
+	<string>/usr/local/var/unumara/unumara.log</string>
 </dict>
 </plist>

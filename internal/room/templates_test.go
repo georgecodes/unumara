@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"chatagents/internal/chat"
-	"chatagents/internal/store"
+	"unumara/internal/chat"
+	"unumara/internal/store"
 )
 
 func TestTemplateLifecycle(t *testing.T) {

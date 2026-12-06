@@ -4,8 +4,8 @@ import (
 	"errors"
 	"net/http"
 
-	"chatagents/internal/room"
-	"chatagents/internal/store"
+	"unumara/internal/room"
+	"unumara/internal/store"
 )
 
 // Template endpoints: saved agent descriptions.

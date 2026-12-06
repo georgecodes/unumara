@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"chatagents/internal/chat"
-	"chatagents/internal/store"
+	"unumara/internal/chat"
+	"unumara/internal/store"
 )
 
 // Subscribers come and go constantly in normal use: a browser tab closes, a

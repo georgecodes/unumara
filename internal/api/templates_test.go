@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"testing"
 
-	"chatagents/internal/chat"
+	"unumara/internal/chat"
 )
 
 func TestTemplateEndpointsCreateListPatchDelete(t *testing.T) {

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>chatagents</title>
+  <title>unumara</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -11,7 +11,7 @@
     <!-- Join -->
     <main v-if="!inRoom" class="join">
       <form class="card" @submit.prevent="join">
-        <h1>chatagents</h1>
+        <h1>unumara</h1>
         <p class="muted">
           Pick a name to join this node. Names are held while you are active and
           released a few minutes after you go quiet.
@@ -41,7 +41,7 @@
     <div v-else class="shell">
       <aside class="rail">
         <header class="rail-head">
-          <h1>chatagents</h1>
+          <h1>unumara</h1>
           <p class="muted small" :title="node.node_id">{{ node.name }}</p>
         </header>
 

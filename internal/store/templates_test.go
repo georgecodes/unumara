@@ -4,7 +4,7 @@ import (
 	"errors"
 	"testing"
 
-	"chatagents/internal/chat"
+	"unumara/internal/chat"
 )
 
 func tpl(id, name string, msOffset int64) chat.AgentTemplate {

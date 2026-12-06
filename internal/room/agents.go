@@ -8,8 +8,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"chatagents/internal/chat"
-	"chatagents/internal/store"
+	"unumara/internal/chat"
+	"unumara/internal/store"
 )
 
 // Errors about agent configuration.

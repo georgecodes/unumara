@@ -43,7 +43,7 @@ jobs:
         run: go vet ./...
 
       - name: go build
-        run: go build -o chatagents ./cmd/chatagents
+        run: go build -o unumara ./cmd/unumara
 
       # -race is not optional here: two real bugs in this codebase were
       # concurrency faults. -count=1 defeats the test cache so a flaky test

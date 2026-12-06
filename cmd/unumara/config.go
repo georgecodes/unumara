@@ -11,10 +11,10 @@ import (
 // envPrefix is what every configuration variable starts with, so a node's
 // settings are recognisable in an env file and cannot collide with anything
 // else the service manager sets.
-const envPrefix = "CHATAGENTS_"
+const envPrefix = "UNUMARA_"
 
 // envName is the environment variable that stands in for a flag: -cluster-key-file
-// becomes CHATAGENTS_CLUSTER_KEY_FILE.
+// becomes UNUMARA_CLUSTER_KEY_FILE.
 func envName(flagName string) string {
 	return envPrefix + strings.ToUpper(strings.ReplaceAll(flagName, "-", "_"))
 }
@@ -25,7 +25,7 @@ func envName(flagName string) string {
 //
 // Doing it the other way round — seeding flags from the environment and then
 // parsing — would let a repeatable flag like -peer append to the variable's
-// value instead of replacing it, so a stale CHATAGENTS_PEER left in a shell
+// value instead of replacing it, so a stale UNUMARA_PEER left in a shell
 // would quietly make a node that was told one peer dial two. Here a flag on the
 // command line means the variable is not consulted at all.
 //

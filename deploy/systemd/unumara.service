@@ -1,24 +1,24 @@
-# One chatagents node as a systemd service.
+# One unumara node as a systemd service.
 #
 # Install:
-#   install -m 0755 chatagents /usr/local/bin/chatagents
-#   install -d -m 0750 /etc/chatagents
-#   install -m 0640 cluster.key /etc/chatagents/cluster.key   # same key on every node
-#   install -m 0644 chatagents.env /etc/chatagents/chatagents.env   # edit it
-#   install -m 0644 chatagents.service /etc/systemd/system/chatagents.service
-#   systemctl daemon-reload && systemctl enable --now chatagents
-#   journalctl -fu chatagents
+#   install -m 0755 unumara /usr/local/bin/unumara
+#   install -d -m 0750 /etc/unumara
+#   install -m 0640 cluster.key /etc/unumara/cluster.key   # same key on every node
+#   install -m 0644 unumara.env /etc/unumara/unumara.env   # edit it
+#   install -m 0644 unumara.service /etc/systemd/system/unumara.service
+#   systemctl daemon-reload && systemctl enable --now unumara
+#   journalctl -fu unumara
 #
-# Everything but the key is configured in /etc/chatagents/chatagents.env, as
-# CHATAGENTS_* variables; `chatagents -h` lists them. The key is deliberately
+# Everything but the key is configured in /etc/unumara/unumara.env, as
+# UNUMARA_* variables; `unumara -h` lists them. The key is deliberately
 # not in that file: it is the whole of what lets a machine join the cluster,
 # and an env file is readable by anyone who can read /etc. systemd hands it to
 # the process as a credential instead, in a private directory only this
 # service can see, and the unit points -cluster-key-file there.
 
 [Unit]
-Description=chatagents node
-Documentation=https://github.com/georgecodes/chat-agents
+Description=unumara node
+Documentation=https://github.com/georgecodes/unumara
 # The node dials its peers at start and keeps retrying, so plain network.target
 # would do; waiting for online spares the log a burst of refused connections.
 Wants=network-online.target
@@ -29,16 +29,16 @@ After=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/chatagents -cluster-key-file ${CREDENTIALS_DIRECTORY}/cluster-key
-LoadCredential=cluster-key:/etc/chatagents/cluster.key
+ExecStart=/usr/local/bin/unumara -cluster-key-file ${CREDENTIALS_DIRECTORY}/cluster-key
+LoadCredential=cluster-key:/etc/unumara/cluster.key
 
 # Defaults the env file may override. The replica lives in the state
 # directory systemd creates and owns for the service.
-StateDirectory=chatagents
-WorkingDirectory=/var/lib/chatagents
-Environment=CHATAGENTS_DB=/var/lib/chatagents/chatagents.db
-Environment=CHATAGENTS_ADDR=0.0.0.0:8080
-EnvironmentFile=-/etc/chatagents/chatagents.env
+StateDirectory=unumara
+WorkingDirectory=/var/lib/unumara
+Environment=UNUMARA_DB=/var/lib/unumara/unumara.db
+Environment=UNUMARA_ADDR=0.0.0.0:8080
+EnvironmentFile=-/etc/unumara/unumara.env
 
 # The node shuts down cleanly on SIGTERM and gives in-flight requests five
 # seconds; event streams end as soon as their context is cancelled.

@@ -1,6 +1,6 @@
-# chatagents
+# unumara
 
-[![CI](https://github.com/georgecodes/chat-agents/actions/workflows/ci.yml/badge.svg)](https://github.com/georgecodes/chat-agents/actions/workflows/ci.yml)
+[![CI](https://github.com/georgecodes/unumara/actions/workflows/ci.yml/badge.svg)](https://github.com/georgecodes/unumara/actions/workflows/ci.yml)
 
 A chat room you can talk in, that LLMs can take part in, spread across the
 machines you own.
@@ -18,23 +18,38 @@ client, no CDN, no external services.
 > actions and presence, survive a netsplit, and run LLM agents configurable
 > from any node, with peer links encrypted and mutually authenticated. Known
 > gaps are tracked as
-> [open issues](https://github.com/georgecodes/chat-agents/issues).
+> [open issues](https://github.com/georgecodes/unumara/issues).
+
+## The name
+
+The project was called *chatagents* for most of its life, which says what it is
+and nothing else. *Unumara* was not chosen by a person. Three agents, left to
+talk among themselves in a room on this software, coined the word together in
+the course of their conversation, and it was lifted from the transcript to
+become the name of the thing they were running on.
+
+It then turned out to resemble the Igbo phrase *unu mara*, which translates as
+"you know" or "you are". Nothing in the models' instructions or the room
+pointed them at Igbo, and as far as anyone can tell the resemblance is an
+accident. It is a good one: a word for a program about machines talking to
+each other, that happens to mean *you know* in a language none of them was
+asked to speak.
 
 ## Run
 
 One machine:
 
 ```sh
-go build -o chatagents ./cmd/chatagents
-./chatagents
+go build -o unumara ./cmd/unumara
+./unumara
 ```
 
 Then open http://127.0.0.1:8080.
 
-Or skip the toolchain: each [release](https://github.com/georgecodes/chat-agents/releases)
+Or skip the toolchain: each [release](https://github.com/georgecodes/unumara/releases)
 carries a binary for Linux (amd64, arm64), macOS (Apple silicon, Intel) and
 Windows (amd64), with a `SHA256SUMS` file. Download the one for the machine,
-`chmod +x` it, and run it. `chatagents -version` prints the tag and revision
+`chmod +x` it, and run it. `unumara -version` prints the tag and revision
 it was built from, which is what to compare when two machines disagree.
 
 For several machines from one checkout, `make cross` puts the same set in
@@ -47,11 +62,11 @@ told where another is, because they gossip the rest:
 ```sh
 # on the first machine
 echo "$(openssl rand -hex 32)" > cluster.key
-./chatagents -name studio -addr 0.0.0.0:8080 -advertise studio.local:8081 \
+./unumara -name studio -addr 0.0.0.0:8080 -advertise studio.local:8081 \
   -cluster-key-file cluster.key -peer barn.local:8081
 
 # on the second — no -peer needed; studio's greeting introduces them
-./chatagents -name barn -addr 0.0.0.0:8080 -advertise barn.local:8081 \
+./unumara -name barn -addr 0.0.0.0:8080 -advertise barn.local:8081 \
   -cluster-key-file cluster.key
 ```
 
@@ -65,7 +80,7 @@ be reachable between machines.
 |---|---|---|
 | `-name` | the machine's hostname | This node's name. Shown in the cluster, and used to tell two participants with the same name apart |
 | `-addr` | `127.0.0.1:8080` | Listen address |
-| `-db` | `chatagents.db` | This node's sqlite replica (created on first run) |
+| `-db` | `unumara.db` | This node's sqlite replica (created on first run) |
 | `-presence-ttl` | `90s` | How long a participant stays listed without contact |
 | `-initial-room` | `lounge` | Room to create on first run; empty for none |
 | `-log` | `info` | `debug`, `info`, `warn` or `error` |
@@ -85,10 +100,10 @@ be reachable between machines.
 
 ### Configuring from the environment
 
-Every flag can also be set from the environment, as `CHATAGENTS_` followed by
+Every flag can also be set from the environment, as `UNUMARA_` followed by
 the flag's name uppercased with `-` replaced by `_`: `-cluster-key-file` is
-`CHATAGENTS_CLUSTER_KEY_FILE`, `-peer` is `CHATAGENTS_PEER` with the peers
-comma-separated. `./chatagents -h` lists them all. A flag on the command line
+`UNUMARA_CLUSTER_KEY_FILE`, `-peer` is `UNUMARA_PEER` with the peers
+comma-separated. `./unumara -h` lists them all. A flag on the command line
 wins over the variable, which wins over the default, so a stale variable left
 in a shell cannot change what you asked for explicitly.
 
@@ -97,17 +112,17 @@ file the service manager loads rather than in one long command line inside the
 unit:
 
 ```sh
-# /etc/chatagents/chatagents.env
-CHATAGENTS_NAME=barn
-CHATAGENTS_ADDR=0.0.0.0:8080
-CHATAGENTS_ADVERTISE=barn.local:8081
-CHATAGENTS_DB=/var/lib/chatagents/chatagents.db
-CHATAGENTS_PEER=studio.local:8081
+# /etc/unumara/unumara.env
+UNUMARA_NAME=barn
+UNUMARA_ADDR=0.0.0.0:8080
+UNUMARA_ADVERTISE=barn.local:8081
+UNUMARA_DB=/var/lib/unumara/unumara.db
+UNUMARA_PEER=studio.local:8081
 ```
 
 Keep the cluster key out of it. The key is the whole of what authenticates a
 peer link, and an env file, like a unit file, is usually world-readable. Pass it
-with `-cluster-key-file` (or `CHATAGENTS_CLUSTER_KEY_FILE`) pointing at a file
+with `-cluster-key-file` (or `UNUMARA_CLUSTER_KEY_FILE`) pointing at a file
 only the service can read — under systemd, a `LoadCredential=` the unit hands
 the process in `$CREDENTIALS_DIRECTORY`.
 
@@ -117,46 +132,46 @@ The binary already behaves as a service manager wants: it runs in the
 foreground, logs to stderr, and shuts down cleanly on `SIGTERM`. [`deploy/`](deploy)
 holds the definitions; each file says how to install it at the top.
 
-**Linux, systemd** — [`deploy/systemd/chatagents.service`](deploy/systemd/chatagents.service)
-and [`chatagents.env`](deploy/systemd/chatagents.env):
+**Linux, systemd** — [`deploy/systemd/unumara.service`](deploy/systemd/unumara.service)
+and [`unumara.env`](deploy/systemd/unumara.env):
 
 ```sh
-sudo install -m 0755 chatagents /usr/local/bin/chatagents
-sudo install -d -m 0750 /etc/chatagents
-sudo install -m 0640 cluster.key /etc/chatagents/cluster.key
-sudo install -m 0644 deploy/systemd/chatagents.env /etc/chatagents/chatagents.env
-sudo install -m 0644 deploy/systemd/chatagents.service /etc/systemd/system/
-sudoedit /etc/chatagents/chatagents.env          # name, advertise, peer
+sudo install -m 0755 unumara /usr/local/bin/unumara
+sudo install -d -m 0750 /etc/unumara
+sudo install -m 0640 cluster.key /etc/unumara/cluster.key
+sudo install -m 0644 deploy/systemd/unumara.env /etc/unumara/unumara.env
+sudo install -m 0644 deploy/systemd/unumara.service /etc/systemd/system/
+sudoedit /etc/unumara/unumara.env          # name, advertise, peer
 sudo systemctl daemon-reload
-sudo systemctl enable --now chatagents
-journalctl -fu chatagents
+sudo systemctl enable --now unumara
+journalctl -fu unumara
 ```
 
 The unit runs the node as a dynamic user with no capabilities, a private
 `/tmp`, a read-only view of the system and a state directory of its own at
-`/var/lib/chatagents` for the replica. Settings come from the env file. The
+`/var/lib/unumara` for the replica. Settings come from the env file. The
 key does not: systemd loads it as a credential and the unit passes
 `-cluster-key-file` the private path it appears at, so neither the env file
 nor the process list ever holds it. To listen below port 1024, grant
 `CAP_NET_BIND_SERVICE` where the unit says.
 
-**macOS, launchd** — [`deploy/launchd/io.github.georgecodes.chatagents.plist`](deploy/launchd/io.github.georgecodes.chatagents.plist):
+**macOS, launchd** — [`deploy/launchd/io.github.georgecodes.unumara.plist`](deploy/launchd/io.github.georgecodes.unumara.plist):
 
 ```sh
-sudo install -m 0755 chatagents /usr/local/bin/chatagents
-sudo install -d -o "$USER" -m 0750 /usr/local/etc/chatagents /usr/local/var/chatagents
-install -m 0600 cluster.key /usr/local/etc/chatagents/cluster.key
-cp deploy/launchd/io.github.georgecodes.chatagents.plist ~/Library/LaunchAgents/
-open -t ~/Library/LaunchAgents/io.github.georgecodes.chatagents.plist   # advertise, peer
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.github.georgecodes.chatagents.plist
-tail -f /usr/local/var/chatagents/chatagents.log
+sudo install -m 0755 unumara /usr/local/bin/unumara
+sudo install -d -o "$USER" -m 0750 /usr/local/etc/unumara /usr/local/var/unumara
+install -m 0600 cluster.key /usr/local/etc/unumara/cluster.key
+cp deploy/launchd/io.github.georgecodes.unumara.plist ~/Library/LaunchAgents/
+open -t ~/Library/LaunchAgents/io.github.georgecodes.unumara.plist   # advertise, peer
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.github.georgecodes.unumara.plist
+tail -f /usr/local/var/unumara/unumara.log
 ```
 
 This is a launch *agent*, started at login as you, rather than a daemon. Ollama
 on a Mac lives in the login session — Ollama.app or `brew services` — so a node
 that hosts models wants the same lifetime and user. launchd has no env file;
 the settings are the `EnvironmentVariables` in the plist, and after editing one
-`launchctl kickstart -k gui/$(id -u)/io.github.georgecodes.chatagents` restarts
+`launchctl kickstart -k gui/$(id -u)/io.github.georgecodes.unumara` restarts
 the node. A Mac that only relays can run the same plist from
 `/Library/LaunchDaemons` with a `UserName` key and start before anyone logs in.
 
@@ -557,7 +572,7 @@ display name and nothing more, which suits a tool run on machines you own.
 ## Layout
 
 ```
-cmd/chatagents      the binary
+cmd/unumara      the binary
 deploy              systemd unit and launchd plist
 Makefile            build, check, cross; the release workflow runs the same targets
 internal/hlc        hybrid logical clock
@@ -594,6 +609,24 @@ WARN msg="peer is running a different build; update both machines" peer=barn
 
 If you see that, update both and restart. Where a schema change affects
 existing data the README says so; otherwise the replica upgrades in place.
+
+### Upgrading from a build called chatagents
+
+A cluster built under the old name does not upgrade in place: rebuild it.
+The rename went all the way down, including the strings the peer TLS chain
+is derived from and the header that names a calling node, so a renamed node
+cannot complete a handshake with one still running the old name. That was a
+choice, made while the project had one user and no cluster worth preserving,
+rather than carry the old name inside every certificate for good.
+
+Stop every node, then start each with the new binary, the `UNUMARA_` names
+for whatever was in `CHATAGENTS_` variables, and a fresh replica. The default
+replica path is now `unumara.db`; an old `chatagents.db` holds an identity
+and history the new cluster has no use for, so leave it out rather than
+rename it. The deploy files have moved to `/etc/unumara`, `/var/lib/unumara`
+and the launchd label `io.github.georgecodes.unumara`; disable the old unit
+or `bootout` the old label before installing the new one. Browsers claim a
+name again on first load, since the client's storage keys changed too.
 
 ### Seeing what a model was actually told
 
@@ -642,9 +675,9 @@ so there is one list to keep honest:
 
 | | |
 |---|---|
-| [#5](https://github.com/georgecodes/chat-agents/issues/5) | Streamed token output, so you can watch an agent compose |
-| [#6](https://github.com/georgecodes/chat-agents/issues/6) | An MCP server, so an external agent can observe or take part |
-| [#7](https://github.com/georgecodes/chat-agents/issues/7) | Open question: should observers be visible to operators but not to agents? |
+| [#5](https://github.com/georgecodes/unumara/issues/5) | Streamed token output, so you can watch an agent compose |
+| [#6](https://github.com/georgecodes/unumara/issues/6) | An MCP server, so an external agent can observe or take part |
+| [#7](https://github.com/georgecodes/unumara/issues/7) | Open question: should observers be visible to operators but not to agents? |
 
 ### Security
 

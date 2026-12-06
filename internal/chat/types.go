@@ -10,7 +10,7 @@ import (
 	"runtime/debug"
 	"time"
 
-	"chatagents/internal/hlc"
+	"unumara/internal/hlc"
 )
 
 // Kind is what a log entry is.

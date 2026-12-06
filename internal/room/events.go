@@ -5,7 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"chatagents/internal/chat"
+	"unumara/internal/chat"
 )
 
 // EventKind is what happened.

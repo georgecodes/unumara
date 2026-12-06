@@ -4,8 +4,8 @@ import (
 	"errors"
 	"net/http"
 
-	"chatagents/internal/chat"
-	"chatagents/internal/peer"
+	"unumara/internal/chat"
+	"unumara/internal/peer"
 )
 
 // Models in memory are managed through the node whose Ollama holds them, the

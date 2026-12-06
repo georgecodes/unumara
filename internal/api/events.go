@@ -8,8 +8,8 @@ import (
 	"strconv"
 	"time"
 
-	"chatagents/internal/chat"
-	"chatagents/internal/room"
+	"unumara/internal/chat"
+	"unumara/internal/room"
 )
 
 const (

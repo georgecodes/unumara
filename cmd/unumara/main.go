@@ -1,4 +1,4 @@
-// Command chatagents is one node of a chat cluster: it serves a room, holds a
+// Command unumara is one node of a chat cluster: it serves a room, holds a
 // full replica of the cluster's history, and (once agents are wired up) runs
 // LLM participants on the local machine.
 //
@@ -21,14 +21,14 @@ import (
 	"syscall"
 	"time"
 
-	"chatagents/internal/agent"
-	"chatagents/internal/api"
-	"chatagents/internal/assets"
-	"chatagents/internal/chat"
-	"chatagents/internal/ollama"
-	"chatagents/internal/peer"
-	"chatagents/internal/room"
-	"chatagents/internal/store"
+	"unumara/internal/agent"
+	"unumara/internal/api"
+	"unumara/internal/assets"
+	"unumara/internal/chat"
+	"unumara/internal/ollama"
+	"unumara/internal/peer"
+	"unumara/internal/room"
+	"unumara/internal/store"
 )
 
 // peerList collects a repeatable -peer flag.
@@ -73,7 +73,7 @@ func defineFlags(fs *flag.FlagSet) *options {
 	o := &options{
 		name:     fs.String("name", defaultNodeName(), "this node's name, shown in the cluster and used to qualify colliding participant names"),
 		addr:     fs.String("addr", "127.0.0.1:8080", "address to listen on"),
-		dbPath:   fs.String("db", "chatagents.db", "path to this node's sqlite replica"),
+		dbPath:   fs.String("db", "unumara.db", "path to this node's sqlite replica"),
 		ttl:      fs.Duration("presence-ttl", 90*time.Second, "how long a participant stays listed without contact"),
 		logLevel: fs.String("log", "info", "log level: debug, info, warn or error"),
 		room0:    fs.String("initial-room", "lounge", "room to create on first run; empty to create none"),
@@ -115,7 +115,7 @@ func run() error {
 		// The revision is what -debug and the peer schema warning compare
 		// between machines; printing it is how an operator checks a machine
 		// before the cluster has to tell them it is out of date.
-		fmt.Printf("chatagents %s schema %d\n", chat.Version(), store.SchemaVersion())
+		fmt.Printf("unumara %s schema %d\n", chat.Version(), store.SchemaVersion())
 		return nil
 	}
 

@@ -7,8 +7,8 @@ import (
 	"errors"
 	"time"
 
-	"chatagents/internal/chat"
-	"chatagents/internal/hlc"
+	"unumara/internal/chat"
+	"unumara/internal/hlc"
 )
 
 // ErrTemplateNameTaken is returned when a template of that name already

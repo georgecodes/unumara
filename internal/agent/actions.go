@@ -6,8 +6,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"chatagents/internal/chat"
-	"chatagents/internal/ollama"
+	"unumara/internal/chat"
+	"unumara/internal/ollama"
 )
 
 // ActionKind says what performing an action actually does.

@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"chatagents/internal/chat"
-	"chatagents/internal/hlc"
+	"unumara/internal/chat"
+	"unumara/internal/hlc"
 )
 
 // roomColumns is the select list every room read uses, in the order scanRooms

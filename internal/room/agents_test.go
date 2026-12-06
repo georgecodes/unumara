@@ -5,7 +5,7 @@ import (
 	"strings"
 	"testing"
 
-	"chatagents/internal/store"
+	"unumara/internal/store"
 )
 
 // An agent is moved between rooms by changing its record, which is the same

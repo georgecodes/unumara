@@ -1,4 +1,4 @@
-module chatagents
+module unumara
 
 go 1.27.4
 

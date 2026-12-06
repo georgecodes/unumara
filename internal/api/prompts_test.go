@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"chatagents/internal/agent"
-	"chatagents/internal/chat"
-	"chatagents/internal/store"
+	"unumara/internal/agent"
+	"unumara/internal/chat"
+	"unumara/internal/store"
 )
 
 func TestPromptEndpointsCreateListPatchDelete(t *testing.T) {

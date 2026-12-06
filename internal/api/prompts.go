@@ -4,9 +4,9 @@ import (
 	"errors"
 	"net/http"
 
-	"chatagents/internal/agent"
-	"chatagents/internal/room"
-	"chatagents/internal/store"
+	"unumara/internal/agent"
+	"unumara/internal/room"
+	"unumara/internal/store"
 )
 
 // Prompt endpoints: saved system prompts.

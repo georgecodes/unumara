@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
-	"chatagents/internal/chat"
-	"chatagents/internal/hlc"
-	"chatagents/internal/ollama"
-	"chatagents/internal/room"
+	"unumara/internal/chat"
+	"unumara/internal/hlc"
+	"unumara/internal/ollama"
+	"unumara/internal/room"
 )
 
 func TestAgentRefreshesPresenceWhileGenerating(t *testing.T) {

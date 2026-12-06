@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"chatagents/internal/room"
+	"unumara/internal/room"
 )
 
 const (
@@ -473,7 +473,7 @@ func peerID(r *http.Request) string {
 }
 
 // HeaderNode carries the calling node's id on peer requests.
-const HeaderNode = "X-Chatagents-Node"
+const HeaderNode = "X-Unumara-Node"
 
 func decode(w http.ResponseWriter, r *http.Request, dst any) bool {
 	r.Body = http.MaxBytesReader(w, r.Body, maxPeerBody)

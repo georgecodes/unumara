@@ -18,12 +18,12 @@ import (
 	"strings"
 	"time"
 
-	"chatagents/internal/agent"
-	"chatagents/internal/chat"
-	"chatagents/internal/hlc"
-	"chatagents/internal/peer"
-	"chatagents/internal/room"
-	"chatagents/internal/store"
+	"unumara/internal/agent"
+	"unumara/internal/chat"
+	"unumara/internal/hlc"
+	"unumara/internal/peer"
+	"unumara/internal/room"
+	"unumara/internal/store"
 )
 
 const (

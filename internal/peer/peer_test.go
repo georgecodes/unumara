@@ -18,10 +18,10 @@ import (
 	"testing"
 	"time"
 
-	"chatagents/internal/chat"
-	"chatagents/internal/hlc"
-	"chatagents/internal/room"
-	"chatagents/internal/store"
+	"unumara/internal/chat"
+	"unumara/internal/hlc"
+	"unumara/internal/room"
+	"unumara/internal/store"
 )
 
 const key = "test-cluster-key"

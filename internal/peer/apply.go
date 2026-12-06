@@ -4,8 +4,8 @@ import (
 	"context"
 	"fmt"
 
-	"chatagents/internal/chat"
-	"chatagents/internal/room"
+	"unumara/internal/chat"
+	"unumara/internal/room"
 )
 
 // applyEnvelope folds one replicated item into the local replica, reporting
