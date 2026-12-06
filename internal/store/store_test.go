@@ -1138,3 +1138,287 @@ func TestRenameOntoADeletedRoomsName(t *testing.T) {
 		t.Errorf("renamed = %+v", renamed)
 	}
 }
+
+// Deleting a room destroys its transcript without touching the streams the
+// messages live in: every room read comes back empty, but each row is still
+// there for replication, emptied, and the watermarks have not moved.
+func TestDeleteRoomPurgesTheTranscriptButNotTheStream(t *testing.T) {
+	s, ctx := openTest(t)
+	r, err := s.CreateRoom(ctx, "lounge", "", "n1", stamp("n1", 0, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := s.CreateRoom(ctx, "study", "", "n1", stamp("n1", 0, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// n1's own stream interleaves the two rooms; n2's row is replicated.
+	for i, text := range []string{"one", "two", "three"} {
+		if _, err := s.AppendLocal(ctx, msg("n1", int64(i+1), 0, r.ID, text)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.AppendLocal(ctx, msg("n1", 4, 0, other.ID, "elsewhere")); err != nil {
+		t.Fatal(err)
+	}
+	remote := msg("n2", 5, 0, r.ID, "from n2")
+	remote.Seq, remote.Mentions, remote.AgentID = 1, []string{"someone"}, "agent-1"
+	if _, _, err := s.InsertRemote(ctx, remote); err != nil {
+		t.Fatal(err)
+	}
+	before, err := s.Streams(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	boundary := stamp("n1", 10, 0)
+	tomb, n, err := s.DeleteRoom(ctx, r.ID, boundary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 4 {
+		t.Errorf("purged %d messages, want 4", n)
+	}
+	if tomb.State != chat.RoomDeleted || tomb.Updated != boundary || tomb.Purged != boundary {
+		t.Errorf("tombstone = %+v; want deleted, stamped and bounded at %s", tomb, boundary)
+	}
+	stored, err := s.Room(ctx, r.ID)
+	if err != nil || stored.Purged != boundary || stored.State != chat.RoomDeleted {
+		t.Errorf("stored record = %+v, %v; want the tombstone with its boundary", stored, err)
+	}
+
+	// Every read of the room's transcript is empty.
+	if got, err := s.Messages(ctx, r.ID, hlc.Stamp{}, 0); err != nil || len(got) != 0 {
+		t.Errorf("Messages = %+v, %v; want none", got, err)
+	}
+	if got, err := s.MessagesBefore(ctx, r.ID, hlc.Stamp{}, 0); err != nil || len(got) != 0 {
+		t.Errorf("MessagesBefore = %+v, %v; want none", got, err)
+	}
+	if got, err := s.MessagesByArrival(ctx, r.ID, 0, 0); err != nil || len(got) != 0 {
+		t.Errorf("MessagesByArrival = %+v, %v; want none", got, err)
+	}
+	if n, err := s.CountMessages(ctx, r.ID); err != nil || n != 0 {
+		t.Errorf("CountMessages = %d, %v; want 0", n, err)
+	}
+	if c, err := s.LatestCursor(ctx, r.ID); err != nil || !c.IsZero() {
+		t.Errorf("LatestCursor = %s, %v; want the zero stamp", c, err)
+	}
+	// The other room is untouched.
+	if got, err := s.Messages(ctx, other.ID, hlc.Stamp{}, 0); err != nil || len(got) != 1 || got[0].Text != "elsewhere" {
+		t.Errorf("the other room's messages = %+v, %v", got, err)
+	}
+
+	// The streams are exactly as they were: same rows, same watermarks, and
+	// the emptied rows keep their identity and stamp and nothing else.
+	after, err := s.Streams(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after["n1"] != before["n1"] || after["n2"] != before["n2"] {
+		t.Errorf("streams moved: %+v, were %+v", after, before)
+	}
+	rows, err := s.Range(ctx, "n1", 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 4 {
+		t.Fatalf("n1's stream has %d rows, want 4", len(rows))
+	}
+	for i, m := range rows[:3] {
+		want := msg("n1", int64(i+1), 0, r.ID, "")
+		if m.Seq != int64(i+1) || m.Stamp != want.Stamp || m.Room != r.ID {
+			t.Errorf("row %d lost its identity: %+v", i, m)
+		}
+		if m.Kind != chat.KindPurged || m.Text != "" || m.Author != "" || m.AuthorKind != chat.AuthorSystem {
+			t.Errorf("row %d was not emptied: %+v", i, m)
+		}
+	}
+	if rows[3].Kind != chat.KindChat || rows[3].Text != "elsewhere" {
+		t.Errorf("a row in another room was emptied: %+v", rows[3])
+	}
+	n2, err := s.Range(ctx, "n2", 0, 0)
+	if err != nil || len(n2) != 1 {
+		t.Fatalf("n2's stream = %+v, %v; want one row", n2, err)
+	}
+	if n2[0].Kind != chat.KindPurged || n2[0].Text != "" || n2[0].AgentID != "" || len(n2[0].Mentions) != 0 {
+		t.Errorf("the replicated row was not emptied: %+v", n2[0])
+	}
+
+	if _, _, err := s.DeleteRoom(ctx, "nope", boundary); !errors.Is(err, ErrNotFound) {
+		t.Errorf("deleting an unknown room: err = %v, want ErrNotFound", err)
+	}
+}
+
+// A message that reaches us from behind a room's purge boundary — a peer that
+// was offline for the deletion still holds it in full — is stored emptied, so
+// one laggard cannot bring a destroyed transcript back a message at a time.
+// One stamped after the deletion is stored as it is.
+func TestInsertRemoteEmptiesAMessageFromBehindThePurge(t *testing.T) {
+	s, ctx := openTest(t)
+	r, err := s.CreateRoom(ctx, "lounge", "", "n1", stamp("n1", 0, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.DeleteRoom(ctx, r.ID, stamp("n1", 10, 0)); err != nil {
+		t.Fatal(err)
+	}
+
+	late := msg("n2", 5, 0, r.ID, "still here")
+	late.Seq = 1
+	isNew, arrived, err := s.InsertRemote(ctx, late)
+	if err != nil || !isNew || arrived == 0 {
+		t.Fatalf("InsertRemote = %v, %d, %v; want it stored as new", isNew, arrived, err)
+	}
+	unaware := msg("n2", 20, 0, r.ID, "did not hear")
+	unaware.Seq = 2
+	if _, _, err := s.InsertRemote(ctx, unaware); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := s.Range(ctx, "n2", 0, 0)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("Range = %+v, %v; want both rows", rows, err)
+	}
+	if rows[0].Kind != chat.KindPurged || rows[0].Text != "" || rows[0].Stamp != late.Stamp {
+		t.Errorf("the message from behind the boundary = %+v; want it emptied, stamp kept", rows[0])
+	}
+	if rows[1].Kind != chat.KindChat || rows[1].Text != "did not hear" {
+		t.Errorf("the message from after the boundary = %+v; want it intact", rows[1])
+	}
+	streams, err := s.Streams(ctx)
+	if err != nil || streams["n2"].Contiguous != 2 {
+		t.Errorf("n2's stream = %+v, %v; want contiguous through 2", streams["n2"], err)
+	}
+	// The store hides the emptied row and nothing more; refusing to read a
+	// deleted room at all is room.Service's job.
+	if got, err := s.Messages(ctx, r.ID, hlc.Stamp{}, 0); err != nil || len(got) != 1 || got[0].Text != "did not hear" {
+		t.Errorf("the room reads %+v, %v; want only the message from after the boundary", got, err)
+	}
+}
+
+// A replicated room record brings its purge boundary with it, and the boundary
+// is merged by taking the later one whichever record wins on its stamp: a
+// newer record without one — an edit from a build that predates the field —
+// cannot take it away, and an older record carrying a later one still applies
+// it. Each advance empties the messages it now covers.
+func TestUpsertRoomMergesThePurgeBoundary(t *testing.T) {
+	s, ctx := openTest(t)
+	r, err := s.CreateRoom(ctx, "lounge", "", "n1", stamp("n1", 0, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		if _, err := s.AppendLocal(ctx, msg("n1", int64(i+1), 0, r.ID, "early")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// A room deleted and recreated elsewhere arrives as a live record with a
+	// boundary. This replica never saw the tombstone and purges on this.
+	reborn := r
+	reborn.Topic, reborn.Updated, reborn.Purged = "second life", stamp("n2", 20, 0), stamp("n2", 10, 0)
+	changed, err := s.UpsertRoom(ctx, reborn)
+	if err != nil || !changed {
+		t.Fatalf("UpsertRoom(reborn) = %v, %v", changed, err)
+	}
+	if got, err := s.Messages(ctx, r.ID, hlc.Stamp{}, 0); err != nil || len(got) != 0 {
+		t.Errorf("after the recreated record: messages = %+v, %v; want the old transcript gone", got, err)
+	}
+	if stored, _ := s.Room(ctx, r.ID); stored.Purged != reborn.Purged || stored.Topic != "second life" {
+		t.Errorf("stored = %+v; want the recreation with its boundary", stored)
+	}
+
+	// A newer edit with no boundary wins the edit and loses nothing.
+	edit := reborn
+	edit.Name, edit.Updated, edit.Purged = "salon", stamp("n3", 30, 0), hlc.Stamp{}
+	if changed, err := s.UpsertRoom(ctx, edit); err != nil || !changed {
+		t.Fatalf("UpsertRoom(edit) = %v, %v", changed, err)
+	}
+	if stored, _ := s.Room(ctx, r.ID); stored.Name != "salon" || stored.Purged != reborn.Purged {
+		t.Errorf("after an edit without a boundary: %+v; want the rename and the boundary kept", stored)
+	}
+
+	// A message in between, then an older record with a later boundary: the
+	// rename stands, the boundary advances, the message goes.
+	if _, err := s.AppendLocal(ctx, msg("n1", 15, 0, r.ID, "between")); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.Messages(ctx, r.ID, hlc.Stamp{}, 0); len(got) != 1 {
+		t.Fatalf("messages before the stale record = %+v, want the one in between", got)
+	}
+	stale := reborn
+	stale.Updated, stale.Purged = stamp("n2", 25, 0), stamp("n2", 18, 0)
+	if changed, err := s.UpsertRoom(ctx, stale); err != nil || !changed {
+		t.Fatalf("UpsertRoom(stale with later boundary) = %v, %v; want it to count as a change", changed, err)
+	}
+	stored, _ := s.Room(ctx, r.ID)
+	if stored.Name != "salon" || stored.Purged != stale.Purged {
+		t.Errorf("after a stale record with a later boundary: %+v; want the rename kept and the boundary taken", stored)
+	}
+	if got, err := s.Messages(ctx, r.ID, hlc.Stamp{}, 0); err != nil || len(got) != 0 {
+		t.Errorf("messages = %+v, %v; want the one in between purged", got, err)
+	}
+
+	// Older on both counts changes nothing.
+	if changed, err := s.UpsertRoom(ctx, reborn); err != nil || changed {
+		t.Errorf("UpsertRoom(older on both counts) = %v, %v; want no change", changed, err)
+	}
+
+	// A brand-new record arriving with a boundary purges what was already
+	// held for its id — messages can precede their room on a live stream.
+	if _, err := s.AppendLocal(ctx, msg("n1", 40, 0, "r-unknown", "orphan")); err != nil {
+		t.Fatal(err)
+	}
+	fresh := chat.Room{ID: "r-unknown", Name: "late", State: chat.RoomOpen, CreatedBy: "n2",
+		CreatedAt: stamp("n2", 50, 0).Time(), Updated: stamp("n2", 50, 0), Purged: stamp("n2", 45, 0)}
+	if changed, err := s.UpsertRoom(ctx, fresh); err != nil || !changed {
+		t.Fatalf("UpsertRoom(fresh) = %v, %v", changed, err)
+	}
+	if got, err := s.Messages(ctx, "r-unknown", hlc.Stamp{}, 0); err != nil || len(got) != 0 {
+		t.Errorf("a message held before its room's record survived its boundary: %+v, %v", got, err)
+	}
+}
+
+// Recreating a deleted room keeps the boundary the tombstone carried, so the
+// record that announces the recreation also tells every other node what to
+// erase. Everything after it is a new transcript.
+func TestCreateRoomOverATombstoneKeepsThePurge(t *testing.T) {
+	s, ctx := openTest(t)
+	r, err := s.CreateRoom(ctx, "lounge", "", "n1", stamp("n1", 0, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AppendLocal(ctx, msg("n1", 1, 0, r.ID, "old")); err != nil {
+		t.Fatal(err)
+	}
+	boundary := stamp("n1", 10, 0)
+	if _, _, err := s.DeleteRoom(ctx, r.ID, boundary); err != nil {
+		t.Fatal(err)
+	}
+
+	again, err := s.CreateRoom(ctx, "lounge", "again", "n1", stamp("n1", 20, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.ID != r.ID || again.State != chat.RoomOpen || again.Topic != "again" {
+		t.Errorf("recreated = %+v; want the same id, open, with the new topic", again)
+	}
+	if again.Purged != boundary {
+		t.Errorf("recreated purged = %s, want the deletion's %s", again.Purged, boundary)
+	}
+	if stored, _ := s.Room(ctx, r.ID); stored.Purged != boundary {
+		t.Errorf("stored purged = %s, want %s", stored.Purged, boundary)
+	}
+	if _, err := s.AppendLocal(ctx, msg("n1", 21, 0, r.ID, "new")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Messages(ctx, r.ID, hlc.Stamp{}, 0)
+	if err != nil || len(got) != 1 || got[0].Text != "new" {
+		t.Errorf("the recreated room reads %+v, %v; want only the new message", got, err)
+	}
+	// A room that was never deleted carries no boundary at all, so two nodes
+	// seeding the same name still merge their histories.
+	if plain, _ := s.CreateRoom(ctx, "study", "", "n1", stamp("n1", 30, 0)); !plain.Purged.IsZero() {
+		t.Errorf("a fresh room has a purge boundary: %+v", plain)
+	}
+}

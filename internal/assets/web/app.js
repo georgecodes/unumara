@@ -611,7 +611,7 @@ createApp({
           ? ` The ${count === 1 ? 'agent' : `${count} agents`} in it will be deleted too.`
           : '';
         const ok = window.confirm(
-          `Delete the room "${roomName}" on every node?${agentsNote} This cannot be undone.`,
+          `Delete the room "${roomName}" on every node?${agentsNote} Its messages are destroyed with it. This cannot be undone.`,
         );
         if (!ok) return;
         await api.deleteRoom(id);

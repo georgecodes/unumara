@@ -68,6 +68,22 @@ func (s *Store) InsertRemote(ctx context.Context, m chat.Message) (bool, int64, 
 	}
 	defer tx.Rollback()
 
+	// A message from behind its room's purge boundary is stored empty. The
+	// peer offering it still holds it in full — it was offline for the
+	// deletion, or runs a build that does not purge — and taking its content
+	// would let that one laggard bring a destroyed transcript back a message
+	// at a time. The row is stored all the same: its slot in the stream is
+	// still needed, and the boundary is deterministic, so every replica
+	// empties exactly the same rows whatever order things arrive in.
+	var purged string
+	err = tx.QueryRowContext(ctx, `SELECT purged FROM rooms WHERE room_id = ?`, m.Room).Scan(&purged)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, 0, err
+	}
+	if boundary, _ := hlc.ParseStamp(purged); m.Stamp.Before(boundary) {
+		m = emptied(m)
+	}
+
 	arrived, err := insertMessageMaybe(ctx, tx, m, true)
 	if err != nil {
 		return false, 0, err
@@ -80,6 +96,42 @@ func (s *Store) InsertRemote(ctx context.Context, m chat.Message) (bool, int64, 
 	}
 	return true, arrived, tx.Commit()
 }
+
+// emptied is a message with its content destroyed: identity, room and stamp
+// kept, everything that was said or implied about who said it gone. It is the
+// in-memory twin of purgeMessages and the two must agree.
+func emptied(m chat.Message) chat.Message {
+	return chat.Message{
+		Node: m.Node, Seq: m.Seq, Room: m.Room, Stamp: m.Stamp,
+		Kind: chat.KindPurged, AuthorKind: chat.AuthorSystem, Mentions: []string{},
+		Arrived: m.Arrived,
+	}
+}
+
+// purgeMessages empties every message in a room stamped before the boundary,
+// as emptied does, and returns how many it changed. Rows already purged are
+// left alone, so applying the same boundary twice costs a scan and nothing
+// else. The caller is DeleteRoom or UpsertRoom; the boundary is the room's.
+func purgeMessages(ctx context.Context, tx *sql.Tx, roomID string, before hlc.Stamp) (int64, error) {
+	res, err := tx.ExecContext(ctx, `
+		UPDATE messages
+		SET kind = ?, author = '', author_kind = ?, agent_id = '', text = '', mentions = '[]', recipient = ''
+		WHERE room_id = ? AND kind <> ?
+		  AND (wall < ?
+		   OR (wall = ? AND (logical < ?
+		   OR (logical = ? AND node_id < ?))))`,
+		string(chat.KindPurged), string(chat.AuthorSystem), roomID, string(chat.KindPurged),
+		before.Wall, before.Wall, before.Logical, before.Logical, before.Node)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// notPurged is the predicate every read of a room's transcript carries. A
+// purged row is a slot in a stream, not a message, and only replication —
+// Range, and the stream watermarks — should ever see one.
+var notPurged = `kind <> '` + string(chat.KindPurged) + `'`
 
 // insertMessage writes a message and returns the arrival number it was given.
 // Passing ignoreDuplicate makes re-delivery a no-op rather than an error, which
@@ -199,7 +251,7 @@ func (s *Store) Messages(ctx context.Context, roomID string, after hlc.Stamp, li
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT node_id, seq, room_id, wall, logical, kind, author, author_kind, agent_id, text, mentions, recipient, arrived
 		FROM messages
-		WHERE room_id = ?
+		WHERE room_id = ? AND `+notPurged+`
 		  AND (wall > ?
 		   OR (wall = ? AND (logical > ?
 		   OR (logical = ? AND node_id > ?))))
@@ -231,7 +283,7 @@ func (s *Store) MessagesBefore(ctx context.Context, roomID string, before hlc.St
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT node_id, seq, room_id, wall, logical, kind, author, author_kind, agent_id, text, mentions, recipient, arrived
 		FROM messages
-		WHERE room_id = ?
+		WHERE room_id = ? AND `+notPurged+`
 		  AND (? OR wall < ?
 		   OR (wall = ? AND (logical < ?
 		   OR (logical = ? AND node_id < ?))))
@@ -276,7 +328,7 @@ func (s *Store) LatestCursor(ctx context.Context, roomID string) (hlc.Stamp, err
 	var st hlc.Stamp
 	err := s.db.QueryRowContext(ctx, `
 		SELECT wall, logical, node_id FROM messages
-		WHERE room_id = ?
+		WHERE room_id = ? AND `+notPurged+`
 		ORDER BY wall DESC, logical DESC, node_id DESC
 		LIMIT 1`, roomID).Scan(&st.Wall, &st.Logical, &st.Node)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -285,11 +337,12 @@ func (s *Store) LatestCursor(ctx context.Context, roomID string) (hlc.Stamp, err
 	return st, err
 }
 
-// CountMessages returns how many messages a room holds.
+// CountMessages returns how many messages a room holds. Purged rows are not
+// messages and are not counted.
 func (s *Store) CountMessages(ctx context.Context, roomID string) (int64, error) {
 	var n int64
 	err := s.db.QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM messages WHERE room_id = ?`, roomID).Scan(&n)
+		`SELECT COUNT(*) FROM messages WHERE room_id = ? AND `+notPurged, roomID).Scan(&n)
 	return n, err
 }
 
@@ -337,7 +390,7 @@ func (s *Store) MessagesByArrival(ctx context.Context, roomID string, after int6
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT node_id, seq, room_id, wall, logical, kind, author, author_kind, agent_id, text, mentions, recipient, arrived
 		FROM messages
-		WHERE room_id = ? AND arrived > ?
+		WHERE room_id = ? AND arrived > ? AND `+notPurged+`
 		ORDER BY arrived
 		LIMIT ?`, roomID, after, limit)
 	if err != nil {
@@ -349,6 +402,11 @@ func (s *Store) MessagesByArrival(ctx context.Context, roomID string, after int6
 
 // LatestArrival returns the highest arrival number in a room, which is where a
 // reader that wants only what happens next should resume from.
+//
+// Purged rows count here even though no read returns them. Purging changes
+// a row in place and never its arrival number, so there is nothing to replay
+// for one; counting them only makes the resume position at least as high as
+// anything the reader could be shown, which is all the position is for.
 func (s *Store) LatestArrival(ctx context.Context, roomID string) (int64, error) {
 	var n sql.NullInt64
 	err := s.db.QueryRowContext(ctx,

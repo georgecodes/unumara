@@ -12,6 +12,10 @@ import (
 	"chatagents/internal/hlc"
 )
 
+// roomColumns is the select list every room read uses, in the order scanRooms
+// expects.
+const roomColumns = `room_id, name, topic, state, created_by, created_at, updated, purged`
+
 // CreateRoom makes a room on this node and returns it.
 //
 // The id is derived from the name, so two nodes that independently create a
@@ -52,16 +56,28 @@ func (s *Store) CreateRoom(ctx context.Context, name, topic, createdBy string, s
 	// renamed one and then recreated the original, or as a tombstone, if the
 	// room was deleted and is now wanted again. Settle it the same way
 	// replication would rather than fail: the fresh stamp wins everywhere.
-	// Because the id is the name, a recreated room is the old room reborn,
-	// transcript included — see Service.DeleteRoom for why the log is kept.
+	//
+	// The one thing the old record keeps is its purge boundary. The id is the
+	// name, so the recreated room is the old room's id reborn, and the
+	// boundary is what stops the old transcript being reborn with it: here,
+	// where the rows are already empty, and on a node that never saw the
+	// deletion and will purge when this record reaches it. A boundary that
+	// was dropped on recreation would make the room come back full on every
+	// such node, which is exactly the complaint deletion is meant to answer.
+	var purged string
+	err = tx.QueryRowContext(ctx, `SELECT purged FROM rooms WHERE room_id = ?`, r.ID).Scan(&purged)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return chat.Room{}, err
+	}
+	r.Purged, _ = hlc.ParseStamp(purged)
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO rooms (room_id, name, topic, state, created_by, created_at, updated)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO rooms (room_id, name, topic, state, created_by, created_at, updated, purged)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(room_id) DO UPDATE SET
 			name = excluded.name, topic = excluded.topic, state = excluded.state,
 			created_by = excluded.created_by, updated = excluded.updated`,
 		r.ID, r.Name, r.Topic, string(r.State), r.CreatedBy,
-		r.CreatedAt.UnixMilli(), r.Updated.String()); err != nil {
+		r.CreatedAt.UnixMilli(), r.Updated.String(), stampText(r.Purged)); err != nil {
 		return chat.Room{}, err
 	}
 	return r, tx.Commit()
@@ -72,6 +88,14 @@ func (s *Store) CreateRoom(ctx context.Context, name, topic, createdBy string, s
 // last-writer-wins on the record's own stamp: deterministic, and identical on
 // every replica regardless of arrival order. It reports whether anything
 // changed.
+//
+// The purge boundary is the exception to last-writer-wins: it is merged by
+// taking the later of the two, whichever record wins. A record that loses on
+// its stamp can still carry a boundary we lack — a rename made on a build that
+// has no column for the boundary beats the tombstone's stamp and arrives
+// without one, say — and a destroyed transcript must not come back by way of
+// an edit. Whenever the boundary advances, the messages it covers are purged
+// in the same transaction.
 func (s *Store) UpsertRoom(ctx context.Context, r chat.Room) (bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -79,16 +103,25 @@ func (s *Store) UpsertRoom(ctx context.Context, r chat.Room) (bool, error) {
 	}
 	defer tx.Rollback()
 
-	var storedUpdated string
-	err = tx.QueryRowContext(ctx, `SELECT updated FROM rooms WHERE room_id = ?`, r.ID).Scan(&storedUpdated)
+	var storedUpdated, storedPurged string
+	err = tx.QueryRowContext(ctx, `SELECT updated, purged FROM rooms WHERE room_id = ?`, r.ID).
+		Scan(&storedUpdated, &storedPurged)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO rooms (room_id, name, topic, state, created_by, created_at, updated)
-			VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			INSERT INTO rooms (room_id, name, topic, state, created_by, created_at, updated, purged)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 			r.ID, r.Name, r.Topic, string(r.State), r.CreatedBy,
-			r.CreatedAt.UnixMilli(), r.Updated.String()); err != nil {
+			r.CreatedAt.UnixMilli(), r.Updated.String(), stampText(r.Purged)); err != nil {
 			return false, err
+		}
+		// Messages for a room can be held before its record is: a live
+		// stream delivers in event order, not in the rooms-first order a
+		// catch-up batch uses.
+		if !r.Purged.IsZero() {
+			if _, err := purgeMessages(ctx, tx, r.ID, r.Purged); err != nil {
+				return false, err
+			}
 		}
 		return true, tx.Commit()
 	case err != nil:
@@ -101,16 +134,101 @@ func (s *Store) UpsertRoom(ctx context.Context, r chat.Room) (bool, error) {
 		// incoming copy replace.
 		stored = hlc.Stamp{}
 	}
-	if !stored.Before(r.Updated) {
+	purged, _ := hlc.ParseStamp(storedPurged)
+	advanced := purged.Before(r.Purged)
+	if advanced {
+		purged = r.Purged
+	}
+
+	switch {
+	case stored.Before(r.Updated):
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE rooms SET name = ?, topic = ?, state = ?, created_by = ?, updated = ?, purged = ?
+			WHERE room_id = ?`,
+			r.Name, r.Topic, string(r.State), r.CreatedBy, r.Updated.String(),
+			stampText(purged), r.ID); err != nil {
+			return false, err
+		}
+	case advanced:
+		if _, err := tx.ExecContext(ctx, `UPDATE rooms SET purged = ? WHERE room_id = ?`,
+			stampText(purged), r.ID); err != nil {
+			return false, err
+		}
+	default:
 		return false, tx.Commit()
 	}
-	if _, err := tx.ExecContext(ctx, `
-		UPDATE rooms SET name = ?, topic = ?, state = ?, created_by = ?, updated = ?
-		WHERE room_id = ?`,
-		r.Name, r.Topic, string(r.State), r.CreatedBy, r.Updated.String(), r.ID); err != nil {
-		return false, err
+	if advanced {
+		if _, err := purgeMessages(ctx, tx, r.ID, purged); err != nil {
+			return false, err
+		}
 	}
 	return true, tx.Commit()
+}
+
+// DeleteRoom tombstones a room and destroys its transcript, in one transaction,
+// returning the tombstone and how many messages were emptied.
+//
+// Destroyed means emptied, not removed. A message's (node, seq) is a slot in
+// its origin's stream, and catch-up walks each stream by a single contiguous
+// watermark that assumes no gaps, so a removed row would be a hole that a peer
+// asked for forever (see Range and advanceStream). Each row keeps its identity
+// and its stamp and loses everything else: its kind becomes purged, which every
+// room read skips, and its text, author, mentions and recipient are blanked.
+//
+// The stamp of the deletion is recorded on the room as its purge boundary.
+// That record replicates like any other room change and is carried forward by
+// a recreation, and it is what makes every other replica do the same whenever
+// it hears of it — a node offline for the deletion, a node that only ever sees
+// the recreated room — and what empties a message that one of them still
+// holds in full before it is stored here (see InsertRemote). Rows stamped
+// after the boundary are untouched: they were posted on a node that had not
+// yet heard of the deletion, and they stay unreadable until the room is
+// recreated.
+func (s *Store) DeleteRoom(ctx context.Context, id string, stamp hlc.Stamp) (chat.Room, int64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return chat.Room{}, 0, err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.QueryContext(ctx, `SELECT `+roomColumns+` FROM rooms WHERE room_id = ?`, id)
+	if err != nil {
+		return chat.Room{}, 0, err
+	}
+	found, err := scanRooms(rows)
+	rows.Close()
+	if err != nil {
+		return chat.Room{}, 0, err
+	}
+	if len(found) == 0 {
+		return chat.Room{}, 0, ErrNotFound
+	}
+	r := found[0]
+	r.State = chat.RoomDeleted
+	r.Updated = stamp
+	// The clock issued this stamp after observing every stamp this node holds,
+	// so it is later than the boundary already stored, if there is one.
+	r.Purged = stamp
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE rooms SET state = ?, updated = ?, purged = ? WHERE room_id = ?`,
+		string(r.State), r.Updated.String(), stampText(r.Purged), r.ID); err != nil {
+		return chat.Room{}, 0, err
+	}
+	n, err := purgeMessages(ctx, tx, r.ID, r.Purged)
+	if err != nil {
+		return chat.Room{}, 0, err
+	}
+	return r, n, tx.Commit()
+}
+
+// stampText is how a stamp that may be unset is stored: the empty string, so
+// that an older row and a never-set field read the same way, rather than the
+// "0.0." the zero stamp's String produces.
+func stampText(s hlc.Stamp) string {
+	if s.IsZero() {
+		return ""
+	}
+	return s.String()
 }
 
 // Room returns one room by id, tombstones included: a caller replicating state
@@ -129,8 +247,7 @@ func (s *Store) RoomByName(ctx context.Context, name string) (chat.Room, error) 
 }
 
 func (s *Store) room(ctx context.Context, where string, arg any) (chat.Room, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT room_id, name, topic, state, created_by, created_at, updated FROM rooms `+where, arg)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+roomColumns+` FROM rooms `+where, arg)
 	if err != nil {
 		return chat.Room{}, err
 	}
@@ -149,7 +266,7 @@ func (s *Store) room(ctx context.Context, where string, arg any) (chat.Room, err
 // hidden.
 func (s *Store) Rooms(ctx context.Context) ([]chat.Room, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT room_id, name, topic, state, created_by, created_at, updated FROM rooms
+		SELECT `+roomColumns+` FROM rooms
 		WHERE state <> ?
 		ORDER BY created_at DESC, room_id`, string(chat.RoomDeleted))
 	if err != nil {
@@ -164,7 +281,7 @@ func (s *Store) Rooms(ctx context.Context) ([]chat.Room, error) {
 // would be handed straight back by whichever peer still held it live.
 func (s *Store) RoomsAll(ctx context.Context) ([]chat.Room, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT room_id, name, topic, state, created_by, created_at, updated FROM rooms
+		SELECT `+roomColumns+` FROM rooms
 		ORDER BY created_at DESC, room_id`)
 	if err != nil {
 		return nil, err
@@ -182,8 +299,7 @@ func (s *Store) SetRoomMeta(ctx context.Context, id, name, topic string, state c
 	}
 	defer tx.Rollback()
 
-	rows, err := tx.QueryContext(ctx, `
-		SELECT room_id, name, topic, state, created_by, created_at, updated FROM rooms WHERE room_id = ?`, id)
+	rows, err := tx.QueryContext(ctx, `SELECT `+roomColumns+` FROM rooms WHERE room_id = ?`, id)
 	if err != nil {
 		return chat.Room{}, err
 	}
@@ -230,14 +346,15 @@ func scanRooms(rows *sql.Rows) ([]chat.Room, error) {
 	out := []chat.Room{}
 	for rows.Next() {
 		var r chat.Room
-		var state, updated string
+		var state, updated, purged string
 		var createdAt int64
-		if err := rows.Scan(&r.ID, &r.Name, &r.Topic, &state, &r.CreatedBy, &createdAt, &updated); err != nil {
+		if err := rows.Scan(&r.ID, &r.Name, &r.Topic, &state, &r.CreatedBy, &createdAt, &updated, &purged); err != nil {
 			return nil, err
 		}
 		r.State = chat.RoomState(state)
 		r.CreatedAt = time.UnixMilli(createdAt)
 		r.Updated, _ = hlc.ParseStamp(updated)
+		r.Purged, _ = hlc.ParseStamp(purged)
 		out = append(out, r)
 	}
 	return out, rows.Err()

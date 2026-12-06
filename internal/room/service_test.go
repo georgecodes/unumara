@@ -988,12 +988,14 @@ func TestDeleteRoomRetiresItsAgentsAndPresence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	before, err := s.Messages(ctx, r.ID, hlc.Stamp{}, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
 
 	if err := s.DeleteRoom(ctx, r.ID); err != nil {
+		t.Fatal(err)
+	}
+	// The transcript is emptied by the deletion, so "nothing was appended" is
+	// read off this node's own stream rather than the room's message count.
+	before, err := s.Store().Streams(ctx)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Agent(ctx, a.ID); !errors.Is(err, ErrAgentDeleted) {
@@ -1014,12 +1016,12 @@ func TestDeleteRoomRetiresItsAgentsAndPresence(t *testing.T) {
 	if err := s.Leave(ctx, r.ID, bot); err != nil {
 		t.Errorf("leaving a deleted room: %v", err)
 	}
-	after, err := s.Messages(ctx, r.ID, hlc.Stamp{}, 0)
+	after, err := s.Store().Streams(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(after) != len(before) {
-		t.Errorf("leaving a deleted room appended to its log: %d entries, was %d", len(after), len(before))
+	if after["node1"] != before["node1"] {
+		t.Errorf("leaving a deleted room appended to the log: stream %+v, was %+v", after["node1"], before["node1"])
 	}
 }
 
@@ -1092,22 +1094,64 @@ func TestApplyRoomTombstoneRetiresLocalAgents(t *testing.T) {
 }
 
 // Creating a room of a deleted room's name brings the room back: the id is the
-// name, so it can be nothing else. It comes back open and usable.
-func TestRecreatingADeletedRoomRevivesIt(t *testing.T) {
+// name, so it can be nothing else. It comes back open, usable, and empty — the
+// deletion destroyed the transcript, and the record it comes back with says
+// so, which is what makes every other node destroy its copy too.
+func TestRecreatingADeletedRoomRevivesItEmpty(t *testing.T) {
 	s, ctx := newTest(t)
 	r := mustRoom(t, s, ctx, "lounge")
+	if _, err := s.Post(ctx, r.ID, human("alice"), "old news"); err != nil {
+		t.Fatal(err)
+	}
 	if err := s.DeleteRoom(ctx, r.ID); err != nil {
 		t.Fatal(err)
 	}
+	tomb, err := s.RoomRecord(ctx, r.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tomb.Purged.IsZero() || tomb.Purged != tomb.Updated {
+		t.Errorf("tombstone purged = %s, updated = %s; want the deletion's own stamp", tomb.Purged, tomb.Updated)
+	}
+
+	all := s.Subscribe("")
+	defer all.Close()
 	again := mustRoom(t, s, ctx, "lounge")
 	if again.ID != r.ID {
 		t.Fatalf("recreated id %q, want %q", again.ID, r.ID)
 	}
+	if again.Purged != tomb.Purged {
+		t.Errorf("recreated room purged = %s, want the deletion's %s carried forward", again.Purged, tomb.Purged)
+	}
+	var announced *chat.Room
+	for _, ev := range drain(all) {
+		if ev.Kind == EventRoom && ev.RoomInfo != nil && ev.RoomInfo.ID == r.ID {
+			announced = ev.RoomInfo
+		}
+	}
+	if announced == nil || announced.Purged != tomb.Purged {
+		t.Errorf("the recreation was published as %+v; peers need the purge boundary on it", announced)
+	}
+
 	got, err := s.Room(ctx, r.ID)
 	if err != nil || got.State != chat.RoomOpen {
 		t.Fatalf("Room = %+v, %v; want it open", got, err)
 	}
+	snap, err := s.Snapshot(ctx, r.ID, Page{}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Messages) != 0 {
+		t.Errorf("the recreated room came back with its old transcript: %+v", snap.Messages)
+	}
 	if _, err := s.Post(ctx, r.ID, human("alice"), "back again"); err != nil {
-		t.Errorf("posting to the revived room: %v", err)
+		t.Fatalf("posting to the revived room: %v", err)
+	}
+	snap, err = s.Snapshot(ctx, r.ID, Page{}, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Messages) != 1 || snap.Messages[0].Text != "back again" {
+		t.Errorf("messages after the first new post = %+v, want just it", snap.Messages)
 	}
 }
