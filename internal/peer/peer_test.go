@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -48,6 +47,28 @@ type node struct {
 	// built and before the peer could possibly have read it — the exact
 	// window a link has to cover between catching up and streaming.
 	afterSync atomic.Pointer[func()]
+	// warnings collects everything this node logged at WARN or above, so a
+	// test can assert that a peer's traffic gave it nothing to complain about.
+	warnings *logBuffer
+}
+
+// logBuffer is a slog sink safe for the server goroutines that write to it
+// while the test goroutine reads.
+type logBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *logBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *logBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 // sever makes a node unreachable to peers and drops the connections it is
@@ -88,13 +109,17 @@ func newNodeWith(t *testing.T, name string, auth *Authority) *node {
 	if err != nil {
 		t.Fatal(err)
 	}
-	quiet := slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelError}))
+	// Warnings are kept rather than discarded: some tests assert that a node
+	// had nothing to complain about, and a warning is how this code reports a
+	// peer sending it something it must refuse.
+	warnings := &logBuffer{}
+	quiet := slog.New(slog.NewTextHandler(warnings, &slog.HandlerOptions{Level: slog.LevelWarn}))
 	svc, err := room.New(st, id, time.Minute, quiet)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	n := &node{t: t, name: name, svc: svc}
+	n := &node{t: t, name: name, svc: svc, warnings: warnings}
 	n.reachable.Store(true)
 	n.mgr = NewManager(svc, key, "", auth, quiet)
 
@@ -1766,6 +1791,101 @@ func TestNothingIsLostBetweenCatchUpAndPushing(t *testing.T) {
 			return slices.Contains(barn.texts(rm.ID), text)
 		})
 	}
+}
+
+// A message learned from one peer must not be forwarded to the node that wrote
+// it. The author is the sole writer of its own stream and refuses every entry
+// of it from anyone else, so the forward is not merely redundant — it is a
+// warning in the author's log for every message it ever posted, each time the
+// mesh relays one. Skipping what came *from* a peer is not enough: in a
+// three-node mesh, bravo's message reaches charlie via alpha, so From names
+// alpha and the old rule let it through to bravo.
+//
+// Each live path from charlie to bravo is tried on its own, with the links
+// arranged so it is the only one: the event stream bravo pulls from charlie,
+// and the push charlie makes to bravo. One path at a time is what makes the
+// negative assertion exact. A marker posted on charlie after the relayed
+// message travels the same path in order, so once bravo holds the marker, the
+// forbidden forward — had there been one — had already arrived and been
+// refused.
+func TestARelayedMessageIsNotForwardedToItsAuthor(t *testing.T) {
+	const refusal = "refusing a message attributed to this node"
+
+	// link arranges the cluster: bravo is the author, alpha the relay, charlie
+	// the node under test. Only the managers it starts dial anyone, and a
+	// manager that is never started learns nothing from gossip either, so the
+	// links are exactly the ones named here.
+	run := func(t *testing.T, link func(ctx context.Context, alpha, bravo, charlie *node)) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		alpha, bravo, charlie := newNode(t, "alpha"), newNode(t, "bravo"), newNode(t, "charlie")
+		rm, err := bravo.svc.CreateRoom(ctx, "lounge", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		link(ctx, alpha, bravo, charlie)
+
+		for _, n := range []*node{alpha, charlie} {
+			eventually(t, n.name+" to learn the room", func() bool {
+				_, err := n.svc.Room(ctx, rm.ID)
+				return err == nil
+			})
+		}
+		// A message either way proves the live path is up before the test
+		// relies on it.
+		bravo.post(rm.ID, "marina", "hello from bravo")
+		eventually(t, "charlie to hear bravo", func() bool {
+			return slices.Contains(charlie.texts(rm.ID), "hello from bravo")
+		})
+
+		// Charlie learns a message of bravo's from alpha. This is exactly what
+		// alpha's push would do on arrival; the wire is skipped because a
+		// message bravo had really posted would already have reached charlie
+		// over its live link to bravo, leaving alpha nothing new to relay —
+		// the relay only wins that race under load, which is what made this
+		// a warning in a real cluster's log and not a test failure. Whether
+		// bravo holds the message is immaterial to what charlie does with it.
+		relayed := chat.Message{
+			Node: bravo.nodeID(), Seq: 50, Room: rm.ID,
+			Stamp: hlc.Stamp{Wall: time.Now().UnixMilli(), Node: bravo.nodeID()},
+			Kind:  chat.KindChat, Author: "marina", AuthorKind: chat.AuthorHuman,
+			Text: "relayed through alpha", Mentions: []string{},
+		}
+		if ok, err := charlie.svc.ApplyRemote(ctx, relayed, alpha.nodeID()); err != nil || !ok {
+			t.Fatalf("charlie applying the relayed message: ok=%v err=%v", ok, err)
+		}
+
+		charlie.post(rm.ID, "george", "marker")
+		eventually(t, "bravo to receive charlie's marker", func() bool {
+			return slices.Contains(bravo.texts(rm.ID), "marker")
+		})
+
+		if logged := bravo.warnings.String(); strings.Contains(logged, refusal) {
+			t.Errorf("bravo was handed its own message back:\n%s", logged)
+		}
+		// The relayed message is bravo's to write; charlie holding a copy
+		// bravo never wrote is the test's doing, not a leak.
+		if slices.Contains(bravo.texts(rm.ID), "relayed through alpha") {
+			t.Error("bravo stored a message attributed to it that it never wrote")
+		}
+	}
+
+	t.Run("pull", func(t *testing.T) {
+		// bravo dials both, so the only path from charlie to bravo is the
+		// event stream bravo pulls from charlie: Handler.handleEvents.
+		run(t, func(ctx context.Context, alpha, bravo, charlie *node) {
+			bravo.start(ctx, alpha, charlie)
+		})
+	})
+	t.Run("push", func(t *testing.T) {
+		// alpha and charlie dial bravo, which never dials, so the only path
+		// from charlie to bravo is charlie's push: Link.collect.
+		run(t, func(ctx context.Context, alpha, bravo, charlie *node) {
+			alpha.start(ctx, bravo)
+			charlie.start(ctx, bravo)
+		})
+	})
 }
 
 // A template saved on one node is usable from every other, survives a

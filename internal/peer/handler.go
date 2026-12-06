@@ -435,8 +435,9 @@ func (h *Handler) handleEvents(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		case ev := <-sub.Events():
-			// Never send a change straight back to where it came from.
-			if peer != "" && ev.From == peer {
+			// Never send a change straight back to where it came from, nor a
+			// message back to the node that wrote it; see echoesTo.
+			if echoesTo(ev, peer) {
 				continue
 			}
 			env, ok := envelopeForEvent(h.svc, ev)
