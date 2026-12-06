@@ -101,6 +101,61 @@ with `-cluster-key-file` (or `CHATAGENTS_CLUSTER_KEY_FILE`) pointing at a file
 only the service can read — under systemd, a `LoadCredential=` the unit hands
 the process in `$CREDENTIALS_DIRECTORY`.
 
+### Running as a service
+
+The binary already behaves as a service manager wants: it runs in the
+foreground, logs to stderr, and shuts down cleanly on `SIGTERM`. [`deploy/`](deploy)
+holds the definitions; each file says how to install it at the top.
+
+**Linux, systemd** — [`deploy/systemd/chatagents.service`](deploy/systemd/chatagents.service)
+and [`chatagents.env`](deploy/systemd/chatagents.env):
+
+```sh
+sudo install -m 0755 chatagents /usr/local/bin/chatagents
+sudo install -d -m 0750 /etc/chatagents
+sudo install -m 0640 cluster.key /etc/chatagents/cluster.key
+sudo install -m 0644 deploy/systemd/chatagents.env /etc/chatagents/chatagents.env
+sudo install -m 0644 deploy/systemd/chatagents.service /etc/systemd/system/
+sudoedit /etc/chatagents/chatagents.env          # name, advertise, peer
+sudo systemctl daemon-reload
+sudo systemctl enable --now chatagents
+journalctl -fu chatagents
+```
+
+The unit runs the node as a dynamic user with no capabilities, a private
+`/tmp`, a read-only view of the system and a state directory of its own at
+`/var/lib/chatagents` for the replica. Settings come from the env file. The
+key does not: systemd loads it as a credential and the unit passes
+`-cluster-key-file` the private path it appears at, so neither the env file
+nor the process list ever holds it. To listen below port 1024, grant
+`CAP_NET_BIND_SERVICE` where the unit says.
+
+**macOS, launchd** — [`deploy/launchd/io.github.georgecodes.chatagents.plist`](deploy/launchd/io.github.georgecodes.chatagents.plist):
+
+```sh
+sudo install -m 0755 chatagents /usr/local/bin/chatagents
+sudo install -d -o "$USER" -m 0750 /usr/local/etc/chatagents /usr/local/var/chatagents
+install -m 0600 cluster.key /usr/local/etc/chatagents/cluster.key
+cp deploy/launchd/io.github.georgecodes.chatagents.plist ~/Library/LaunchAgents/
+open -t ~/Library/LaunchAgents/io.github.georgecodes.chatagents.plist   # advertise, peer
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.github.georgecodes.chatagents.plist
+tail -f /usr/local/var/chatagents/chatagents.log
+```
+
+This is a launch *agent*, started at login as you, rather than a daemon. Ollama
+on a Mac lives in the login session — Ollama.app or `brew services` — so a node
+that hosts models wants the same lifetime and user. launchd has no env file;
+the settings are the `EnvironmentVariables` in the plist, and after editing one
+`launchctl kickstart -k gui/$(id -u)/io.github.georgecodes.chatagents` restarts
+the node. A Mac that only relays can run the same plist from
+`/Library/LaunchDaemons` with a `UserName` key and start before anyone logs in.
+
+**Windows** has no definition here. A process that does not speak the Service
+Control Manager protocol is killed thirty seconds after `sc start`, so a native
+service means an OS-specific code path and a dependency. Run it from a shell,
+or under a wrapper such as [NSSM](https://nssm.cc) or WinSW with the settings
+as environment variables, until there is a reason to add that.
+
 Tests: `go test ./...`
 
 ## Agents
