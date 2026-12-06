@@ -233,4 +233,19 @@ CREATE INDEX prompts_by_name ON prompts (name COLLATE NOCASE);
 ALTER TABLE agents ADD COLUMN prompt TEXT NOT NULL DEFAULT '';
 ALTER TABLE agent_templates ADD COLUMN prompt TEXT NOT NULL DEFAULT '';
 `,
+	// 9 — deleting a room destroys its transcript
+	//
+	// A deletion used to leave the room's messages in place, unreadable, and
+	// recreating the name brought every one of them back. They cannot simply
+	// be removed: a message's (node, seq) is a slot in its origin's stream,
+	// and catch-up walks each stream by a single contiguous watermark that
+	// assumes no gaps, so a peer that found a hole would ask for it forever.
+	// Instead the rows are kept and emptied — kind 'purged', no text, no
+	// author — and the room record carries the stamp of the deletion as its
+	// purge boundary, so every replica erases the same history whenever it
+	// hears of it: one that was offline at the time, and one that only ever
+	// sees the recreated room. See store.DeleteRoom.
+	`
+ALTER TABLE rooms ADD COLUMN purged TEXT NOT NULL DEFAULT '';
+`,
 }

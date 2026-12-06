@@ -205,12 +205,14 @@ func (s *Service) SetRoomMeta(ctx context.Context, id, name, topic string, state
 // another node's behalf and a home node that is offline right now catches up
 // when it next can. Deleting twice is not an error.
 //
-// The transcript is kept. Removing a room's messages would punch holes in
-// their origins' streams, and catch-up is a per-origin watermark that assumes
-// every node's log is gapless: a peer that found the hole would ask for the
-// missing range forever. The rows are unreadable through the API once the
-// room is gone, and because a room's id is a hash of its name, recreating the
-// room under the same name brings its history back with it.
+// The transcript is destroyed with it, on every node. Removing the rows is
+// not possible — each is a slot in its origin's stream, and catch-up is a
+// per-origin watermark that assumes every stream is gapless — so they are
+// emptied in place instead, and the tombstone carries the stamp of the
+// deletion as the boundary every replica empties up to, including one that
+// was offline and one that only ever sees the room recreated under the same
+// name. See store.DeleteRoom. A recreated room therefore starts empty, which
+// is what deleting it meant.
 func (s *Service) DeleteRoom(ctx context.Context, id string) error {
 	r, err := s.store.Room(ctx, id)
 	if err != nil {
@@ -220,11 +222,11 @@ func (s *Service) DeleteRoom(ctx context.Context, id string) error {
 		return nil // already gone; saying so twice is not an error
 	}
 	s.retireAgentsIn(ctx, id)
-	r, err = s.store.SetRoomMeta(ctx, id, "", "", chat.RoomDeleted, s.clock.Now())
+	r, purged, err := s.store.DeleteRoom(ctx, id, s.clock.Now())
 	if err != nil {
 		return err
 	}
-	s.log.Info("room deleted", "room", r.ID, "name", r.Name)
+	s.log.Info("room deleted", "room", r.ID, "name", r.Name, "messages_purged", purged)
 	s.publish(Event{Kind: EventRoom, Room: r.ID, RoomInfo: &r})
 	s.clearPresence(ctx, id)
 	return nil
@@ -467,6 +469,15 @@ func (s *Service) ApplyRoom(ctx context.Context, r chat.Room, from string) (bool
 	changed, err := s.store.UpsertRoom(ctx, r)
 	if err != nil || !changed {
 		return false, err
+	}
+	// Act on, and publish, what is now held rather than what was handed over.
+	// The two differ when the record lost on its stamp but carried a purge
+	// boundary this replica lacked: the store took the boundary and nothing
+	// else, so the room's state is still the stored one — a tombstone that
+	// lost to a newer recreation must not retire anybody's agents — and the
+	// merged record is the one peers need to see.
+	if r, err = s.store.Room(ctx, r.ID); err != nil {
+		return true, err
 	}
 	s.log.Info("room learned from peer", "room", r.ID, "name", r.Name, "state", r.State, "peer", from)
 	if r.State.Gone() {

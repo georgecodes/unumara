@@ -181,13 +181,22 @@ store produces a message no subscriber ever hears about.
 - **A room's id is a hash of its name** (`store.RoomID`). Two nodes that each
   seed a `lounge` get one room. Names are otherwise labels: duplicates are
   refused locally, never when a peer sends one.
-- **A deleted room is a tombstone state, and its messages stay.** `deleted` is
-  a `RoomState` rather than a column so an older build still accepts the
-  record. Every node retires its *own* agents in the room when the tombstone
-  reaches it (`ApplyRoom`), which is how a deletion takes remote agents with it
-  without writing another node's records. The log rows are never removed:
-  catch-up walks each origin's stream by watermark and assumes it is gapless,
-  so a hole would be asked for forever. Recreating the name revives the id.
+- **A deleted room is a tombstone state, and its messages are emptied, never
+  removed.** `deleted` is a `RoomState` rather than a column so an older build
+  still accepts the record. Every node retires its *own* agents in the room
+  when the tombstone reaches it (`ApplyRoom`), which is how a deletion takes
+  remote agents with it without writing another node's records. The log rows
+  are never removed: catch-up walks each origin's stream by watermark and
+  assumes it is gapless, so a hole would be asked for forever. Instead
+  `store.DeleteRoom` rewrites each row as `KindPurged` with no content, and
+  records the deletion's stamp on the room as `Purged`, the boundary every
+  replica empties up to. The boundary replicates with the record, is kept by
+  `CreateRoom` when the name is reused (the id is the name, so the recreated
+  room would otherwise come back full on any node that missed the tombstone),
+  merges by max rather than last-writer-wins so an older build's edit cannot
+  retract it, and is applied again by `InsertRemote` to any message a laggard
+  still holds in full. Every room read filters `KindPurged`; only `Range` and
+  the stream watermarks see those rows.
 - **Reading a room registers nothing**, which is what makes an observer
   invisible to agents — they are absent from the participant list and therefore
   from the prompt. `TestAnObserverIsNotInTheSystemPrompt` asserts that against

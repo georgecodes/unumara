@@ -1333,6 +1333,45 @@ func TestDeleteRoom(t *testing.T) {
 	h.expect(http.MethodDelete, "/api/rooms/"+keep.ID, nil, http.StatusUnauthorized, nil)
 }
 
+// Deleting a room destroys its transcript, so a room created afterwards under
+// the same name — and therefore the same id — starts empty, and says on its
+// record what was destroyed.
+func TestDeleteRoomDestroysItsTranscript(t *testing.T) {
+	h := newHarness(t)
+	h.join("alice")
+	rm := h.room("lounge")
+	h.expect(http.MethodPost, "/api/rooms/"+rm.ID+"/messages",
+		map[string]string{"text": "last words"}, http.StatusCreated, nil)
+	h.expect(http.MethodDelete, "/api/rooms/"+rm.ID, nil, http.StatusNoContent, nil)
+
+	again := h.room("lounge")
+	if again.ID != rm.ID {
+		t.Fatalf("recreated id %q, want %q", again.ID, rm.ID)
+	}
+	if again.Purged.IsZero() {
+		t.Error("the recreated room carries no purge boundary")
+	}
+	var snap room.Snapshot
+	h.expect(http.MethodGet, "/api/rooms/"+rm.ID, nil, http.StatusOK, &snap)
+	if len(snap.Messages) != 0 || snap.Room.Purged != again.Purged {
+		t.Errorf("snapshot of the recreated room = %+v; want no messages and the boundary", snap)
+	}
+	var page struct {
+		Messages []chat.Message `json:"messages"`
+	}
+	h.expect(http.MethodGet, "/api/rooms/"+rm.ID+"/messages", nil, http.StatusOK, &page)
+	if len(page.Messages) != 0 {
+		t.Errorf("the old transcript came back with the room: %+v", page.Messages)
+	}
+
+	h.expect(http.MethodPost, "/api/rooms/"+rm.ID+"/messages",
+		map[string]string{"text": "clean slate"}, http.StatusCreated, nil)
+	h.expect(http.MethodGet, "/api/rooms/"+rm.ID+"/messages", nil, http.StatusOK, &page)
+	if len(page.Messages) != 1 || page.Messages[0].Text != "clean slate" {
+		t.Errorf("messages after the first new post = %+v, want just it", page.Messages)
+	}
+}
+
 // A browser in the room hears the deletion on its stream as a room event in
 // the deleted state, which is what moves it out.
 func TestDeletedRoomIsAnnouncedOnItsStream(t *testing.T) {

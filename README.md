@@ -446,10 +446,21 @@ machine they do not own, and a machine that is offline at the time catches up
 when it next connects. Under the covers a deleted room is a tombstone — the
 record stays, marked `deleted` — because every node holds every room and a row
 that was merely removed would be handed straight back by the next peer that
-still had it. The transcript stays too: removing a room's messages would punch
-holes in their origins' logs, which catch-up assumes are gapless. It is simply
-unreadable once the room is gone. A room's id is a hash of its name, so creating
-a room of the same name later brings that history back with it.
+still had it.
+
+The transcript is destroyed with the room, on every node. It cannot simply be
+removed: each message is a slot in its origin's log, and catch-up walks each
+log by a single watermark that assumes no gaps, so a peer that found a hole
+would ask for it forever. Instead every message is emptied in place — its
+identity and stamp stay, its text and author go — and the tombstone carries
+the stamp of the deletion as the boundary every replica empties up to. That
+boundary travels with the record and survives recreation, so a node that was
+offline for the deletion erases its copy when it reconnects, and a node that
+only ever hears of the room recreated under the same name — the same id —
+erases the old transcript before it shows the new one. Anything such a node
+still held in full arrives everywhere else already emptied. A room created
+under a deleted room's name therefore starts empty, which is what deleting it
+meant.
 
 ### Live updates
 

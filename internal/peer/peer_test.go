@@ -2041,6 +2041,8 @@ func TestRoomDeletionReplicatesAndRetiresRemoteAgents(t *testing.T) {
 
 // Recreating a deleted room on one node brings it back on all of them: the
 // recreation is a newer record for the same id and wins over the tombstone.
+// It comes back empty everywhere — the deletion destroyed the transcript on
+// every node — and the first new message is the whole of its history.
 func TestRecreatedRoomReplicatesOverItsTombstone(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -2052,6 +2054,11 @@ func TestRecreatedRoomReplicatesOverItsTombstone(t *testing.T) {
 	eventually(t, "barn to learn the room", func() bool {
 		_, err := barn.svc.Room(ctx, rm.ID)
 		return err == nil
+	})
+	studio.post(rm.ID, "alice", "first life")
+	barn.post(rm.ID, "bob", "same life")
+	eventually(t, "both to hold both messages", func() bool {
+		return len(studio.texts(rm.ID)) == 2 && len(barn.texts(rm.ID)) == 2
 	})
 	if err := studio.svc.DeleteRoom(ctx, rm.ID); err != nil {
 		t.Fatal(err)
@@ -2068,10 +2075,84 @@ func TestRecreatedRoomReplicatesOverItsTombstone(t *testing.T) {
 	if again.ID != rm.ID {
 		t.Fatalf("recreated id %q, want %q", again.ID, rm.ID)
 	}
+	if again.Purged.IsZero() {
+		t.Error("the recreated room carries no purge boundary, so a node that missed the deletion would keep the old transcript")
+	}
 	eventually(t, "studio to see the room back", func() bool {
 		got, err := studio.svc.Room(ctx, rm.ID)
 		return err == nil && got.State == chat.RoomOpen && got.Topic == "second life"
 	})
+	barn.post(rm.ID, "bob", "fresh start")
+	eventually(t, "both to hold only the new message", func() bool {
+		return slices.Equal(studio.texts(rm.ID), []string{"fresh start"}) &&
+			slices.Equal(barn.texts(rm.ID), []string{"fresh start"})
+	})
+}
+
+// A node that was cut off for a deletion still holds the transcript in full,
+// and may even have added to it. When it reconnects — to a room that has since
+// been recreated, so it never sees the tombstone at all — it erases what it
+// holds, and what it offers the others arrives emptied. The streams stay
+// gapless throughout: every row is still there, just with nothing in it.
+func TestADeletedTranscriptStaysDeletedOnANodeThatMissedIt(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	studio, barn := newNode(t, "studio"), newNode(t, "barn")
+	rm, _ := studio.svc.CreateRoom(ctx, "lounge", "")
+	studio.start(ctx, barn)
+	barn.start(ctx, studio)
+	eventually(t, "barn to learn the room", func() bool {
+		_, err := barn.svc.Room(ctx, rm.ID)
+		return err == nil
+	})
+	studio.post(rm.ID, "alice", "before")
+	barn.post(rm.ID, "bob", "also before")
+	eventually(t, "both to hold both messages", func() bool {
+		return len(studio.texts(rm.ID)) == 2 && len(barn.texts(rm.ID)) == 2
+	})
+
+	barn.sever()
+	time.Sleep(100 * time.Millisecond)
+	// Studio never hears this before the deletion; it is stamped before it
+	// all the same, so it belongs to the destroyed transcript.
+	barn.post(rm.ID, "bob", "into the void")
+	time.Sleep(5 * time.Millisecond) // a later millisecond, so the ordering is not left to a tie-break
+	if err := studio.svc.DeleteRoom(ctx, rm.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := studio.svc.CreateRoom(ctx, "lounge", "second life"); err != nil {
+		t.Fatal(err)
+	}
+	studio.post(rm.ID, "alice", "fresh")
+	barn.heal()
+
+	eventually(t, "barn to see the recreated room with only the new message", func() bool {
+		got, err := barn.svc.Room(ctx, rm.ID)
+		return err == nil && got.Topic == "second life" && slices.Equal(barn.texts(rm.ID), []string{"fresh"})
+	})
+	eventually(t, "studio to hold only the new message once barn has caught it up", func() bool {
+		streams, _ := studio.svc.Store().Streams(ctx)
+		return streams[barn.nodeID()].Contiguous == 2 && slices.Equal(studio.texts(rm.ID), []string{"fresh"})
+	})
+
+	// Barn's two rows reached studio — the stream is complete — but emptied,
+	// the one studio had already purged and the one it only heard of now.
+	for _, n := range []*node{studio, barn} {
+		rows, err := n.svc.Store().Range(ctx, barn.nodeID(), 0, 0)
+		if err != nil || len(rows) != 2 {
+			t.Fatalf("%s holds %d of barn's rows (%v), want 2", n.name, len(rows), err)
+		}
+		for _, m := range rows {
+			if m.Kind != chat.KindPurged || m.Text != "" || m.Author != "" {
+				t.Errorf("%s still holds barn's row %d in full: %+v", n.name, m.Seq, m)
+			}
+		}
+		got, err := n.svc.RoomRecord(ctx, rm.ID)
+		if err != nil || got.Purged.IsZero() {
+			t.Errorf("%s's room record = %+v, %v; want the purge boundary on it", n.name, got, err)
+		}
+	}
 }
 
 // A saved system prompt is replicated like a template: usable from every

@@ -413,9 +413,15 @@ paths:
         a machine that is offline catches up when it is next seen. The record
         becomes a tombstone — a room in the `deleted` state — rather than being
         removed, because a removed row would be handed straight back by the
-        next peer that still held it. Its transcript stays in each replica but
-        is no longer readable; a room created later under the same name has the
-        same id, and so picks that history back up. Deleting a room twice is
+        next peer that still held it.
+
+        Its transcript is destroyed on every node. Each message is emptied in
+        place rather than removed, so that the per-node sequence numbers stay
+        gapless for replication, and the record carries the stamp of the
+        deletion as `purged`: every replica empties what it holds from before
+        that stamp whenever the record reaches it, including one that was
+        offline at the time. A room created later under the same name has the
+        same id, inherits `purged`, and starts empty. Deleting a room twice is
         not an error.
       responses:
         '204':
@@ -1378,6 +1384,14 @@ components:
           format: date-time
         updated:
           $ref: '#/components/schemas/Stamp'
+        purged:
+          allOf:
+            - $ref: '#/components/schemas/Stamp'
+          description: |
+            The stamp of the room's most recent deletion. Every message stamped
+            before it has been destroyed on every node, and a room recreated
+            under the name carries it forward. Absent for a room that has never
+            been deleted.
 
     Message:
       type: object

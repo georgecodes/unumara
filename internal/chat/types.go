@@ -25,6 +25,12 @@ const (
 	// KindNotice is the room talking about itself: joins, departures,
 	// closures. Authored by AuthorSystem.
 	KindNotice Kind = "notice"
+	// KindPurged is a message whose content has been destroyed because its
+	// room was deleted. The row survives because its (node, seq) is a slot in
+	// its origin's stream, and catch-up assumes every stream is gapless; what
+	// it said and who said it are gone. No read of a room returns one — only
+	// replication ever sees them. See store.DeleteRoom.
+	KindPurged Kind = "purged"
 )
 
 // AuthorKind distinguishes who is speaking, so a client can style an agent
@@ -153,6 +159,13 @@ type Room struct {
 	// Updated stamps the metadata above, so a concurrent rename or closure
 	// from two nodes settles the same way on all of them.
 	Updated hlc.Stamp `json:"updated"`
+	// Purged is the stamp of the room's most recent deletion. Every message
+	// stamped before it has been destroyed on every replica (see
+	// store.DeleteRoom), and a recreated room carries it forward so that a
+	// node which only ever hears of the new room still erases the old one's
+	// transcript. It only advances: a record without one, from a build that
+	// predates the field, cannot move it back. Zero for a room never deleted.
+	Purged hlc.Stamp `json:"purged,omitzero"`
 }
 
 // Participant is someone present in a room, on some node.
