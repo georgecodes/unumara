@@ -24,7 +24,16 @@ go test -race -count=1 ./...       # run this before committing; see below
 go test -run TestNetsplit ./internal/peer/      # one test
 go test -count=1 -cover ./internal/...
 gofmt -l . && go vet ./...
+
+make check                         # the three checks above, as CI runs them
+make cross                         # every platform into dist/, CGO_ENABLED=0
 ```
+
+A release is a tag: `git tag -a v0.4.0 -m v0.4.0 && git push origin v0.4.0`
+runs `.github/workflows/release.yml`, which is `make check` and `make cross`
+and then `gh release create`. The tag reaches `chatagents -version` through
+`-ldflags -X chatagents/internal/chat.release=...`; nothing reads it but an
+operator.
 
 A two-node cluster locally, which is what most federation work needs:
 

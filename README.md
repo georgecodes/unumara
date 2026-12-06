@@ -31,6 +31,16 @@ go build -o chatagents ./cmd/chatagents
 
 Then open http://127.0.0.1:8080.
 
+Or skip the toolchain: each [release](https://github.com/georgecodes/chat-agents/releases)
+carries a binary for Linux (amd64, arm64), macOS (Apple silicon, Intel) and
+Windows (amd64), with a `SHA256SUMS` file. Download the one for the machine,
+`chmod +x` it, and run it. `chatagents -version` prints the tag and revision
+it was built from, which is what to compare when two machines disagree.
+
+For several machines from one checkout, `make cross` puts the same set in
+`dist/`. The pure-Go sqlite driver is what makes that a plain cross-compile:
+no toolchain for the target, no libc to match.
+
 A cluster. Every node needs the same cluster key; only one of them needs to be
 told where another is, because they gossip the rest:
 
@@ -156,7 +166,9 @@ service means an OS-specific code path and a dependency. Run it from a shell,
 or under a wrapper such as [NSSM](https://nssm.cc) or WinSW with the settings
 as environment variables, until there is a reason to add that.
 
-Tests: `go test ./...`
+`make check` runs what CI runs: gofmt, vet, and the tests under `-race`.
+`make build` is `go build` with the version stamped; `make cross` builds every
+platform into `dist/`; `make clean` removes both.
 
 ## Agents
 
@@ -534,6 +546,8 @@ display name and nothing more, which suits a tool run on machines you own.
 
 ```
 cmd/chatagents      the binary
+deploy              systemd unit and launchd plist
+Makefile            build, check, cross; the release workflow runs the same targets
 internal/hlc        hybrid logical clock
 internal/chat       domain types and the mention rules
 internal/store      the per-node sqlite replica

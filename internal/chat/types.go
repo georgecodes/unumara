@@ -381,10 +381,23 @@ type AgentStatus struct {
 	Waiting string `json:"waiting,omitempty"`
 }
 
+// release is the tag a release build was made from, set by the Makefile with
+// -ldflags -X. Empty in a plain `go build`, which is then described by its
+// revision alone.
+var release string
+
 // Version reports this build, taken from the version control stamp the Go
-// toolchain embeds. It is for an operator to compare between machines; nothing
-// behaves differently because of it.
+// toolchain embeds and, in a release build, the tag. It is for an operator to
+// compare between machines; nothing behaves differently because of it.
 func Version() string {
+	v := revision()
+	if release != "" {
+		v = release + " (" + v + ")"
+	}
+	return v
+}
+
+func revision() string {
 	info, ok := debug.ReadBuildInfo()
 	if !ok {
 		return "unknown"
