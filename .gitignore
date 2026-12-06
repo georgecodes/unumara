@@ -22,8 +22,9 @@ Thumbs.db
 .idea/
 .vscode/
 
-# Built binary (new layout)
+# Built binary (new layout), and the cross-compiled set from `make cross`
 /chatagents
+/dist/
 
 # Cluster secrets. The key authenticates every peer link, so it must never be
 # committed — and a wildcard rather than one filename, because the next one
