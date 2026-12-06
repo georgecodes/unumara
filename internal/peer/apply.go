@@ -58,6 +58,31 @@ func applyEnvelope(ctx context.Context, mgr *Manager, env Envelope, from string)
 	return false, fmt.Errorf("unknown envelope kind %q", env.Kind)
 }
 
+// echoesTo reports whether sending ev to the given peer would only hand it
+// something it already holds. Both live senders — the event stream a peer
+// pulls (Handler.handleEvents) and the push a link makes (Link.collect) — ask
+// this before forwarding, so the two paths cannot drift apart.
+//
+// Two cases. The change came from that peer, so sending it back is a wasted
+// round trip that dedup would quietly absorb. Or the change is a message that
+// peer authored: the author is the sole writer of its own stream and refuses
+// every entry of it from anyone else (Service.ApplyRemote), so a message this
+// node learned from a third node must not be relayed back to where it was
+// written. The From check alone lets that through, because From names the
+// relay, not the author — in a three-node mesh a message bravo wrote reaches
+// charlie via alpha, and charlie would push it on to bravo, which refuses it
+// and logs a warning for every message it ever wrote. Catch-up has the same
+// rule, in pushCatchUp and handleSync; this is its live-path twin.
+func echoesTo(ev room.Event, peer string) bool {
+	if peer == "" {
+		return false
+	}
+	if ev.From == peer {
+		return true
+	}
+	return ev.Kind == room.EventMessage && ev.Message != nil && ev.Message.Node == peer
+}
+
 // envelopeForEvent turns a local change into something worth replicating,
 // reporting false for events that are purely local concerns.
 func envelopeForEvent(svc *room.Service, ev room.Event) (Envelope, bool) {

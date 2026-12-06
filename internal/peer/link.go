@@ -485,8 +485,8 @@ func (l *Link) push(ctx context.Context, sub *room.Subscriber, peerID string) er
 func (l *Link) collect(ctx context.Context, sub *room.Subscriber, peerID string, refresh <-chan time.Time) ([]Envelope, bool) {
 	var batch []Envelope
 	add := func(ev room.Event) {
-		if ev.From == peerID {
-			return // came from this peer; sending it back is pure waste
+		if echoesTo(ev, peerID) {
+			return // came from this peer, or it wrote it; sending it back is pure waste
 		}
 		if env, ok := envelopeForEvent(l.mgr.svc, ev); ok {
 			batch = append(batch, env)

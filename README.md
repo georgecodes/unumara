@@ -366,7 +366,8 @@ is what makes the rest simple:
 - **Nothing loops.** A node publishes only what was new to it, so the second
   lap around a mesh finds nothing to forward. Links also decline to send a
   change back to the peer they learned it from, which saves the wasted round
-  trip.
+  trip, and decline to send a message back to the node that wrote it, which
+  would otherwise refuse it and say so in its log.
 - **Discovery is just gossip.** Every greeting carries the greeter's own peer
   list, so pointing one node at one other is enough — the cluster propagates.
 
