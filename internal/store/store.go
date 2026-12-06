@@ -18,7 +18,7 @@ import (
 	"strings"
 	"time"
 
-	"chatagents/internal/chat"
+	"unumara/internal/chat"
 
 	_ "modernc.org/sqlite"
 )

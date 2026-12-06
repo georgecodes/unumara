@@ -9,9 +9,9 @@ import (
 	"sync"
 	"time"
 
-	"chatagents/internal/chat"
-	"chatagents/internal/ollama"
-	"chatagents/internal/room"
+	"unumara/internal/chat"
+	"unumara/internal/ollama"
+	"unumara/internal/room"
 )
 
 const (

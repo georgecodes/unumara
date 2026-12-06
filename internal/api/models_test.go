@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"chatagents/internal/agent"
-	"chatagents/internal/chat"
-	"chatagents/internal/ollama"
-	"chatagents/internal/room"
+	"unumara/internal/agent"
+	"unumara/internal/chat"
+	"unumara/internal/ollama"
+	"unumara/internal/room"
 )
 
 // fakeOllama serves the three endpoints that managing memory needs. Models are

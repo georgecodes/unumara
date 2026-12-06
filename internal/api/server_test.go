@@ -15,11 +15,11 @@ import (
 	"testing"
 	"time"
 
-	"chatagents/internal/assets"
-	"chatagents/internal/chat"
-	"chatagents/internal/hlc"
-	"chatagents/internal/room"
-	"chatagents/internal/store"
+	"unumara/internal/assets"
+	"unumara/internal/chat"
+	"unumara/internal/hlc"
+	"unumara/internal/room"
+	"unumara/internal/store"
 )
 
 type harness struct {

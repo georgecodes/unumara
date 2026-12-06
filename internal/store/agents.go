@@ -7,8 +7,8 @@ import (
 	"errors"
 	"time"
 
-	"chatagents/internal/chat"
-	"chatagents/internal/hlc"
+	"unumara/internal/chat"
+	"unumara/internal/hlc"
 )
 
 // ErrAgentNameTaken is returned when an agent name is already in use on its

@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"slices"
 
-	"chatagents/internal/chat"
-	"chatagents/internal/hlc"
+	"unumara/internal/chat"
+	"unumara/internal/hlc"
 )
 
 // AppendLocal writes a message this node is authoring, assigning it the next

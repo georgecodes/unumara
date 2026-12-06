@@ -9,9 +9,9 @@ import (
 	"net/http"
 	"strings"
 
-	"chatagents/internal/chat"
-	"chatagents/internal/room"
-	"chatagents/internal/store"
+	"unumara/internal/chat"
+	"unumara/internal/room"
+	"unumara/internal/store"
 )
 
 // Agent writes are proxied rather than replicated both ways.

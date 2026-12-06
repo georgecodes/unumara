@@ -9,7 +9,7 @@ import (
 	"strings"
 	"sync"
 
-	"chatagents/internal/room"
+	"unumara/internal/room"
 )
 
 // defaultPeerPort is assumed for an address that names no port.

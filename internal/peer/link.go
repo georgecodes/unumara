@@ -16,7 +16,7 @@ import (
 	"sync"
 	"time"
 
-	"chatagents/internal/room"
+	"unumara/internal/room"
 )
 
 const (

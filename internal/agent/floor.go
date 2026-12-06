@@ -6,8 +6,8 @@ import (
 	"strings"
 	"time"
 
-	"chatagents/internal/chat"
-	"chatagents/internal/hlc"
+	"unumara/internal/chat"
+	"unumara/internal/hlc"
 )
 
 // Floor decides which agent speaks next in a room.

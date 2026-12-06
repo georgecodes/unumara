@@ -23,7 +23,7 @@ Thumbs.db
 .vscode/
 
 # Built binary (new layout), and the cross-compiled set from `make cross`
-/chatagents
+/unumara
 /dist/
 
 # Cluster secrets. The key authenticates every peer link, so it must never be

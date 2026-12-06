@@ -19,9 +19,9 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"chatagents/internal/chat"
-	"chatagents/internal/hlc"
-	"chatagents/internal/store"
+	"unumara/internal/chat"
+	"unumara/internal/hlc"
+	"unumara/internal/store"
 )
 
 // Errors a caller is expected to handle. Everything else is internal.

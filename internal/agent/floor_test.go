@@ -4,8 +4,8 @@ import (
 	"testing"
 	"time"
 
-	"chatagents/internal/chat"
-	"chatagents/internal/hlc"
+	"unumara/internal/chat"
+	"unumara/internal/hlc"
 )
 
 var floorEpoch = time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)

@@ -18,11 +18,11 @@ import (
 	"testing"
 	"time"
 
-	"chatagents/internal/chat"
-	"chatagents/internal/hlc"
-	"chatagents/internal/ollama"
-	"chatagents/internal/room"
-	"chatagents/internal/store"
+	"unumara/internal/chat"
+	"unumara/internal/hlc"
+	"unumara/internal/ollama"
+	"unumara/internal/room"
+	"unumara/internal/store"
 )
 
 // --- a fake Ollama ----------------------------------------------------------

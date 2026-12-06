@@ -1,6 +1,6 @@
 # Design sketch: tools for agents
 
-Step one of extending chatagents beyond chat: let an agent call a tool, run on
+Step one of extending unumara beyond chat: let an agent call a tool, run on
 its home node, with the result fed back into the same turn. Written against the
 types as they stand today so each change names the code it lands in.
 
@@ -205,7 +205,7 @@ models it is for.
 
 A minimal MCP client over stdio: `initialize`, `tools/list`, `tools/call`.
 JSON-RPC 2.0, newline-delimited, with `os/exec`, `bufio` and `encoding/json`.
-Nothing outside the standard library, and nothing chatagents-specific for a
+Nothing outside the standard library, and nothing unumara-specific for a
 plugin author to learn: anything that already speaks MCP on stdio is a plugin.
 Streamable HTTP is the obvious second transport and hides behind the same
 `Executor`; stdio first because it is also the answer to "how does a node
@@ -236,11 +236,11 @@ rather than silently losing it.
 ### Configuration
 
 Not a flag: a server definition is a command line plus environment, and that
-does not fit a flag or its `CHATAGENTS_` twin (the comma split would eat
+does not fit a flag or its `UNUMARA_` twin (the comma split would eat
 arguments). A file, named by one flag:
 
 ```
--tools-file /etc/chatagents/tools.json      CHATAGENTS_TOOLS_FILE
+-tools-file /etc/unumara/tools.json      UNUMARA_TOOLS_FILE
 ```
 
 ```json
@@ -248,16 +248,16 @@ arguments). A file, named by one flag:
   "servers": [
     {"name": "web",  "command": "/usr/local/bin/mcp-fetch"},
     {"name": "jira", "command": "npx", "args": ["-y", "@acme/jira-mcp"],
-     "env": {"JIRA_TOKEN_FILE": "/run/credentials/chatagents/jira"}}
+     "env": {"JIRA_TOKEN_FILE": "/run/credentials/unumara/jira"}}
   ]
 }
 ```
 
-Credentials belong to the server process, not to chatagents, and the file
+Credentials belong to the server process, not to unumara, and the file
 should carry paths to them rather than values, for the reason the README
 gives for the cluster key: the env file and the unit are usually
 world-readable. `deploy/` gains the `LoadCredential=` lines and
-`cmd/chatagents/deploy_test.go` keeps checking the unit names real flags.
+`cmd/unumara/deploy_test.go` keeps checking the unit names real flags.
 
 ## 6. Inventory and the node record
 
@@ -390,7 +390,7 @@ catch-up walks every origin's stream by watermark.
   but raise its stakes; this is the reason issue 6 wants its write tools
   opt-in, and a reason to revisit operator identity on the client port
   later. Not this step.
-* **Credentials never touch chatagents.** They are in the tool server's
+* **Credentials never touch unumara.** They are in the tool server's
   environment, loaded from files the tools file points at. The node runs the
   server as itself: under the systemd unit that is a dynamic user with no
   capabilities and a read-only system, which is the right default.

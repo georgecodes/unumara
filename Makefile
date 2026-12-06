@@ -2,13 +2,13 @@
 # which is getting one binary onto several different machines. Every target is
 # a command you could type, and CI runs the same checks as `check`.
 
-BIN     := chatagents
-PKG     := ./cmd/chatagents
-# The tag being built, for `chatagents -version`: set when the checkout is
+BIN     := unumara
+PKG     := ./cmd/unumara
+# The tag being built, for `unumara -version`: set when the checkout is
 # exactly on one, otherwise empty, since the Go toolchain stamps the revision
 # regardless and repeating it says nothing. The release workflow passes it in.
 VERSION ?= $(shell git describe --tags --exact-match 2>/dev/null)
-LDFLAGS := -s -w -X chatagents/internal/chat.release=$(VERSION)
+LDFLAGS := -s -w -X unumara/internal/chat.release=$(VERSION)
 
 # The pure-Go sqlite driver is what makes these plain cross-compiles with
 # CGO_ENABLED=0: no toolchain for the target, no libc to match.
@@ -48,5 +48,5 @@ $(DIST)/$(BIN)-%:
 
 # Only what build and cross produce, spelled out.
 clean:
-	rm -f chatagents
+	rm -f unumara
 	rm -rf dist

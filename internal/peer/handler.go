@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"chatagents/internal/room"
+	"unumara/internal/room"
 )
 
 const (
@@ -472,7 +472,10 @@ func peerID(r *http.Request) string {
 	return r.URL.Query().Get("node")
 }
 
-// HeaderNode carries the calling node's id on peer requests.
+// HeaderNode carries the calling node's id on peer requests. It keeps the
+// project's old name because an older build reads exactly this header, and a
+// renamed one would make a mixed cluster echo changes back to their source
+// until every machine was updated.
 const HeaderNode = "X-Chatagents-Node"
 
 func decode(w http.ResponseWriter, r *http.Request, dst any) bool {

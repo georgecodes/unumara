@@ -8,8 +8,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"chatagents/internal/chat"
-	"chatagents/internal/ollama"
+	"unumara/internal/chat"
+	"unumara/internal/ollama"
 )
 
 // PassToken is what a model answers to stay silent. Making silence an explicit

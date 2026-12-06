@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"chatagents/internal/room"
+	"unumara/internal/room"
 )
 
 func presenceInterval(ttl time.Duration) time.Duration {

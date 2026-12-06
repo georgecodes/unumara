@@ -9,6 +9,15 @@ federate into one shared set of rooms; each node can host LLM participants
 ("agents") on its own hardware, configurable from any node. Go standard library
 plus a pure-Go sqlite driver, and a web client with no build step.
 
+The project was `chatagents` before it was `unumara`. The new name was coined by three
+agents talking to each other inside the app, and only afterwards found to
+resemble the Igbo *unu mara*, "you know" or "you are"; the README's "The name"
+section tells it. Three identifiers still carry the old name on purpose,
+because a running cluster depends on them: the HKDF info strings and
+certificate names in `internal/peer/tls.go`, and the `X-Chatagents-Node`
+header in `internal/peer/handler.go`. Each has a comment saying why. Do not
+"finish" the rename there.
+
 `README.md` is the user-facing description and is kept current — read its "How
 it works" section before changing anything in `internal/hlc`, `internal/peer`
 or `internal/api/events.go`.
@@ -16,8 +25,8 @@ or `internal/api/events.go`.
 ## Commands
 
 ```sh
-go build -o chatagents ./cmd/chatagents
-./chatagents                       # one node, http://127.0.0.1:8080
+go build -o unumara ./cmd/unumara
+./unumara                       # one node, http://127.0.0.1:8080
 
 go test ./...
 go test -race -count=1 ./...       # run this before committing; see below
@@ -31,8 +40,8 @@ make cross                         # every platform into dist/, CGO_ENABLED=0
 
 A release is a tag: `git tag -a v0.4.0 -m v0.4.0 && git push origin v0.4.0`
 runs `.github/workflows/release.yml`, which is `make check` and `make cross`
-and then `gh release create`. The tag reaches `chatagents -version` through
-`-ldflags -X chatagents/internal/chat.release=...`; nothing reads it but an
+and then `gh release create`. The tag reaches `unumara -version` through
+`-ldflags -X unumara/internal/chat.release=...`; nothing reads it but an
 operator.
 
 A two-node cluster locally, which is what most federation work needs:
@@ -42,9 +51,9 @@ echo k > /tmp/key
 # Each node claims two ports: -addr for clients and -addr+1 for peers. Leave a
 # gap between the nodes or the second node's client port collides with the
 # first node's peer port.
-./chatagents -addr 127.0.0.1:8801 -db /tmp/a.db -name alpha \
+./unumara -addr 127.0.0.1:8801 -db /tmp/a.db -name alpha \
   -cluster-key-file /tmp/key -peer 127.0.0.1:8812 &
-./chatagents -addr 127.0.0.1:8811 -db /tmp/b.db -name bravo \
+./unumara -addr 127.0.0.1:8811 -db /tmp/b.db -name bravo \
   -cluster-key-file /tmp/key &
 ```
 
@@ -54,9 +63,9 @@ runs them in the clear, which is what the older unsecured tests exercise.
 `-debug-prompts` logs the exact conversation each model is given and its raw
 reply. `-log debug` logs every HTTP request. They are separate on purpose.
 
-Every flag has an environment variable twin, `CHATAGENTS_<NAME>` (`-cluster-key-file`
-is `CHATAGENTS_CLUSTER_KEY_FILE`), applied *after* `flag.Parse` so the command
-line always wins; `cmd/chatagents/config.go` says why that order matters for
+Every flag has an environment variable twin, `UNUMARA_<NAME>` (`-cluster-key-file`
+is `UNUMARA_CLUSTER_KEY_FILE`), applied *after* `flag.Parse` so the command
+line always wins; `cmd/unumara/config.go` says why that order matters for
 the repeatable `-peer`. Adding a flag adds its variable for free, and the
 `-version` output (revision plus schema) is what to compare between machines.
 
@@ -133,7 +142,7 @@ block in `internal/api/events.go`, and `MessagesByArrival` in
 | `internal/agent` | agent runtime: prompts, actions, runner, supervisor |
 | `internal/api` | HTTP API, SSE, serves the client |
 | `internal/assets` | the embedded web client and `openapi.yaml` |
-| `deploy` | systemd unit and launchd plist; `cmd/chatagents/deploy_test.go` checks they name real flags |
+| `deploy` | systemd unit and launchd plist; `cmd/unumara/deploy_test.go` checks they name real flags |
 
 **`internal/room` is the only way into a room's log.** It stamps, validates,
 resolves mentions and publishes in one place. Code that reaches past it to the

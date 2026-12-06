@@ -13,7 +13,7 @@ import (
 )
 
 // The service definitions in deploy/ cannot be run here, so this checks the
-// one thing about them that drifts: that every CHATAGENTS_ variable they set
+// one thing about them that drifts: that every UNUMARA_ variable they set
 // or document is one the binary answers to. A unit naming a variable that no
 // flag has would otherwise be found by the first machine it was installed on,
 // as a setting that silently did nothing.
@@ -28,7 +28,7 @@ func knownVariables(t *testing.T) map[string]bool {
 	return known
 }
 
-var variableRef = regexp.MustCompile(`CHATAGENTS_[A-Z_]+`)
+var variableRef = regexp.MustCompile(`UNUMARA_[A-Z_]+`)
 
 func checkVariables(t *testing.T, path string, text string) {
 	t.Helper()
@@ -50,9 +50,9 @@ func readDeploy(t *testing.T, rel string) string {
 }
 
 func TestSystemdUnitNamesRealVariables(t *testing.T) {
-	unit := readDeploy(t, "systemd/chatagents.service")
-	checkVariables(t, "chatagents.service", unit)
-	checkVariables(t, "chatagents.env", readDeploy(t, "systemd/chatagents.env"))
+	unit := readDeploy(t, "systemd/unumara.service")
+	checkVariables(t, "unumara.service", unit)
+	checkVariables(t, "unumara.env", readDeploy(t, "systemd/unumara.env"))
 
 	// The key must travel as a credential, never in the environment or on
 	// the command line, which is the point of the unit.
@@ -60,7 +60,7 @@ func TestSystemdUnitNamesRealVariables(t *testing.T) {
 		!strings.Contains(unit, "-cluster-key-file ${CREDENTIALS_DIRECTORY}/cluster-key") {
 		t.Error("unit should pass the cluster key as a systemd credential")
 	}
-	if strings.Contains(unit, "CHATAGENTS_CLUSTER_KEY") || strings.Contains(unit, "-cluster-key ") {
+	if strings.Contains(unit, "UNUMARA_CLUSTER_KEY") || strings.Contains(unit, "-cluster-key ") {
 		t.Error("unit must not carry the key in the environment or on the command line")
 	}
 }
@@ -68,7 +68,7 @@ func TestSystemdUnitNamesRealVariables(t *testing.T) {
 // The env file is loaded by systemd, which is stricter than a shell: a line is
 // NAME=value or a comment, with no `export` and no spaces round the =.
 func TestSystemdEnvFileIsWellFormed(t *testing.T) {
-	sc := bufio.NewScanner(strings.NewReader(readDeploy(t, "systemd/chatagents.env")))
+	sc := bufio.NewScanner(strings.NewReader(readDeploy(t, "systemd/unumara.env")))
 	for n := 1; sc.Scan(); n++ {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -76,17 +76,17 @@ func TestSystemdEnvFileIsWellFormed(t *testing.T) {
 		}
 		name, _, ok := strings.Cut(line, "=")
 		if !ok || !variableRef.MatchString(name) || strings.ContainsAny(name, " \t") {
-			t.Errorf("chatagents.env line %d is not NAME=value: %q", n, line)
+			t.Errorf("unumara.env line %d is not NAME=value: %q", n, line)
 		}
 	}
 }
 
 func TestLaunchdPlistIsWellFormedAndNamesRealVariables(t *testing.T) {
-	text := readDeploy(t, "launchd/io.github.georgecodes.chatagents.plist")
-	checkVariables(t, "io.github.georgecodes.chatagents.plist", text)
+	text := readDeploy(t, "launchd/io.github.georgecodes.unumara.plist")
+	checkVariables(t, "io.github.georgecodes.unumara.plist", text)
 
 	// Well-formed XML, with the EnvironmentVariables dict holding only
-	// chatagents settings, each with a value element.
+	// unumara settings, each with a value element.
 	var plist struct {
 		Dict struct {
 			Keys  []string `xml:"key"`
@@ -117,9 +117,9 @@ func TestLaunchdPlistIsWellFormedAndNamesRealVariables(t *testing.T) {
 	}
 	for _, k := range env.Keys {
 		if !variableRef.MatchString(k) {
-			t.Errorf("EnvironmentVariables sets %q, which is not a chatagents setting", k)
+			t.Errorf("EnvironmentVariables sets %q, which is not a unumara setting", k)
 		}
-		if k == "CHATAGENTS_CLUSTER_KEY" {
+		if k == "UNUMARA_CLUSTER_KEY" {
 			t.Error("the key belongs in a file, not the plist")
 		}
 	}

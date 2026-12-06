@@ -6,7 +6,7 @@ import (
 	"errors"
 	"time"
 
-	"chatagents/internal/chat"
+	"unumara/internal/chat"
 )
 
 // TouchParticipant records that someone is present in a room, inserting them

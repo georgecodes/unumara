@@ -43,6 +43,16 @@ import (
 // same certificate on every start, and rotating the cluster key rotates the
 // whole chain — which is already the documented response to a disclosed key.
 
+// The strings below still say "chatagents", the project's name before it was
+// unumara, and must keep saying it. Every one of them is an input to the
+// derived chain: the HKDF info strings pick the keys, the CA's name and the SAN
+// scheme are in the certificates that chain verification compares. Changing
+// any of them gives a node a different CA from the same cluster key, so it
+// could not complete a handshake with any node still running an older build,
+// and a cluster upgraded one machine at a time would partition for the
+// duration. The schema check that makes drift visible runs over the link, so
+// the operator would see handshake failures, not a message. The name a byte
+// string carries is invisible to everyone; the compatibility is not.
 const (
 	// caInfo and leafInfo separate the derived keys. Two keys from one secret
 	// must not be derivable from each other, and HKDF's info parameter is what

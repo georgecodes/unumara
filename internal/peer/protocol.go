@@ -16,8 +16,8 @@
 package peer
 
 import (
-	"chatagents/internal/chat"
-	"chatagents/internal/store"
+	"unumara/internal/chat"
+	"unumara/internal/store"
 )
 
 // EnvelopeKind is what a replicated envelope carries.

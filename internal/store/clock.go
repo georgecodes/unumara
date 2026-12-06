@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"errors"
 
-	"chatagents/internal/hlc"
+	"unumara/internal/hlc"
 )
 
 // ClockState finds the latest local stamp and the latest remote stamp within

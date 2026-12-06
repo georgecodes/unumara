@@ -6,8 +6,8 @@ import (
 	"errors"
 	"time"
 
-	"chatagents/internal/chat"
-	"chatagents/internal/hlc"
+	"unumara/internal/chat"
+	"unumara/internal/hlc"
 )
 
 // ErrPromptNameTaken is returned when a saved prompt of that name already

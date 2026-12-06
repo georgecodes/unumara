@@ -25,9 +25,9 @@ func mapEnv(m map[string]string) func(string) (string, bool) {
 
 func TestEnvName(t *testing.T) {
 	for in, want := range map[string]string{
-		"addr":             "CHATAGENTS_ADDR",
-		"cluster-key-file": "CHATAGENTS_CLUSTER_KEY_FILE",
-		"debug-prompts":    "CHATAGENTS_DEBUG_PROMPTS",
+		"addr":             "UNUMARA_ADDR",
+		"cluster-key-file": "UNUMARA_CLUSTER_KEY_FILE",
+		"debug-prompts":    "UNUMARA_DEBUG_PROMPTS",
 	} {
 		if got := envName(in); got != want {
 			t.Errorf("envName(%q) = %q, want %q", in, got, want)
@@ -41,10 +41,10 @@ func TestEnvFillsInUnsetFlags(t *testing.T) {
 		t.Fatal(err)
 	}
 	err := applyEnv(fs, mapEnv(map[string]string{
-		"CHATAGENTS_ADDR":          "0.0.0.0:9000",
-		"CHATAGENTS_PRESENCE_TTL":  "2m",
-		"CHATAGENTS_PEER_INSECURE": "true",
-		"CHATAGENTS_PEER":          "a:1, b:2",
+		"UNUMARA_ADDR":          "0.0.0.0:9000",
+		"UNUMARA_PRESENCE_TTL":  "2m",
+		"UNUMARA_PEER_INSECURE": "true",
+		"UNUMARA_PEER":          "a:1, b:2",
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -70,7 +70,7 @@ func TestUnsetEnvLeavesDefaults(t *testing.T) {
 	}
 }
 
-// A flag on the command line must win outright: a stale CHATAGENTS_PEER in a
+// A flag on the command line must win outright: a stale UNUMARA_PEER in a
 // shell must not append to -peer, or a node told about one peer dials two.
 func TestCommandLineWinsOverEnv(t *testing.T) {
 	fs, addr, _, _, peers := newSet()
@@ -78,8 +78,8 @@ func TestCommandLineWinsOverEnv(t *testing.T) {
 		t.Fatal(err)
 	}
 	err := applyEnv(fs, mapEnv(map[string]string{
-		"CHATAGENTS_ADDR": "env:2",
-		"CHATAGENTS_PEER": "env:3",
+		"UNUMARA_ADDR": "env:2",
+		"UNUMARA_PEER": "env:3",
 	}))
 	if err != nil {
 		t.Fatal(err)
@@ -92,7 +92,7 @@ func TestCommandLineWinsOverEnv(t *testing.T) {
 	}
 }
 
-// An explicit empty value is still a value: CHATAGENTS_OLLAMA= must disable
+// An explicit empty value is still a value: UNUMARA_OLLAMA= must disable
 // agent hosting the way -ollama "" does, not fall through to the default.
 func TestEmptyEnvValueIsAValue(t *testing.T) {
 	fs := flag.NewFlagSet("test", flag.ContinueOnError)
@@ -100,7 +100,7 @@ func TestEmptyEnvValueIsAValue(t *testing.T) {
 	if err := fs.Parse(nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := applyEnv(fs, mapEnv(map[string]string{"CHATAGENTS_OLLAMA": ""})); err != nil {
+	if err := applyEnv(fs, mapEnv(map[string]string{"UNUMARA_OLLAMA": ""})); err != nil {
 		t.Fatal(err)
 	}
 	if *ollama != "" {
@@ -113,11 +113,11 @@ func TestBadEnvValueNamesTheVariable(t *testing.T) {
 	if err := fs.Parse(nil); err != nil {
 		t.Fatal(err)
 	}
-	err := applyEnv(fs, mapEnv(map[string]string{"CHATAGENTS_PRESENCE_TTL": "soon"}))
+	err := applyEnv(fs, mapEnv(map[string]string{"UNUMARA_PRESENCE_TTL": "soon"}))
 	if err == nil {
 		t.Fatal("expected an error for an unparseable duration")
 	}
-	if !strings.Contains(err.Error(), "CHATAGENTS_PRESENCE_TTL") || !strings.Contains(err.Error(), "soon") {
+	if !strings.Contains(err.Error(), "UNUMARA_PRESENCE_TTL") || !strings.Contains(err.Error(), "soon") {
 		t.Errorf("error should name the variable and its value: %v", err)
 	}
 }
@@ -127,7 +127,7 @@ func TestUsageListsEveryVariable(t *testing.T) {
 	var out strings.Builder
 	fs.SetOutput(&out)
 	usage(fs)()
-	for _, want := range []string{"CHATAGENTS_ADDR", "CHATAGENTS_PRESENCE_TTL", "CHATAGENTS_PEER_INSECURE", "CHATAGENTS_PEER"} {
+	for _, want := range []string{"UNUMARA_ADDR", "UNUMARA_PRESENCE_TTL", "UNUMARA_PEER_INSECURE", "UNUMARA_PEER"} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("help does not mention %s:\n%s", want, out.String())
 		}

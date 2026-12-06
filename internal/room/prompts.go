@@ -8,8 +8,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"chatagents/internal/chat"
-	"chatagents/internal/store"
+	"unumara/internal/chat"
+	"unumara/internal/store"
 )
 
 // ErrPromptDeleted is returned for a saved prompt that has been removed.

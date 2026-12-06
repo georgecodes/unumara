@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"chatagents/internal/chat"
-	"chatagents/internal/hlc"
-	"chatagents/internal/room"
+	"unumara/internal/chat"
+	"unumara/internal/hlc"
+	"unumara/internal/room"
 )
 
 func TestOneWayLinkCatchesUpBothDirectionsWithManyTombstones(t *testing.T) {

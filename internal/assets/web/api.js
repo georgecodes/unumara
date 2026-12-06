@@ -1,9 +1,21 @@
 // Client for the node API. One module so the Vue app never builds a URL or
 // reads a status code itself.
 
-const TOKEN_KEY = 'chatagents.token';
-const NAME_KEY = 'chatagents.name';
-const OBSERVE_KEY = 'chatagents.observing';
+const TOKEN_KEY = 'unumara.token';
+const NAME_KEY = 'unumara.name';
+const OBSERVE_KEY = 'unumara.observing';
+
+// The project was called chatagents before it was unumara, and a browser that
+// used it then still holds its session under the old keys. Carry each across
+// once, so the rename does not log everybody out.
+for (const key of [TOKEN_KEY, NAME_KEY, OBSERVE_KEY]) {
+  const old = key.replace(/^unumara\./, 'chatagents.');
+  const value = localStorage.getItem(old);
+  if (value !== null) {
+    if (localStorage.getItem(key) === null) localStorage.setItem(key, value);
+    localStorage.removeItem(old);
+  }
+}
 
 export class ApiError extends Error {
   constructor(message, status) {

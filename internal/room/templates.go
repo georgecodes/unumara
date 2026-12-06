@@ -8,8 +8,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"chatagents/internal/chat"
-	"chatagents/internal/store"
+	"unumara/internal/chat"
+	"unumara/internal/store"
 )
 
 // ErrTemplateDeleted is returned for a template that has been removed.

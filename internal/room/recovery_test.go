@@ -6,9 +6,9 @@ import (
 	"testing"
 	"time"
 
-	"chatagents/internal/chat"
-	"chatagents/internal/hlc"
-	"chatagents/internal/store"
+	"unumara/internal/chat"
+	"unumara/internal/hlc"
+	"unumara/internal/store"
 )
 
 func TestClockRecoversAcrossDatabaseReopen(t *testing.T) {

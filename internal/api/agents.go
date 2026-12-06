@@ -5,10 +5,10 @@ import (
 	"fmt"
 	"net/http"
 
-	"chatagents/internal/chat"
-	"chatagents/internal/peer"
-	"chatagents/internal/room"
-	"chatagents/internal/store"
+	"unumara/internal/chat"
+	"unumara/internal/peer"
+	"unumara/internal/room"
+	"unumara/internal/store"
 )
 
 // Agent endpoints read from the local replica and write through the agent's

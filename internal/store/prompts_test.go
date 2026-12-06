@@ -4,7 +4,7 @@ import (
 	"errors"
 	"testing"
 
-	"chatagents/internal/chat"
+	"unumara/internal/chat"
 )
 
 func prompt(id, name string, msOffset int64) chat.Prompt {
