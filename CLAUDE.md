@@ -124,6 +124,7 @@ block in `internal/api/events.go`, and `MessagesByArrival` in
 | `internal/agent` | agent runtime: prompts, actions, runner, supervisor |
 | `internal/api` | HTTP API, SSE, serves the client |
 | `internal/assets` | the embedded web client and `openapi.yaml` |
+| `deploy` | systemd unit and launchd plist; `cmd/chatagents/deploy_test.go` checks they name real flags |
 
 **`internal/room` is the only way into a room's log.** It stamps, validates,
 resolves mentions and publishes in one place. Code that reaches past it to the

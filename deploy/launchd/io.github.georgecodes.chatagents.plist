@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  One chatagents node as a launchd agent, started at login and kept running.
+
+  Install, as the user who runs Ollama:
+    sudo install -m 0755 chatagents /usr/local/bin/chatagents
+    sudo install -d -o "$USER" -m 0750 /usr/local/etc/chatagents /usr/local/var/chatagents
+    install -m 0600 cluster.key /usr/local/etc/chatagents/cluster.key
+    cp io.github.georgecodes.chatagents.plist ~/Library/LaunchAgents/   # edit it first
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.github.georgecodes.chatagents.plist
+    tail -f /usr/local/var/chatagents/chatagents.log
+
+  This is an agent, not a daemon, on purpose. Ollama on a Mac runs in the
+  login session, whether as Ollama.app or `brew services`, so a node that
+  hosts models wants the same lifetime and the same user. A Mac that only
+  relays could run the same plist from /Library/LaunchDaemons with a UserName
+  key added, and would then start before anyone logs in.
+
+  launchd has no env file, so the settings live in EnvironmentVariables below.
+  Every flag has a variable: `chatagents -h` lists them. The key is passed as
+  a file, never a variable, and the file is readable only by this user.
+  Edit a value, then `launchctl kickstart -k gui/$(id -u)/io.github.georgecodes.chatagents`.
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>io.github.georgecodes.chatagents</string>
+
+	<key>ProgramArguments</key>
+	<array>
+		<string>/usr/local/bin/chatagents</string>
+		<string>-cluster-key-file</string>
+		<string>/usr/local/etc/chatagents/cluster.key</string>
+	</array>
+
+	<key>EnvironmentVariables</key>
+	<dict>
+		<!-- The replica. launchd gives the process no working directory of
+		     its own, so the path must be absolute. -->
+		<key>CHATAGENTS_DB</key>
+		<string>/usr/local/var/chatagents/chatagents.db</string>
+		<!-- Where browsers connect; the peer protocol listens one port higher. -->
+		<key>CHATAGENTS_ADDR</key>
+		<string>0.0.0.0:8080</string>
+		<!-- This machine's name or IP and the peer port, for other nodes to
+		     dial, e.g. studio.local:8081. Needed when listening on 0.0.0.0.
+		     Empty takes the default, which is the peer listen address. -->
+		<key>CHATAGENTS_ADVERTISE</key>
+		<string></string>
+		<!-- Another node's peer address, e.g. barn.local:8081. One is enough;
+		     they gossip the rest. Empty means dial nobody. -->
+		<key>CHATAGENTS_PEER</key>
+		<string></string>
+	</dict>
+
+	<key>WorkingDirectory</key>
+	<string>/usr/local/var/chatagents</string>
+
+	<key>RunAtLoad</key>
+	<true/>
+	<!-- Restart it if it exits for any reason; launchd backs off on its own. -->
+	<key>KeepAlive</key>
+	<true/>
+
+	<!-- The node logs to stderr. Nothing rotates this file; use newsyslog or
+	     logrotate if the node is chatty for months. -->
+	<key>StandardErrorPath</key>
+	<string>/usr/local/var/chatagents/chatagents.log</string>
+	<key>StandardOutPath</key>
+	<string>/usr/local/var/chatagents/chatagents.log</string>
+</dict>
+</plist>
