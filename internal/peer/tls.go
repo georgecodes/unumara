@@ -43,22 +43,18 @@ import (
 // same certificate on every start, and rotating the cluster key rotates the
 // whole chain — which is already the documented response to a disclosed key.
 
-// The strings below still say "chatagents", the project's name before it was
-// unumara, and must keep saying it. Every one of them is an input to the
-// derived chain: the HKDF info strings pick the keys, the CA's name and the SAN
-// scheme are in the certificates that chain verification compares. Changing
-// any of them gives a node a different CA from the same cluster key, so it
-// could not complete a handshake with any node still running an older build,
-// and a cluster upgraded one machine at a time would partition for the
-// duration. The schema check that makes drift visible runs over the link, so
-// the operator would see handshake failures, not a message. The name a byte
-// string carries is invisible to everyone; the compatibility is not.
+// Every string below is an input to the derived chain, so changing one changes
+// the CA every node derives from the same cluster key, and a node built before
+// the change cannot complete a handshake with one built after. The schema check
+// that makes drift visible runs over the link, so what the operator sees is a
+// handshake failure, not a message. Treat them as protocol, and bump the /v1
+// if they ever have to move again.
 const (
 	// caInfo and leafInfo separate the derived keys. Two keys from one secret
 	// must not be derivable from each other, and HKDF's info parameter is what
 	// keeps them distinct.
-	caInfo   = "chatagents/peer-ca/v1"
-	leafInfo = "chatagents/peer-node/v1/"
+	caInfo   = "unumara/peer-ca/v1"
+	leafInfo = "unumara/peer-node/v1/"
 	// certLifetime is deliberately long and fixed. Rotation here means
 	// rotating the cluster key, which replaces the whole chain; an expiry
 	// would instead stop a working cluster at an arbitrary future moment for
@@ -67,7 +63,7 @@ const (
 	// nodeURIScheme labels the node id in the certificate's SAN, so the
 	// identity being asserted is unmistakably this cluster's and not a
 	// hostname that happens to match.
-	nodeURIScheme = "chatagents-node"
+	nodeURIScheme = "unumara-node"
 )
 
 // ErrNoPeerCert is returned when a peer presented no verified certificate.
@@ -97,7 +93,7 @@ func DeriveAuthority(clusterKey string) (*Authority, error) {
 
 	tmpl := &x509.Certificate{
 		SerialNumber:          serialFor("ca"),
-		Subject:               pkix.Name{CommonName: "chatagents cluster CA"},
+		Subject:               pkix.Name{CommonName: "unumara cluster CA"},
 		NotBefore:             epoch(),
 		NotAfter:              epoch().Add(certLifetime),
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
@@ -277,7 +273,7 @@ func deriveKey(secret, info string) (ed25519.PrivateKey, error) {
 // serialFor gives each certificate a stable serial, so a node reissuing its own
 // certificate produces an identical one rather than a stream of new ones.
 func serialFor(label string) *big.Int {
-	sum := sha256.Sum256([]byte("chatagents/serial/v1/" + label))
+	sum := sha256.Sum256([]byte("unumara/serial/v1/" + label))
 	// Clear the top bit: a serial number must be positive.
 	sum[0] &= 0x7f
 	return new(big.Int).SetBytes(sum[:16])

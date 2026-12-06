@@ -12,11 +12,12 @@ plus a pure-Go sqlite driver, and a web client with no build step.
 The project was `chatagents` before it was `unumara`. The new name was coined by three
 agents talking to each other inside the app, and only afterwards found to
 resemble the Igbo *unu mara*, "you know" or "you are"; the README's "The name"
-section tells it. Three identifiers still carry the old name on purpose,
-because a running cluster depends on them: the HKDF info strings and
-certificate names in `internal/peer/tls.go`, and the `X-Chatagents-Node`
-header in `internal/peer/handler.go`. Each has a comment saying why. Do not
-"finish" the rename there.
+section tells it. The rename went all the way down, including the HKDF info
+strings and certificate names in `internal/peer/tls.go` and the peer header
+in `internal/peer/handler.go`, so a node from before it cannot federate with
+one from after; the README's "Upgrading from a build called chatagents" says
+to rebuild the cluster. Those strings are protocol now: a change to any of
+them is a compatibility break and wants its `/v1` bumped.
 
 `README.md` is the user-facing description and is kept current — read its "How
 it works" section before changing anything in `internal/hlc`, `internal/peer`

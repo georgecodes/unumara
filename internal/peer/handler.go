@@ -472,11 +472,8 @@ func peerID(r *http.Request) string {
 	return r.URL.Query().Get("node")
 }
 
-// HeaderNode carries the calling node's id on peer requests. It keeps the
-// project's old name because an older build reads exactly this header, and a
-// renamed one would make a mixed cluster echo changes back to their source
-// until every machine was updated.
-const HeaderNode = "X-Chatagents-Node"
+// HeaderNode carries the calling node's id on peer requests.
+const HeaderNode = "X-Unumara-Node"
 
 func decode(w http.ResponseWriter, r *http.Request, dst any) bool {
 	r.Body = http.MaxBytesReader(w, r.Body, maxPeerBody)

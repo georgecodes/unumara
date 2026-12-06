@@ -612,30 +612,21 @@ existing data the README says so; otherwise the replica upgrades in place.
 
 ### Upgrading from a build called chatagents
 
-The rename changed the binary's name, the `UNUMARA_` prefix on the environment
-variables (it was `CHATAGENTS_`), the default replica path (`unumara.db`, from
-`chatagents.db`) and the paths in the deploy files (`/etc/unumara`,
-`/var/lib/unumara`, `io.github.georgecodes.unumara`). It did not change the
-peer protocol or the replica's contents, so a renamed node federates with one
-still running the old name, and either order of updating works.
+A cluster built under the old name does not upgrade in place: rebuild it.
+The rename went all the way down, including the strings the peer TLS chain
+is derived from and the header that names a calling node, so a renamed node
+cannot complete a handshake with one still running the old name. That was a
+choice, made while the project had one user and no cluster worth preserving,
+rather than carry the old name inside every certificate for good.
 
-The one thing to get right is the replica. A node's identity lives in its
-database, so a node restarted with the new default and no `-db` would start a
-*new* replica under a *new* identity, and the cluster would see a stranger
-arrive while the old node went quiet. Point `-db` at the existing file, or
-move it to the new name before the first start:
-
-```sh
-mv chatagents.db unumara.db          # and any .db-wal / .db-shm beside it
-```
-
-Under systemd, rename the variables in the env file, move
-`/var/lib/chatagents` to `/var/lib/unumara` and `/etc/chatagents` to
-`/etc/unumara`, and install the new unit; the old `chatagents.service` can be
-disabled once the new one is up. Under launchd, `bootout` the old label and
-`bootstrap` the new plist, having moved `/usr/local/var/chatagents` and
-`/usr/local/etc/chatagents` likewise. A browser that was signed in keeps its
-session: the client carries it across to the new storage keys on first load.
+Stop every node, then start each with the new binary, the `UNUMARA_` names
+for whatever was in `CHATAGENTS_` variables, and a fresh replica. The default
+replica path is now `unumara.db`; an old `chatagents.db` holds an identity
+and history the new cluster has no use for, so leave it out rather than
+rename it. The deploy files have moved to `/etc/unumara`, `/var/lib/unumara`
+and the launchd label `io.github.georgecodes.unumara`; disable the old unit
+or `bootout` the old label before installing the new one. Browsers claim a
+name again on first load, since the client's storage keys changed too.
 
 ### Seeing what a model was actually told
 
