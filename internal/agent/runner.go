@@ -56,6 +56,10 @@ type Runner struct {
 	// --- conversation state ---
 	history []chat.Message
 	here    []chat.Participant
+	// others is everyone the model is being shown this turn, by name, for
+	// the cleaner to recognise an invented line of theirs. Fixed at the start
+	// of the turn, since that is what the prompt was built from.
+	others []string
 	// cursor is how far through the room we have read.
 	cursor int64
 	// pendingFromOthers is set when somebody else has spoken since our last
@@ -479,6 +483,7 @@ func (r *Runner) takeTurn(ctx context.Context, nudge string) {
 	r.mu.Lock()
 	history := append([]chat.Message(nil), r.history...)
 	here := append([]chat.Participant(nil), r.here...)
+	r.others = otherSpeakers(history, here, r.cfg.Name)
 	r.draftShown = false
 	r.mu.Unlock()
 	// However the turn ends — spoken, passed, acted, failed or cancelled —
@@ -628,11 +633,11 @@ func (r *Runner) think(ctx context.Context, msgs []ollama.Message) (*Call, strin
 		}
 	}
 	if act != nil {
-		text, _ = CleanReply(res.Content, r.cfg.Name)
+		text, _ = CleanReply(res.Content, r.cfg.Name, r.speakers()...)
 	} else {
 		// Slash commands are the fallback protocol; parsing them even in tool
 		// mode is harmless and catches a model that ignores its tools.
-		act, text, _ = ParseReply(res.Content, r.cfg.Name)
+		act, text, _ = ParseReply(res.Content, r.cfg.Name, r.speakers()...)
 	}
 	if act == nil {
 		return nil, text, nil
@@ -700,8 +705,16 @@ func (r *Runner) followUp(ctx context.Context, msgs []ollama.Message, res *ollam
 		return ""
 	}
 	r.logReply("follow-up", again)
-	_, text, _ := ParseReply(again.Content, r.cfg.Name)
+	_, text, _ := ParseReply(again.Content, r.cfg.Name, r.speakers()...)
 	return text
+}
+
+// speakers is the names the cleaner should treat as other participants this
+// turn.
+func (r *Runner) speakers() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.others
 }
 
 // showDraft publishes what the model has written so far, as it is being
@@ -713,7 +726,7 @@ func (r *Runner) followUp(ctx context.Context, msgs []ollama.Message, res *ollam
 // command line, a reasoning block — and so that a model working up to PASS
 // shows nothing rather than a word that then vanishes.
 func (r *Runner) showDraft(raw string) {
-	text := draftText(raw, r.cfg.Name)
+	text := draftText(raw, r.cfg.Name, r.speakers()...)
 	if text == "" {
 		return
 	}
@@ -749,8 +762,8 @@ func (r *Runner) retractDraft() {
 // the draft until the closing tag arrives and the finished message is cleaned.
 // A partial reply that could still become the pass token is held back for the
 // same reason.
-func draftText(raw, name string) string {
-	_, text, _ := ParseReply(raw, name)
+func draftText(raw, name string, others ...string) string {
+	_, text, _ := ParseReply(raw, name, others...)
 	if strings.HasPrefix(PassToken, strings.ToUpper(strings.TrimSpace(text))) {
 		return ""
 	}

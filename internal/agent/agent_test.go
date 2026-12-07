@@ -394,6 +394,64 @@ func TestCleanReply(t *testing.T) {
 	}
 }
 
+// A model that overruns its turn carries on in the transcript's own shape,
+// "Name: text", with no template token to cut at. Everyone the model was shown
+// is a name it might borrow; nobody else is, so ordinary prose with a colon in
+// it survives.
+func TestCleanReplyCutsInventedSpeakers(t *testing.T) {
+	others := []string{"George", "Claude", "Hermes"}
+	for _, tc := range []struct {
+		name, raw, want string
+		pass            bool
+	}{
+		// Verbatim from the lounge, 2026-12-07, after the template-token fix.
+		{name: "george's line invented", raw: "Interrupting cow.</p>\nGeorge: Interrupting cow who?", want: "Interrupting cow."},
+		{name: "several voices invented", raw: "A house who's going to test this software until it's perfect!\nClaude: Haha, that's a good one.\nHermes: I liked that too!\nGeorge: Fair enough.", want: "A house who's going to test this software until it's perfect!"},
+		{name: "case insensitive", raw: "Knock knock.\ngeorge: who's there?", want: "Knock knock."},
+		{name: "emphasised name", raw: "Knock knock.\n**George**: who's there?", want: "Knock knock."},
+		{name: "only an invented line is a pass", raw: "George: hi there", pass: true},
+		{name: "addressing is not impersonating", raw: "@George: thanks for that", want: "@George: thanks for that"},
+		{name: "a longer name is somebody else", raw: "Georgette: hi", want: "Georgette: hi"},
+		{name: "ordinary colon kept", raw: "Note: George is right", want: "Note: George is right"},
+		{name: "name mid-line kept", raw: "I told George: no", want: "I told George: no"},
+		{name: "trailing closing tag dropped", raw: "Interrupting cow.</p>", want: "Interrupting cow."},
+		{name: "closing tag mid-text kept", raw: "I <b>love</b> this plan", want: "I <b>love</b> this plan"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, pass := CleanReply(tc.raw, "marina", others...)
+			if pass != tc.pass {
+				t.Fatalf("pass = %v, want %v (text %q)", pass, tc.pass, got)
+			}
+			if !pass && got != tc.want {
+				t.Errorf("CleanReply(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+	// With nobody named, a "Name:" line is just a line.
+	if got, _ := CleanReply("George: hi", "marina"); got != "George: hi" {
+		t.Errorf("without names, got %q", got)
+	}
+	// The agent's own name is not an invented speaker; the prefix rule has it.
+	if got, _ := CleanReply("marina: hi", "marina", "marina", "George"); got != "hi" {
+		t.Errorf("own name treated as another speaker: %q", got)
+	}
+}
+
+func TestOtherSpeakers(t *testing.T) {
+	history := []chat.Message{
+		{Author: "George", AuthorKind: chat.AuthorHuman},
+		{Author: "marina", AuthorKind: chat.AuthorAgent},
+		{Author: "Claude", AuthorKind: chat.AuthorExternal},
+		{Author: "george", AuthorKind: chat.AuthorHuman},
+	}
+	here := []chat.Participant{{Name: "George"}, {Name: "marina"}, {Name: "Hermes"}}
+	got := otherSpeakers(history, here, "marina")
+	want := []string{"George", "Hermes", "Claude"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Errorf("otherSpeakers = %v, want %v", got, want)
+	}
+}
+
 func TestCleanReplyTruncates(t *testing.T) {
 	got, pass := CleanReply(strings.Repeat("x", chat.MaxTextRunes+50), "marina")
 	if pass {
@@ -433,9 +491,10 @@ func TestParseReply(t *testing.T) {
 		// Cleaned once, like CleanReply: a second pass would drop "b".
 		{name: "stray close consumed once", raw: "hmm</think>b</think>c", wantText: "b</think>c"},
 		{name: "own turn header dropped", raw: "<|turn>model\n/wave @bob\nhi<turn|>", wantCmd: "wave", wantArg: "bob", wantText: "hi"},
+		{name: "invented speaker cut before its command is read", raw: "/wave @bob\nhi\ngeorge: /wave @ada", wantCmd: "wave", wantArg: "bob", wantText: "hi"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			act, text, pass := ParseReply(tc.raw, "marina")
+			act, text, pass := ParseReply(tc.raw, "marina", "george")
 			if pass != tc.wantPass {
 				t.Fatalf("pass = %v, want %v", pass, tc.wantPass)
 			}
@@ -1396,6 +1455,23 @@ func TestAnObserverIsNotInTheSystemPrompt(t *testing.T) {
 	t.Error("the prompt does not say who is present at all")
 }
 
+// The runner tells the cleaner who else the model has been shown, so a reply
+// that runs on in another participant's voice is posted only up to the point
+// where the model stopped being itself.
+func TestRunnerDropsAnInventedReplyFromAnotherParticipant(t *testing.T) {
+	svc, rm, ctx := newRoomService(t)
+	_, llm := newFakeLLM(t, nil, reply{text: "Knock knock.\ngeorge: Who's there?\nmarina: Interrupting cow."})
+	startRunner(t, svc, llm, testAgent(rm, nil))
+	waitForAgent(t, svc, rm.ID, "marina")
+	if _, err := svc.Post(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}, "@marina tell me a joke"); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the agent to answer", func() bool { return len(texts(t, svc, rm.ID)) == 2 })
+	if got := texts(t, svc, rm.ID)[1]; got != "Knock knock." {
+		t.Errorf("posted %q, want the reply cut where george's invented line begins", got)
+	}
+}
+
 // A running agent is given the saved prompt it names, re-read each turn so an
 // edit takes effect at the next one; a prompt that disappears is reported and
 // the built-in text used instead rather than the agent going silent.
@@ -2091,9 +2167,10 @@ func TestDraftText(t *testing.T) {
 		{"<think>yes</think>Hello", "Hello"},
 		{"<|channel>thought\nshould I", ""},
 		{"Knock knock.<|turn>user\nbob: who's there", "Knock knock."},
+		{"Knock knock.\ngeorge: who's there", "Knock knock."},
 		{"/wave @bob\nHello", "Hello"},
 	} {
-		if got := draftText(tc.raw, "marina"); got != tc.want {
+		if got := draftText(tc.raw, "marina", "george"); got != tc.want {
 			t.Errorf("draftText(%q) = %q, want %q", tc.raw, got, tc.want)
 		}
 	}

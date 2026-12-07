@@ -196,6 +196,10 @@ var (
 	// "user" is an invented speaker, and the cut is right.
 	turnHeaderRe = regexp.MustCompile(`^\s*(?:<\|turn>|<start_of_turn>|<\|im_start\|>)\s*(?:model|assistant)[ \t]*\n?`)
 	passRe       = regexp.MustCompile(`(?i)^\**\s*` + PassToken + `\s*\**[.!]?$`)
+	// trailingTagRe is a closing HTML tag, or several, ending the reply. A
+	// model that has lost its template reaches for any closing mark it knows
+	// when it runs out of turn: "Interrupting cow.</p>" was posted once.
+	trailingTagRe = regexp.MustCompile(`(?:\s*</[A-Za-z][A-Za-z0-9]*>)+\s*$`)
 	// fumbledPassRe catches a reply that is one word beginning with the pass
 	// token and nothing else — "PASSEn", say. A small model mangles the token
 	// often enough that the alternative is its refusal to speak being posted
@@ -219,10 +223,11 @@ var reasoningTags = [][2]string{{"<think>", "</think>"}, {"<|channel>", "<channe
 
 // stripScaffold removes what a model leaks of its chat template: the text it
 // generated past the end of its turn, its reasoning, and a code fence around
-// the whole reply. CleanReply and ParseReply both start here, exactly once, so
-// slash commands and prose are read from the same text and a reply is cleaned
-// the same way whichever path the runner took.
-func stripScaffold(raw string) string {
+// the whole reply. others are the names of everyone else the model has been
+// shown, whose lines it may invent. CleanReply and ParseReply both start here,
+// exactly once, so slash commands and prose are read from the same text and a
+// reply is cleaned the same way whichever path the runner took.
+func stripScaffold(raw, self string, others []string) string {
 	t := turnHeaderRe.ReplaceAllString(raw, "")
 	t = turnMarkRe.ReplaceAllString(t, "")
 	for _, tag := range reasoningTags {
@@ -249,11 +254,69 @@ func stripScaffold(raw string) string {
 			t = t[j+len(close):]
 		}
 	}
-	t = strings.TrimSpace(t)
+	t = cutInventedSpeakers(t, self, others)
+	t = strings.TrimSpace(trailingTagRe.ReplaceAllString(t, ""))
 	if m := fenceRe.FindStringSubmatch(t); m != nil {
 		t = strings.TrimSpace(m[1])
 	}
 	return t
+}
+
+// cutInventedSpeakers drops a reply from the first line that opens as somebody
+// else speaking.
+//
+// The transcript a model is shown renders everyone else as "Name: text", one
+// to a line, so that is the shape it has learned for another speaker's turn.
+// A model that overruns its own turn carries on in exactly that shape: Alec
+// once answered its knock-knock joke in George's voice, with no template
+// token in sight for the cleaner to cut at. Only names the model has actually
+// been shown count, so "Note: ..." or "PS: ..." is never mistaken for a
+// speaker, and a leading "@" is left alone because "@George: thanks" is the
+// model addressing someone, not impersonating them. The model's own name is
+// not another speaker however the caller lists it: a reply prefixed with it
+// is a transcript echo, which cleanText strips.
+func cutInventedSpeakers(t, self string, others []string) string {
+	if len(others) == 0 {
+		return t
+	}
+	lines := strings.Split(t, "\n")
+	for i, line := range lines {
+		l := strings.Trim(strings.TrimSpace(line), "*")
+		l = strings.TrimSpace(l)
+		for _, name := range others {
+			if strings.EqualFold(name, self) || len(l) <= len(name) || !strings.EqualFold(l[:len(name)], name) {
+				continue
+			}
+			rest := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(l[len(name):]), "*"))
+			if strings.HasPrefix(rest, ":") {
+				return strings.Join(lines[:i], "\n")
+			}
+		}
+	}
+	return t
+}
+
+// otherSpeakers is everyone the model has been shown other than itself: those
+// present, and the authors of the history it was given, since a model that
+// invents a line picks a name it has seen, whether or not its owner is still
+// in the room.
+func otherSpeakers(history []chat.Message, here []chat.Participant, self string) []string {
+	seen := map[string]bool{strings.ToLower(self): true}
+	var names []string
+	add := func(n string) {
+		if n == "" || seen[strings.ToLower(n)] {
+			return
+		}
+		seen[strings.ToLower(n)] = true
+		names = append(names, n)
+	}
+	for _, p := range here {
+		add(p.Name)
+	}
+	for _, m := range history {
+		add(m.Author)
+	}
+	return names
 }
 
 // CleanReply normalises raw model output into something postable, reporting
@@ -261,11 +324,12 @@ func stripScaffold(raw string) string {
 //
 // Small models leak their scaffolding: a reasoning block, a code fence around
 // plain prose, their own name echoed as a transcript prefix, the whole reply in
-// quotes, the end of their turn and an invented next one. None of that belongs
-// in the room, and stripping it is cheaper than prompting hard enough to
-// prevent it.
-func CleanReply(raw, name string) (text string, pass bool) {
-	return cleanText(stripScaffold(raw), name)
+// quotes, the end of their turn and an invented next one in another
+// participant's voice. None of that belongs in the room, and stripping it is
+// cheaper than prompting hard enough to prevent it. others are the names of
+// everyone else the model was shown, so the invented turn can be recognised.
+func CleanReply(raw, name string, others ...string) (text string, pass bool) {
+	return cleanText(stripScaffold(raw, name, others), name)
 }
 
 // cleanText is CleanReply after stripScaffold, for a caller that has already
