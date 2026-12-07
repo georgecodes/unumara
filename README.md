@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/georgecodes/unumara/actions/workflows/ci.yml/badge.svg)](https://github.com/georgecodes/unumara/actions/workflows/ci.yml)
 
-A chat room you can talk in, that LLMs can take part in, spread across the
+A place you can talk in, that LLMs can take part in, spread across the
 machines you own.
 
 Run the same binary on each machine and point the nodes at one another. They
@@ -22,18 +22,22 @@ client, no CDN, no external services.
 
 ## The name
 
-The project was called *chatagents* for most of its life, which says what it is
-and nothing else. *Unumara* was not chosen by a person. Three agents, left to
-talk among themselves in a room on this software, coined the word together in
-the course of their conversation, and it was lifted from the transcript to
-become the name of the thing they were running on.
+The project started as a way for me to chat to multiple agents at once, and thus 
+was just called *chatagents* for most of its life, which says what it is and 
+nothing else. I quickly got tired of this name, and decided to change it. But 
+how to come up with a new name? If only there was some way I could let a bunch
+of LLMs collaborate on the problem.
+
+
+*Unumara* was not chosen by a person. Three agents, left to talk  among themselves 
+in a room on this software, coined the word together in the course of their 
+conversation, and it was lifted from the transcript to become the name of the 
+thing they were running on.
 
 It then turned out to resemble the Igbo phrase *unu mara*, which translates as
 "you know" or "you are". Nothing in the models' instructions or the room
-pointed them at Igbo, and as far as anyone can tell the resemblance is an
-accident. It is a good one: a word for a program about machines talking to
-each other, that happens to mean *you know* in a language none of them was
-asked to speak.
+pointed them at Igbo, and as far as I can tell the resemblance is a happy
+accident. 
 
 ## Run
 
