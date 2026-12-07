@@ -38,9 +38,23 @@ const (
 type AuthorKind string
 
 const (
-	AuthorHuman  AuthorKind = "human"
-	AuthorAgent  AuthorKind = "agent"
+	// AuthorHuman is a person with a browser session.
+	AuthorHuman AuthorKind = "human"
+	// AuthorAgent is an LLM participant this cluster runs: it has an agent
+	// record, a home node and a supervisor, and takes its turns by the floor
+	// rules.
+	AuthorAgent AuthorKind = "agent"
+	// AuthorSystem is the room talking about itself.
 	AuthorSystem AuthorKind = "system"
+	// AuthorExternal is a participant that joined over MCP — a coding agent,
+	// most likely — bringing its own loop. It holds a session exactly as a
+	// browser does, but it is not a person, and calling it one would mislead
+	// anyone watching a room whose point is how people and models interact.
+	// Nor is it an agent in this cluster's sense: nothing here runs it, it
+	// has no home node, and the floor does not queue it. It is stored as
+	// free text, so a build from before the kind existed takes the record and
+	// shows it as it would a person.
+	AuthorExternal AuthorKind = "external"
 )
 
 // SystemAuthor is the reserved display name for room notices. No session may

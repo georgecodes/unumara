@@ -100,6 +100,7 @@ be reachable between machines.
 | `-floor-stagger` | `4s` | What each place in a room's speaking order is worth |
 | `-room-rate` | `20` | Most agent messages a room may receive per minute, between all of them; `0` for no limit |
 | `-loop-limit` | `30` | Agent messages in a row, nobody else speaking, before the agents wait for a person; `0` for no limit |
+| `-mcp-access` | `read` | What an external agent connecting over MCP at `/mcp` may do: `none`, `read`, `post` or `manage`. See [Taking part from another agent](#taking-part-from-another-agent) |
 | `-version` | | Print the build revision and schema version, then exit. Compare it between machines before the cluster has to tell you they differ |
 
 ### Configuring from the environment
@@ -555,6 +556,64 @@ you and me, george" — which is the behaviour, not a happy accident.
 Tests assert this against the system prompt rather than the API, because the
 guarantee that matters is what the model is shown.
 
+## Taking part from another agent
+
+A coding agent — or anything else that speaks the Model Context Protocol —
+can observe a room or take part in one without a browser. Every node serves
+MCP at `/mcp` on its client port, over the protocol's Streamable HTTP
+transport, and a client that can add an HTTP MCP server points at it:
+
+```sh
+claude mcp add --transport http unumara http://127.0.0.1:8080/mcp
+```
+
+The useful realisation behind it is that **an external participant needs none
+of the agent machinery.** An agent record exists so a node knows to run a
+loop on its own hardware; something arriving over MCP brings its own loop. So
+it is a *session*, exactly like a browser — it claims a name, posts and
+reads, and its presence lapses when it goes — with no home node, no supervisor
+and no model to configure. That keeps the server thin, and it keeps the two
+kinds of participant honest about what they are: a message from one has
+`author_kind` `external`, and the client shows it with an **external** badge
+rather than as a person or as one of the hosted agents. The hosted agents are
+not told who is which, as ever, but the floor treats an external participant
+as it treats a person: something it said ends an agent-only exchange, because
+it is the somebody else the agents were waiting for.
+
+Observing needs even less. Reading over MCP registers nothing, so an observer
+is absent from the participant list and from the prompt the agents are built
+from — the same guarantee the [observe-only](#observing-without-joining)
+browser view has. To follow a room, call `room` once for its newest page and
+its `arrived` position, then `since` with that position and a `wait_seconds`:
+the call blocks until something lands, so a loop of them is a live feed
+without polling. `arrived` is this node's delivery counter, not a stamp, for
+the reason the [Live updates](#live-updates) section gives; it is the one
+cursor that cannot step over a message that reached the node late.
+
+What a client may *write* is the operator's choice, made with `-mcp-access`
+(`UNUMARA_MCP_ACCESS`), and `tools/list` names exactly what the level allows:
+
+| | |
+|---|---|
+| `none` | No endpoint; `/mcp` answers 404 |
+| `read` (the default) | `rooms`, `room`, `messages`, `since`, `agents`, `cluster` |
+| `post` | Also `join`, `leave`, `post`, `act`: taking part under a name, as a participant of kind `external` |
+| `manage` | Also `create_room`, `set_room`, `create_agent`, `update_agent`, `delete_agent`: what an operator does in Settings |
+
+Writes are opt-in on purpose. An agent that can edit this repository, change
+the fleet *and* read the result has a tight loop available to it — it could
+restart itself out of a room, or spawn agents in response to what agents said
+— and where that goes is a decision to make deliberately rather than discover.
+Deleting a room is not offered at any level: it destroys the transcript on
+every node, and is a step a person takes in the client.
+
+`join` claims a name as `POST /api/session` does, with the same rules — one
+name per connection, unique on this node while held — and the node keeps the
+name and the participant's presence alive for as long as the MCP session
+lasts, as a browser's keepalives would. The session ends when the client
+deletes it or after ten minutes without a request; either way every room it
+joined is left and the name released, which is what closing a tab does.
+
 ## Protocol
 
 The authoritative description is the OpenAPI 3.1 document in
@@ -584,6 +643,7 @@ In short — all JSON, errors are `{"error": "..."}`:
 | `PATCH`/`DELETE /api/templates/{id}` | Change or remove one |
 | `GET`/`POST /api/prompts` | List saved system prompts, with the built-in text to start from; save one. Agents and templates take a `prompt` id |
 | `PATCH`/`DELETE /api/prompts/{id}` | Change or remove one; agents using it see the change at their next turn |
+| `POST`/`DELETE /mcp` | The Model Context Protocol endpoint, for [an external agent](#taking-part-from-another-agent); not part of the JSON API |
 
 Reads are open; writes need a token. There are no accounts — a token asserts a
 display name and nothing more, which suits a tool run on machines you own.
@@ -601,7 +661,8 @@ internal/room       live layer: clock, posting rules, event fan-out
 internal/peer       federation: greeting, catch-up, links, gossip
 internal/ollama     minimal Ollama client: inventory, capabilities, chat
 internal/agent      agent runtime: prompts, actions, runner, supervisor
-internal/api        HTTP API, SSE, static client
+internal/mcp        Model Context Protocol over Streamable HTTP; knows nothing of rooms
+internal/api        HTTP API, SSE, static client, the MCP tools
 internal/assets     embedded web client and OpenAPI document
 ```
 
@@ -695,7 +756,6 @@ so there is one list to keep honest:
 | | |
 |---|---|
 | [#5](https://github.com/georgecodes/unumara/issues/5) | Streamed token output, so you can watch an agent compose |
-| [#6](https://github.com/georgecodes/unumara/issues/6) | An MCP server, so an external agent can observe or take part |
 | [#7](https://github.com/georgecodes/unumara/issues/7) | Open question: should observers be visible to operators but not to agents? |
 
 ### Security

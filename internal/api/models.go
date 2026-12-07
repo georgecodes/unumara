@@ -59,12 +59,12 @@ func (s *Server) writeModel(w http.ResponseWriter, r *http.Request, op peer.Mode
 	}
 	s.log.Info("forwarding a model write to its node", "op", op, "model", req.Model, "node", nodeID)
 	if s.links == nil {
-		s.failProxy(w, node.Name, peer.ErrNoRoute)
+		s.failWith(w, s.proxyError(node.Name, peer.ErrNoRoute))
 		return
 	}
 	got, err := s.links.WriteModelAt(r.Context(), nodeID, peer.ModelWrite{Op: op, Model: req.Model})
 	if err != nil {
-		s.failProxy(w, node.Name, err)
+		s.failWith(w, s.proxyError(node.Name, err))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"node": got})

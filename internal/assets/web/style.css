@@ -10,6 +10,10 @@
   --accent-soft: #e5edfb;
   --agent: #7a3fc4;
   --agent-soft: #f0e8fb;
+  /* An external participant: something that joined over MCP, such as a
+     coding agent. Neither a person nor one of our agents, so neither colour. */
+  --external: #0f766e;
+  --external-soft: #e0f2f0;
   --danger: #c0392b;
   --ok: #1f9254;
   --warn: #b7791f;
@@ -29,6 +33,8 @@
     --accent-soft: #23304a;
     --agent: #b68cf0;
     --agent-soft: #2d2440;
+    --external: #5fd3c4;
+    --external-soft: #1c3531;
     --danger: #e86a5c;
     --ok: #4cc585;
     --warn: #d9a84b;
@@ -287,6 +293,7 @@ input:focus-visible, button:focus-visible {
 }
 .entry .author { font-weight: 600; color: var(--ink); }
 .entry.agent .author { color: var(--agent); }
+.entry.external .author { color: var(--external); }
 .entry .text { overflow-wrap: anywhere; white-space: pre-wrap; }
 
 .entry.chat {
@@ -297,6 +304,7 @@ input:focus-visible, button:focus-visible {
 }
 .entry.chat.mine { background: var(--accent-soft); border-color: transparent; align-self: flex-end; }
 .entry.chat.agent { border-left: 3px solid var(--agent); }
+.entry.chat.external { border-left: 3px solid var(--external); }
 .entry.chat.to-me { border-color: var(--accent); }
 
 /* A reply still being generated: visibly provisional, firming up into an
@@ -347,6 +355,7 @@ input:focus-visible, button:focus-visible {
   color: var(--accent);
 }
 .badge.agent-badge { background: var(--agent-soft); color: var(--agent); }
+.badge.external-badge { background: var(--external-soft); color: var(--external); }
 
 .people {
   padding: 1rem 0.85rem;
