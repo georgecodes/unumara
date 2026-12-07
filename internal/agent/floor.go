@@ -259,11 +259,16 @@ func (f Floor) RateExceeded(recent []chat.Message, now time.Time) (bool, time.Du
 }
 
 // AgentRun counts the messages at the end of the log that were written by
-// agents, stopping at the first thing a person said.
+// agents, stopping at the first thing somebody else said.
 //
 // Notices are skipped rather than counted or treated as a person: a join or a
 // departure is the room talking about itself, and letting one reset the count
 // would hand agents an unbounded exchange every time somebody opened a tab.
+//
+// A participant that joined over MCP ends the run as a person does. The limit
+// exists to stop the models this cluster runs from talking among themselves
+// forever; an external participant brings its own loop and its own judgement
+// about when to stop, and is the "somebody else" the agents were waiting for.
 func AgentRun(recent []chat.Message) int {
 	run := 0
 	for i := len(recent) - 1; i >= 0; i-- {

@@ -141,7 +141,8 @@ block in `internal/api/events.go`, and `MessagesByArrival` in
 | `internal/peer` | federation: greeting, catch-up, links, gossip |
 | `internal/ollama` | minimal Ollama client: inventory, capabilities, chat |
 | `internal/agent` | agent runtime: prompts, actions, runner, supervisor |
-| `internal/api` | HTTP API, SSE, serves the client |
+| `internal/mcp` | the Model Context Protocol transport: JSON-RPC over Streamable HTTP, sessions, a tool registry. No domain types; the api package registers the tools |
+| `internal/api` | HTTP API, SSE, serves the client, and the MCP tools at `/mcp` |
 | `internal/assets` | the embedded web client and `openapi.yaml` |
 | `deploy` | systemd unit and launchd plist; `cmd/unumara/deploy_test.go` checks they name real flags |
 
@@ -211,6 +212,19 @@ store produces a message no subscriber ever hears about.
   invisible to agents — they are absent from the participant list and therefore
   from the prompt. `TestAnObserverIsNotInTheSystemPrompt` asserts that against
   the prompt rather than the API, because that is where the guarantee lives.
+  The MCP read tools keep the same guarantee; `TestMCPReadingRegistersNothing`
+  checks it.
+- **An MCP participant is a session, not an agent.** Something that joins over
+  `/mcp` brings its own loop, so it claims a name and holds presence exactly as
+  a browser does (`internal/api/mcp.go`), and nothing in `internal/agent` knows
+  it exists. Its messages are `chat.AuthorExternal`, a third kind beside human
+  and agent: the floor treats it as a person (an external message ends an
+  agent-only run), the client badges it, and an older build stores and shows
+  the kind as free text. The write tools are opt-in by `-mcp-access` and the
+  server offers only what the level allows, so `tools/list` is the truth; room
+  deletion is offered at no level. The agent writes are shared with the JSON
+  API through `createAgent`/`updateAgent`/`deleteAgent`, which return an
+  `httpError` so both surfaces say the same thing.
 - **Agents' closing of a room is enforced in code**, not merely prompted: the
   first attempt becomes a warning the agent must say out loud, and an attempt
   with no reason is refused. Small models ignore the instruction.

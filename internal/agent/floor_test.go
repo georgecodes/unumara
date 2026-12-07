@@ -38,6 +38,14 @@ func notice(secs int, text string) chat.Message {
 	return m
 }
 
+// external is something said by a participant that joined over MCP: not a
+// person, not one of our agents.
+func external(author string, secs int, text string) chat.Message {
+	m := said(author, "", secs, text)
+	m.AuthorKind = chat.AuthorExternal
+	return m
+}
+
 func agentHere(name, id string) chat.Participant {
 	return chat.Participant{Node: "n1", Name: name, Kind: chat.AuthorAgent, AgentID: id}
 }
@@ -334,6 +342,12 @@ func TestAgentRunCounting(t *testing.T) {
 			said("george", "", 0, "y"),
 			said("ada", "a1", 1, "a"), notice(2, "bob joined"), said("bruno", "a2", 3, "b"),
 		}, 2},
+		// An external participant brings its own loop and judgement; it is
+		// the somebody else the agents were waiting for, as a person is.
+		{"external participant ends the run", []chat.Message{
+			said("ada", "a1", 0, "a"), said("bruno", "a2", 1, "b"),
+			external("coder", 2, "carry on"), said("ada", "a1", 3, "c"),
+		}, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := AgentRun(tc.log); got != tc.want {

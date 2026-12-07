@@ -75,16 +75,21 @@ func (s *Server) handleDeletePrompt(w http.ResponseWriter, r *http.Request) {
 
 // failPrompt maps a prompt-write error to a status.
 func (s *Server) failPrompt(w http.ResponseWriter, err error) {
+	s.failWith(w, s.promptError(err))
+}
+
+// promptError is failPrompt's mapping, for a shared write to return.
+func (s *Server) promptError(err error) error {
 	switch {
 	case errors.Is(err, store.ErrNotFound):
-		fail(w, http.StatusNotFound, "no such prompt")
+		return &httpError{http.StatusNotFound, "no such prompt"}
 	case errors.Is(err, room.ErrPromptDeleted):
-		fail(w, http.StatusGone, err.Error())
+		return &httpError{http.StatusGone, err.Error()}
 	case errors.Is(err, store.ErrPromptNameTaken), errors.Is(err, ErrPromptUnsupported):
-		fail(w, http.StatusConflict, err.Error())
+		return &httpError{http.StatusConflict, err.Error()}
 	case errors.Is(err, room.ErrInvalid):
-		fail(w, http.StatusBadRequest, err.Error())
+		return &httpError{http.StatusBadRequest, err.Error()}
 	default:
-		s.failErr(w, err)
+		return s.statusError(err)
 	}
 }

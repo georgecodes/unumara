@@ -273,7 +273,7 @@
 
             <article v-for="m in messages" :key="m.node + ':' + m.seq"
                      :class="['entry', m.kind,
-                              { mine: isMe(m.author), 'to-me': mentionsMe(m), agent: isAgent(m) }]">
+                              { mine: isMe(m.author), 'to-me': mentionsMe(m), agent: isAgent(m), external: isExternal(m) }]">
               <!-- Actions and notices read as one line about the room -->
               <div v-if="m.kind !== 'chat'" class="text">
                 <span class="glyph" aria-hidden="true">{{ m.kind === 'action' ? '✦' : '·' }}</span><template
@@ -292,6 +292,7 @@
                           :title="isMe(m.author) ? 'This is you' : 'Mention @' + m.author"
                           @click="insertMention(m.author)">{{ m.author }}</button>
                   <span v-if="isAgent(m)" class="badge agent-badge" title="An LLM participant">agent</span>
+                  <span v-if="isExternal(m)" class="badge external-badge" title="A participant connected over MCP, such as a coding agent">external</span>
                   <span v-if="mentionsMe(m)" class="badge">mentions you</span>
                   <time :datetime="m.stamp && m.stamp.wall">{{ formatTime(m.stamp && m.stamp.wall) }}</time>
                 </div>
@@ -324,6 +325,7 @@
                         @click="insertMention(p.name)">{{ p.name }}</button>
                 <span v-if="p.kind === 'agent'" class="badge agent-badge"
                       :title="(agents.find(a => a.agent.id === p.agent_id) || {}).agent ? (agents.find(a => a.agent.id === p.agent_id)).agent.model : 'An LLM participant'">agent</span>
+                <span v-if="p.kind === 'external'" class="badge external-badge" title="A participant connected over MCP, such as a coding agent">external</span>
                 <span class="muted small node-tag" :title="'On node ' + nodeName(p.node)">{{ nodeName(p.node) }}</span>
               </li>
             </ul>
@@ -336,7 +338,7 @@
               <li v-for="(p, i) in suggestions" :key="p.node + ':' + p.name" role="option"
                   :class="{ active: i === suggestIndex }" :aria-selected="i === suggestIndex"
                   @mousedown.prevent="pickSuggestion(p)">
-                @{{ p.name }}<span v-if="p.kind === 'agent'" class="badge agent-badge">agent</span>
+                @{{ p.name }}<span v-if="p.kind === 'agent'" class="badge agent-badge">agent</span><span v-if="p.kind === 'external'" class="badge external-badge">external</span>
               </li>
             </ul>
             <input v-model="draft" maxlength="4000" autocomplete="off" ref="draftEl"

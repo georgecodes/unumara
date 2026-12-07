@@ -98,6 +98,9 @@ createApp({
     };
     const mentionsMe = (m) => (m.mentions || []).some(isMe);
     const isAgent = (m) => m.author_kind === 'agent';
+    // Something that joined over MCP — a coding agent, say. Not a person and
+    // not one of our agents, and shown as neither.
+    const isExternal = (m) => m.author_kind === 'external';
     const nodeName = (id) => (nodes.value.find((n) => n.id === id) || {}).name || id;
     const roomName = (id) => (rooms.value.find((r) => r.id === id) || {}).name || id;
 
@@ -848,7 +851,7 @@ createApp({
       showNewRoom, newRoomName, newRoomTopic, showRoomMenu, canPost,
       join, observe, stopObserving, leave, openRoom, createRoom, setState, deleteRoom, send, reload,
       updateSuggestions, pickSuggestion, onDraftKey, insertMention,
-      isMe, mentionsMe, isAgent, nodeName, roomName, nodeState, nodeLink,
+      isMe, mentionsMe, isAgent, isExternal, nodeName, roomName, nodeState, nodeLink,
       segments, formatTime, stampToCursor, loadCluster,
       openModels, modelBusy, modelError, toggleModels, showingModels, modelKey,
       inMemory, modelSummary, modelInMemory, setLoaded,

@@ -66,6 +66,7 @@ type options struct {
 	roomRate, loopLimit                      *int
 	peerAddr, advertise, clusterKey, keyFile *string
 	insecure, version                        *bool
+	mcpAccess                                *string
 	peers                                    peerList
 }
 
@@ -97,6 +98,10 @@ func defineFlags(fs *flag.FlagSet) *options {
 		insecure: fs.Bool("peer-insecure", false,
 			"run peer links in the clear instead of deriving TLS from the cluster key; the key then travels in plaintext and is replayable"),
 		version: fs.Bool("version", false, "print the build revision and schema version, then exit"),
+
+		mcpAccess: fs.String("mcp-access", string(api.MCPRead),
+			"what an external agent connecting over MCP at /mcp may do: none, read (rooms, messages, the fleet), "+
+				"post (also join rooms and speak), or manage (also configure agents and rooms)"),
 	}
 	fs.Var(&o.peers, "peer", "address of a peer node, e.g. barn:8080 (repeatable, or comma-separated)")
 	fs.Usage = usage(fs)
@@ -120,6 +125,10 @@ func run() error {
 	}
 
 	level, err := parseLevel(*o.logLevel)
+	if err != nil {
+		return err
+	}
+	mcpAccess, err := api.ParseMCPAccess(*o.mcpAccess)
 	if err != nil {
 		return err
 	}
@@ -254,12 +263,19 @@ func run() error {
 		log.Info("agent hosting disabled (-ollama is empty)")
 	}
 
+	handler := api.New(svc, api.Options{
+		Spec: assets.Spec(), Web: assets.Web(),
+		Links: mgr, Agents: supervisor, MCP: mcpAccess, Log: log,
+	})
+	// Expires MCP sessions that have gone quiet and keeps live ones present,
+	// as a browser's keepalives would.
+	go handler.Run(ctx)
+	if mcpAccess != api.MCPOff {
+		log.Info("mcp endpoint enabled", "path", "/mcp", "access", mcpAccess)
+	}
 	srv := &http.Server{
-		Addr: *o.addr,
-		Handler: api.New(svc, api.Options{
-			Spec: assets.Spec(), Web: assets.Web(),
-			Links: mgr, Agents: supervisor, Log: log,
-		}),
+		Addr:    *o.addr,
+		Handler: handler,
 		// No write timeout: event streams are long-lived by design and a
 		// deadline would sever them mid-conversation.
 		ReadHeaderTimeout: 10 * time.Second,

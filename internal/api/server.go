@@ -8,6 +8,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +22,7 @@ import (
 	"unumara/internal/agent"
 	"unumara/internal/chat"
 	"unumara/internal/hlc"
+	"unumara/internal/mcp"
 	"unumara/internal/peer"
 	"unumara/internal/room"
 	"unumara/internal/store"
@@ -43,6 +45,7 @@ type Server struct {
 	mux    *http.ServeMux
 	links  *peer.Manager     // link health and agent write routing
 	agents *agent.Supervisor // live agent state, nil when this node hosts none
+	mcp    *mcp.Server       // the MCP endpoint, nil when access is off
 }
 
 // Options configures a Server.
@@ -57,7 +60,10 @@ type Options struct {
 	// Agents supervises this node's agents and reports what they are doing.
 	// Optional: a node without Ollama hosts none.
 	Agents *agent.Supervisor
-	Log    *slog.Logger
+	// MCP is how much an external agent connecting at /mcp may do. The zero
+	// value serves no endpoint.
+	MCP MCPAccess
+	Log *slog.Logger
 }
 
 // New wires up the routes.
@@ -106,10 +112,28 @@ func New(svc *room.Service, opts Options) *Server {
 	s.mux.HandleFunc("GET /api/openapi.yaml", s.handleSpec)
 	s.mux.HandleFunc("/api/", s.handleAPIFallback)
 
+	// The MCP endpoint sits on the client port: it is for a program that is
+	// not a browser, but one talking to this node as a client, not a peer.
+	if s.mcp = s.mcpServer(opts.MCP); s.mcp != nil {
+		s.mux.Handle("/mcp", s.mcp)
+	} else {
+		s.mux.HandleFunc("/mcp", mcpOff)
+	}
+
 	if s.web != nil {
 		s.mux.Handle("/", http.FileServerFS(s.web))
 	}
 	return s
+}
+
+// Run does the server's background work until ctx ends: expiring MCP
+// sessions that have gone quiet and keeping live ones present in their rooms.
+// Without it an MCP participant that vanishes stays in its rooms until its
+// presence lapses, and its name is held until its chat session does.
+func (s *Server) Run(ctx context.Context) {
+	if s.mcp != nil {
+		s.mcp.Run(ctx)
+	}
 }
 
 // ServeHTTP logs each request and dispatches it.
@@ -243,10 +267,19 @@ type clusterResponse struct {
 }
 
 func (s *Server) handleCluster(w http.ResponseWriter, r *http.Request) {
-	nodes, err := s.svc.Store().Nodes(r.Context())
+	res, err := s.cluster(r.Context())
 	if err != nil {
 		s.failErr(w, err)
 		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// cluster is this node's view of the cluster, shared with the MCP tools.
+func (s *Server) cluster(ctx context.Context) (clusterResponse, error) {
+	nodes, err := s.svc.Store().Nodes(ctx)
+	if err != nil {
+		return clusterResponse{}, err
 	}
 	self := s.svc.Identity()
 	for i := range nodes {
@@ -256,7 +289,7 @@ func (s *Server) handleCluster(w http.ResponseWriter, r *http.Request) {
 	if s.links != nil {
 		res.Links = s.links.Status()
 	}
-	writeJSON(w, http.StatusOK, res)
+	return res, nil
 }
 
 // --- rooms ------------------------------------------------------------------
@@ -319,25 +352,33 @@ func (s *Server) handlePatchRoom(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &req) {
 		return
 	}
-	id := r.PathValue("id")
-	before, err := s.svc.Room(r.Context(), id)
+	rm, err := s.setRoom(r.Context(), r.PathValue("id"), req, sess.Name)
 	if err != nil {
 		s.failErr(w, err)
 		return
 	}
-	rm, err := s.svc.SetRoomMeta(r.Context(), id, req.Name, req.Topic, req.State)
+	writeJSON(w, http.StatusOK, rm)
+}
+
+// setRoom changes a room's name, topic or state, announcing a state change
+// in the actor's name so a closed room explains itself. Shared with the MCP
+// tools.
+func (s *Server) setRoom(ctx context.Context, id string, req patchRoomRequest, actor string) (chat.Room, error) {
+	before, err := s.svc.Room(ctx, id)
 	if err != nil {
-		s.failErr(w, err)
-		return
+		return chat.Room{}, err
 	}
-	// Say who changed the state, so a closed room explains itself.
+	rm, err := s.svc.SetRoomMeta(ctx, id, req.Name, req.Topic, req.State)
+	if err != nil {
+		return chat.Room{}, err
+	}
 	if req.State != "" && req.State != before.State {
-		if _, err := s.svc.Notice(r.Context(), id,
-			fmt.Sprintf("%s %s the room", sess.Name, stateVerb(req.State))); err != nil {
+		if _, err := s.svc.Notice(ctx, id,
+			fmt.Sprintf("%s %s the room", actor, stateVerb(req.State))); err != nil {
 			s.log.Warn("announcing room state change", "room", id, "err", err)
 		}
 	}
-	writeJSON(w, http.StatusOK, rm)
+	return rm, nil
 }
 
 func (s *Server) handleDeleteRoom(w http.ResponseWriter, r *http.Request) {
@@ -635,26 +676,57 @@ func fail(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
+// httpError is a failure that already knows how it is reported: the status
+// and the message a handler sends. Writes shared between the JSON API and
+// the MCP tools return one from the step that failed, since each step has its
+// own wording, and each surface relays it — the API as a status and a body,
+// a tool as the text the model reads.
+type httpError struct {
+	Status  int
+	Message string
+}
+
+func (e *httpError) Error() string { return e.Message }
+
+// failWith writes an error: an httpError as it stands, anything else as
+// failErr would.
+func (s *Server) failWith(w http.ResponseWriter, err error) {
+	var he *httpError
+	if errors.As(err, &he) {
+		fail(w, he.Status, he.Message)
+		return
+	}
+	s.failErr(w, err)
+}
+
 // failErr maps a domain error to a status code. Anything unrecognised is a
 // 500 and is logged, since it means a bug rather than a bad request.
 func (s *Server) failErr(w http.ResponseWriter, err error) {
+	s.failWith(w, s.statusError(err))
+}
+
+// statusError is failErr's mapping, as an error a shared write can return.
+func (s *Server) statusError(err error) *httpError {
+	var he *httpError
 	switch {
+	case errors.As(err, &he):
+		return he
 	case errors.Is(err, store.ErrNotFound):
-		fail(w, http.StatusNotFound, "not found")
+		return &httpError{http.StatusNotFound, "not found"}
 	case errors.Is(err, store.ErrNameTaken):
-		fail(w, http.StatusConflict, "that name is in use on this node; pick another")
+		return &httpError{http.StatusConflict, "that name is in use on this node; pick another"}
 	case errors.Is(err, store.ErrRoomExists):
-		fail(w, http.StatusConflict, store.ErrRoomExists.Error())
+		return &httpError{http.StatusConflict, store.ErrRoomExists.Error()}
 	case errors.Is(err, room.ErrRoomDeleted):
-		fail(w, http.StatusGone, err.Error())
+		return &httpError{http.StatusGone, err.Error()}
 	case errors.Is(err, room.ErrClosed):
-		fail(w, http.StatusConflict, err.Error())
+		return &httpError{http.StatusConflict, err.Error()}
 	case errors.Is(err, room.ErrEmpty), errors.Is(err, room.ErrTooLong),
 		errors.Is(err, room.ErrBadName), errors.Is(err, room.ErrInvalid),
 		errors.Is(err, room.ErrBadPage):
-		fail(w, http.StatusBadRequest, err.Error())
+		return &httpError{http.StatusBadRequest, err.Error()}
 	default:
 		s.log.Error("request failed", "err", err)
-		fail(w, http.StatusInternalServerError, "internal error")
+		return &httpError{http.StatusInternalServerError, "internal error"}
 	}
 }

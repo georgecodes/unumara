@@ -25,6 +25,7 @@ import (
 type harness struct {
 	t      *testing.T
 	svc    *room.Service
+	api    *Server
 	server *httptest.Server
 	client *http.Client
 	token  string
@@ -51,10 +52,11 @@ func newHarnessWith(t *testing.T, configure func(*room.Service, *Options)) *harn
 	if configure != nil {
 		configure(svc, &opts)
 	}
-	srv := httptest.NewServer(New(svc, opts))
+	api := New(svc, opts)
+	srv := httptest.NewServer(api)
 	t.Cleanup(srv.Close)
 
-	return &harness{t: t, svc: svc, server: srv, client: srv.Client()}
+	return &harness{t: t, svc: svc, api: api, server: srv, client: srv.Client()}
 }
 
 // do issues a request, attaching the session token when one has been claimed.

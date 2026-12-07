@@ -69,14 +69,19 @@ func (s *Server) handleDeleteTemplate(w http.ResponseWriter, r *http.Request) {
 
 // failTemplate maps a template-write error to a status.
 func (s *Server) failTemplate(w http.ResponseWriter, err error) {
+	s.failWith(w, s.templateError(err))
+}
+
+// templateError is failTemplate's mapping, for a shared write to return.
+func (s *Server) templateError(err error) error {
 	switch {
 	case errors.Is(err, store.ErrNotFound):
-		fail(w, http.StatusNotFound, "no such template")
+		return &httpError{http.StatusNotFound, "no such template"}
 	case errors.Is(err, room.ErrTemplateDeleted):
-		fail(w, http.StatusGone, err.Error())
+		return &httpError{http.StatusGone, err.Error()}
 	case errors.Is(err, store.ErrTemplateNameTaken):
-		fail(w, http.StatusConflict, err.Error())
+		return &httpError{http.StatusConflict, err.Error()}
 	default:
-		s.failErr(w, err)
+		return s.statusError(err)
 	}
 }

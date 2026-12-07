@@ -73,6 +73,8 @@ tags:
     description: Saved agent descriptions, to rebuild or reuse an agent from
   - name: prompts
     description: Saved system prompts, offered in place of the built-in one
+  - name: mcp
+    description: The Model Context Protocol endpoint, for an external agent
 
 paths:
   /api/session:
@@ -1159,6 +1161,70 @@ paths:
               schema:
                 type: string
 
+  /mcp:
+    post:
+      tags: [mcp]
+      summary: The Model Context Protocol endpoint
+      description: |
+        Not part of the JSON API: this is MCP's Streamable HTTP transport,
+        JSON-RPC 2.0 messages posted one at a time and answered in the
+        response, for an external agent — a coding agent, say — to observe a
+        room or take part in one. `initialize` returns an `Mcp-Session-Id`
+        header that every later request must echo; `DELETE /mcp` with it ends
+        the session, leaving any rooms joined. `GET` is answered 405: nothing
+        is pushed, a client asks what has arrived since it last looked.
+
+        Served when the node is started with `-mcp-access` set to `read`,
+        `post` or `manage`, which decides the tools offered: reading rooms,
+        messages, the fleet and the cluster; also joining rooms and posting,
+        as a participant of kind `external`; also configuring agents and
+        rooms. `tools/list` names exactly what the level allows. The default
+        is `read`; `none` answers 404 here.
+
+        Reading over MCP registers nothing, so an observer is absent from the
+        participant list and from what the agents are told. Joining claims a
+        name as `POST /api/session` does, with the same conflict rules.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: One JSON-RPC 2.0 request or notification.
+              example: {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "since", "arguments": {"room": "lounge", "after": 42, "wait_seconds": 30}}}
+      responses:
+        '200':
+          description: The JSON-RPC response.
+          content:
+            application/json:
+              schema:
+                type: object
+        '202':
+          description: A notification was accepted; there is nothing to answer.
+        '400':
+          description: Malformed, or no session header on a request other than `initialize`.
+        '403':
+          description: A browser origin other than this node's own.
+        '404':
+          description: Unknown or expired session, or MCP is not enabled on this node.
+    delete:
+      tags: [mcp]
+      summary: End an MCP session
+      description: Leaves every room the session joined and releases its name, as `DELETE /api/session` does for a browser.
+      security: []
+      parameters:
+        - name: Mcp-Session-Id
+          in: header
+          required: true
+          schema:
+            type: string
+      responses:
+        '204':
+          description: Ended.
+        '404':
+          description: No such session.
+
 components:
   securitySchemes:
     bearer:
@@ -1429,11 +1495,13 @@ components:
           description: Display name. For a notice, the reserved name `system`.
         author_kind:
           type: string
-          enum: [human, agent, system]
+          enum: [human, agent, system, external]
           description: |
             Lets a client style an agent differently from a person. An agent's
             messages also carry `agent_id`, so a client can show which
-            configuration produced them.
+            configuration produced them. `external` is a participant that
+            joined over MCP, such as a coding agent: it holds a session like a
+            person but is not one, and nothing in this cluster runs it.
         agent_id:
           type: string
           description: Present when an agent authored the message.
@@ -1479,7 +1547,7 @@ components:
           description: As shown in the room; qualified when two nodes share the name.
         kind:
           type: string
-          enum: [human, agent]
+          enum: [human, agent, external]
         agent_id:
           type: string
         last_seen:
