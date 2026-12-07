@@ -106,10 +106,10 @@ func TestAgentsAndTemplatesReferencePrompts(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := s.CreateAgent(ctx, AgentSpec{Room: rm.ID, Name: "a", Model: "m", Prompt: strp("nope")}); !errors.Is(err, store.ErrNotFound) {
+	if _, err := s.CreateAgent(ctx, AgentSpec{Room: &rm.ID, Name: "a", Model: "m", Prompt: strp("nope")}); !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("unknown prompt on create err = %v, want ErrNotFound", err)
 	}
-	a, err := s.CreateAgent(ctx, AgentSpec{Room: rm.ID, Name: "marina", Model: "m", Prompt: strp(p.ID)})
+	a, err := s.CreateAgent(ctx, AgentSpec{Room: &rm.ID, Name: "marina", Model: "m", Prompt: strp(p.ID)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +136,7 @@ func TestAgentsAndTemplatesReferencePrompts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	built, err := s.CreateAgent(ctx, AgentSpec{Room: rm.ID, Template: tpl.ID})
+	built, err := s.CreateAgent(ctx, AgentSpec{Room: &rm.ID, Template: tpl.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +144,7 @@ func TestAgentsAndTemplatesReferencePrompts(t *testing.T) {
 		t.Errorf("agent from template prompt = %q, want %q", built.Prompt, p.ID)
 	}
 	// What the spec says wins over the template.
-	built2, err := s.CreateAgent(ctx, AgentSpec{Room: rm.ID, Name: "other", Template: tpl.ID, Prompt: strp("")})
+	built2, err := s.CreateAgent(ctx, AgentSpec{Room: &rm.ID, Name: "other", Template: tpl.ID, Prompt: strp("")})
 	if err != nil {
 		t.Fatal(err)
 	}

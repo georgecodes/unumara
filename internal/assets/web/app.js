@@ -4,11 +4,8 @@
 import { api, ApiError, session } from './api.js';
 import { MessageLog, segments, formatTime, stampToCursor } from './log.js';
 import { openStream } from './stream.js';
-import {
-  MODES, blankAgent, formFor, specFrom, stateLabel, modelsByNode, inMemory, modelSummary,
-  fillFromTemplate, templateSpecFrom,
-  blankPrompt, promptFormFor, promptSpecFrom, promptLabel,
-} from './agents.js';
+import { MODES, stateLabel, inMemory, modelSummary } from './agents.js';
+import { useAgentSettings } from './settings.js';
 
 const { createApp, ref, reactive, computed, nextTick, onBeforeUnmount } = Vue;
 
@@ -18,10 +15,6 @@ const PRESENCE_MS = 30_000;
 // How often to re-read the cluster view. Node records and link health arrive
 // by replication, not through the room's event stream, so this is a poll.
 const CLUSTER_MS = 15_000;
-// How often to re-read agent status while the panel is open. Live state is not
-// replicated — it changes every few seconds and only a watching operator cares
-// — so it is polled rather than pushed.
-const AGENTS_MS = 3_000;
 const BASE_TITLE = document.title;
 
 createApp({
@@ -73,17 +66,15 @@ createApp({
     const suggestions = ref([]);
     const suggestIndex = ref(0);
 
-    const agents = ref([]);
+    // Which of the two main views is showing: the room, or settings. The
+    // room stays open underneath settings — its stream keeps running and its
+    // unread count keeps counting — so coming back costs nothing.
+    const view = ref('room');
+    const settingsTab = ref('agents');
     const showAgents = ref(false);
-    const agentForm = ref(null);
-    const agentError = ref('');
     const hostsAgents = ref(false);
-    const templates = ref([]);
-    const prompts = ref([]);
-    const defaultPrompt = ref('');
-    const placeholders = ref([]);
-    const promptForm = ref(null);
-    const promptError = ref('');
+    // The agent chosen in the room panel's "add to this room" picker.
+    const addAgentID = ref('');
 
     const showNewRoom = ref(false);
     const newRoomName = ref('');
@@ -93,7 +84,6 @@ createApp({
     let stream = null;
     let presenceTimer = null;
     let clusterTimer = null;
-    let agentTimer = null;
     let unread = 0;
 
     // --- identity helpers ---------------------------------------------------
@@ -109,6 +99,7 @@ createApp({
     const mentionsMe = (m) => (m.mentions || []).some(isMe);
     const isAgent = (m) => m.author_kind === 'agent';
     const nodeName = (id) => (nodes.value.find((n) => n.id === id) || {}).name || id;
+    const roomName = (id) => (rooms.value.find((r) => r.id === id) || {}).name || id;
 
     // A node is reachable if it is us, or if some link to it is connected.
     // Showing this matters: without it a quiet room looks the same whether
@@ -291,15 +282,13 @@ createApp({
       log.clear();
       messages.value = log.items;
       error.value = '';
-      showAgents.value = false;
+      leaveSettings();
     }
 
     async function leave() {
       if (clusterTimer) clearInterval(clusterTimer);
       clusterTimer = null;
-      if (agentTimer) clearInterval(agentTimer);
-      agentTimer = null;
-      showAgents.value = false;
+      leaveSettings();
       if (observing.value) {
         stopObserving();
         return;
@@ -733,264 +722,89 @@ createApp({
     }
 
     // --- agents -------------------------------------------------------------
+    //
+    // Agents are configured in the settings view (settings.js). The room's
+    // own panel is a view of who is in this room, with a way to seat an
+    // agent here or take one out: seating is an edit of the agent's record
+    // naming this room, and its home node does the joining.
 
-    const modelChoices = computed(() => modelsByNode(nodes.value));
+    const settings = useAgentSettings({ nodes, node, roomList, canWrite, busy, notice, handle });
+    const { agents } = settings;
+
     const agentsInRoom = computed(() =>
-      agents.value.filter((a) => !roomID.value || a.agent.room === roomID.value),
+      agents.value.filter((a) => roomID.value && a.agent.room === roomID.value),
     );
-    // Which models the chosen home node has. Picking a model from a machine
-    // that does not have it would fail only once the agent tried to start, so
-    // the form narrows the list instead.
-    const modelsForHome = computed(() => {
-      const home = agentForm.value && agentForm.value.home;
-      const node = modelChoices.value.find((n) => n.id === home);
-      return node ? node.models : [];
-    });
-    // Rooms an agent may be put in. Archived rooms are left out — an archived
-    // transcript is finished, and an agent parked in one would sit there
-    // doing nothing — except the room the agent is already in, so an edit
-    // that touches nothing else is not refused for want of an option.
-    const agentRoomChoices = computed(() => {
-      const current = agentForm.value && agentForm.value.room;
-      return roomList.value.filter((r) => r.state !== 'archived' || r.id === current);
-    });
-    // Whether the open edit would move the agent, so the form can say what
-    // that means before it happens: the agent leaves one room and joins the
-    // other, and both rooms see it.
-    const agentMoving = computed(() => {
-      const form = agentForm.value;
-      if (!form || !form.id) return false;
-      const live = agents.value.find((a) => a.agent.id === form.id);
-      return !!live && live.agent.room !== form.room;
+    // Agents that could be added to this room: those in no room first, since
+    // seating one of those takes it from nowhere, then those in another room,
+    // which a move would take away from it. Said in the label, so nobody
+    // moves an agent out of a conversation by mistake.
+    const agentChoicesForRoom = computed(() => {
+      const others = agents.value.filter((a) => a.agent.room !== roomID.value);
+      const label = (a) => a.agent.name + (a.agent.enabled ? '' : ' (off)');
+      return {
+        free: others.filter((a) => !a.agent.room).map((a) => ({ id: a.agent.id, label: label(a) })),
+        elsewhere: others.filter((a) => a.agent.room).map((a) => ({
+          id: a.agent.id, label: `${label(a)} — from ${roomName(a.agent.room)}`,
+        })),
+      };
     });
 
-    async function loadAgents() {
-      try {
-        const res = await api.agents();
-        agents.value = res.agents || [];
-        // Templates ride the same timer: they are few, and one saved on
-        // another node should turn up here without a reload.
-        const saved = await api.templates();
-        templates.value = saved.templates || [];
-        // So do prompts, for the same reason.
-        const sys = await api.prompts();
-        prompts.value = sys.prompts || [];
-        defaultPrompt.value = sys.default || '';
-        placeholders.value = sys.placeholders || [];
-      } catch (err) {
-        handle(err);
-      }
+    async function addAgentToRoom() {
+      const id = addAgentID.value;
+      const status = agents.value.find((a) => a.agent.id === id);
+      if (!status || !roomID.value || !canWrite.value) return;
+      await settings.setAgentRoom(status, roomID.value);
+      addAgentID.value = '';
     }
 
-    // --- templates ----------------------------------------------------------
-    //
-    // A template is an agent's description with no room and no home node, so
-    // an agent can be deleted and rebuilt, or the same character started on
-    // another machine, without retyping it.
-
-    // The template the open form was filled from names a model this node
-    // lacks; say so rather than leave a blank model picker to be puzzled over.
-    const templateModelMissing = computed(() => {
-      const form = agentForm.value;
-      if (!form || !form.template) return '';
-      const tpl = templates.value.find((t) => t.id === form.template);
-      if (!tpl || !tpl.model || modelsForHome.value.includes(tpl.model)) return '';
-      return tpl.model;
-    });
-
-    function applyTemplate() {
-      const form = agentForm.value;
-      if (!form) return;
-      const tpl = templates.value.find((t) => t.id === form.template);
-      if (tpl) fillFromTemplate(form, tpl, modelsForHome.value);
-    }
-
-    // useTemplate starts a new agent from a saved description.
-    function useTemplate(tpl) {
-      if (!canWrite.value) return;
-      newAgent();
-      agentForm.value.template = tpl.id;
-      applyTemplate();
-    }
-
-    // saveTemplate keeps a description of the agent being edited, or of one in
-    // the list. A template of the same name is replaced, with a confirmation,
-    // since "save marina again" almost always means "update marina".
-    async function saveTemplate(source) {
-      if (!canWrite.value || busy.value) return;
-      const name = window.prompt('Save this agent as a template called:', source.name || '');
-      if (name === null) return;
-      const spec = templateSpecFrom(source, name);
-      if (!spec.name) return;
-      const existing = templates.value.find((t) => t.name.toLowerCase() === spec.name.toLowerCase());
-      if (existing && !window.confirm(`Replace the template "${existing.name}"?`)) return;
-      agentError.value = '';
-      try {
-        const saved = existing
-          ? await api.patchTemplate(existing.id, spec)
-          : await api.createTemplate(spec);
-        if (agentForm.value && !agentForm.value.id) agentForm.value.template = saved.id;
-        await loadAgents();
-        notice.value = `Saved template "${saved.name}".`;
-      } catch (err) {
-        if (err instanceof ApiError && err.expired) handle(err);
-        else agentError.value = err.message || String(err);
-      }
-    }
-
-    async function removeTemplate(tpl) {
-      if (!canWrite.value) return;
-      if (!window.confirm(`Delete the template "${tpl.name}"? Agents made from it are not affected.`)) return;
-      try {
-        await api.deleteTemplate(tpl.id);
-        if (agentForm.value && agentForm.value.template === tpl.id) agentForm.value.template = '';
-        await loadAgents();
-      } catch (err) {
-        if (err instanceof ApiError && err.expired) handle(err);
-        else agentError.value = err.message || String(err);
-      }
-    }
-
-    // --- system prompts -----------------------------------------------------
-    //
-    // A prompt is the protocol text every agent is given — how the room
-    // works, how to respond — saved in place of the one built in. An agent
-    // names one by id and reads it afresh each turn, so editing a prompt
-    // changes every agent using it without touching their records.
-
-    const promptName = (id) => promptLabel(id, prompts.value);
-
-    function newPrompt() {
-      if (!canWrite.value) return;
-      promptError.value = '';
-      promptForm.value = blankPrompt(defaultPrompt.value);
-    }
-
-    function editPrompt(p) {
-      if (!canWrite.value) return;
-      promptError.value = '';
-      promptForm.value = promptFormFor(p);
-    }
-
-    function cancelPromptForm() {
-      promptForm.value = null;
-      promptError.value = '';
-    }
-
-    async function savePrompt() {
-      const form = promptForm.value;
-      if (!form || !canWrite.value || busy.value) return;
-      const spec = promptSpecFrom(form);
-      if (!spec.name || !spec.text.trim()) return;
-      promptError.value = '';
-      try {
-        const saved = form.id
-          ? await api.patchPrompt(form.id, spec)
-          : await api.createPrompt(spec);
-        promptForm.value = null;
-        // A prompt saved while the agent form is open is almost always the
-        // one the agent is meant to use.
-        if (agentForm.value && !form.id) agentForm.value.prompt = saved.id;
-        await loadAgents();
-        notice.value = `Saved prompt "${saved.name}".`;
-      } catch (err) {
-        if (err instanceof ApiError && err.expired) handle(err);
-        else promptError.value = err.message || String(err);
-      }
-    }
-
-    async function removePrompt(p) {
-      if (!canWrite.value) return;
-      const users = agents.value.filter((a) => a.agent.prompt === p.id).length;
-      const warning = users
-        ? ` ${users} agent(s) use it and will fall back to the built-in prompt.`
-        : '';
-      if (!window.confirm(`Delete the prompt "${p.name}"?${warning}`)) return;
-      try {
-        await api.deletePrompt(p.id);
-        if (agentForm.value && agentForm.value.prompt === p.id) agentForm.value.prompt = '';
-        if (promptForm.value && promptForm.value.id === p.id) promptForm.value = null;
-        await loadAgents();
-      } catch (err) {
-        if (err instanceof ApiError && err.expired) handle(err);
-        else promptError.value = err.message || String(err);
-      }
+    // Polling runs while anything shows agents: the room's panel, or the
+    // settings view. Neither owns the timer, so each change of either asks.
+    function syncAgentWatch() {
+      if (showAgents.value || view.value === 'settings') settings.watch();
+      else settings.unwatch();
     }
 
     function toggleAgents() {
       showAgents.value = !showAgents.value;
-      if (!showAgents.value) {
-        if (agentTimer) clearInterval(agentTimer);
-        agentTimer = null;
-        agentForm.value = null;
-        promptForm.value = null;
-        return;
-      }
-      loadAgents();
-      agentTimer = setInterval(loadAgents, AGENTS_MS);
+      addAgentID.value = '';
+      syncAgentWatch();
     }
 
-    function newAgent() {
-      if (!canWrite.value) return;
-      agentError.value = '';
-      // Default to this node, which is the one whose models we can be sure of.
-      const self = nodes.value.find((n) => n.self);
-      agentForm.value = blankAgent(roomID.value, self ? self.id : node.value.node_id);
+    // --- settings view --------------------------------------------------------
+
+    // openSettings shows a tab of the settings view. A room can send the
+    // operator here with a form already open: a new agent for this room, or
+    // an edit of one in it.
+    function openSettings(tab = 'agents', { newIn, edit } = {}) {
+      showRoomMenu.value = false;
+      view.value = 'settings';
+      settingsTab.value = tab;
+      syncAgentWatch();
+      if (newIn !== undefined) settings.newAgent(newIn);
+      else if (edit) settings.editAgent(edit);
     }
 
-    function editAgent(status) {
-      if (!canWrite.value) return;
-      agentError.value = '';
-      agentForm.value = formFor(status.agent);
+    function closeSettings() {
+      if (view.value !== 'settings') return;
+      view.value = 'room';
+      settings.closeForms();
+      syncAgentWatch();
+      if (canWrite.value) focusDraft();
     }
 
-    function cancelAgentForm() {
-      agentForm.value = null;
-      agentError.value = '';
+    // leaveSettings is the sign-out path: nothing is left polling or open.
+    function leaveSettings() {
+      view.value = 'room';
+      showAgents.value = false;
+      settings.closeForms();
+      settings.unwatch();
     }
 
-    async function saveAgent() {
-      const form = agentForm.value;
-      if (!form || busy.value || !canWrite.value) return;
-      const creating = !form.id;
-      busy.value = true;
-      agentError.value = '';
-      try {
-        const spec = specFrom(form, { creating });
-        if (creating) await api.createAgent(spec);
-        else await api.patchAgent(form.id, spec);
-        agentForm.value = null;
-        await loadAgents();
-      } catch (err) {
-        if (err instanceof ApiError && err.expired) handle(err);
-        else agentError.value = err.message || String(err);
-      } finally {
-        busy.value = false;
-      }
-    }
-
-    async function setAgentEnabled(status, enabled) {
-      if (!canWrite.value) return;
-      try {
-        await api.patchAgent(status.agent.id, { enabled });
-        await loadAgents();
-      } catch (err) {
-        if (err instanceof ApiError && err.expired) handle(err);
-        else agentError.value = err.message || String(err);
-      }
-    }
-
-    async function removeAgent(status) {
-      if (!canWrite.value) return;
-      if (!window.confirm(`Delete the agent "${status.agent.name}"? Its messages stay in the room.`)) return;
-      try {
-        await api.deleteAgent(status.agent.id);
-        if (agentForm.value && agentForm.value.id === status.agent.id) agentForm.value = null;
-        await loadAgents();
-      } catch (err) {
-        if (err instanceof ApiError && err.expired) handle(err);
-        else agentError.value = err.message || String(err);
-      }
+    // goToRoom is the room list's click: picking a room means going to it,
+    // whichever view was showing.
+    function goToRoom(id) {
+      closeSettings();
+      openRoom(id);
     }
 
     // --- view plumbing ------------------------------------------------------
@@ -1010,7 +824,7 @@ createApp({
 
     onBeforeUnmount(() => {
       if (clusterTimer) clearInterval(clusterTimer);
-      if (agentTimer) clearInterval(agentTimer);
+      settings.unwatch();
       teardown();
     });
     window.addEventListener('beforeunload', () => {
@@ -1034,18 +848,17 @@ createApp({
       showNewRoom, newRoomName, newRoomTopic, showRoomMenu, canPost,
       join, observe, stopObserving, leave, openRoom, createRoom, setState, deleteRoom, send, reload,
       updateSuggestions, pickSuggestion, onDraftKey, insertMention,
-      isMe, mentionsMe, isAgent, nodeName, nodeState, nodeLink,
+      isMe, mentionsMe, isAgent, nodeName, roomName, nodeState, nodeLink,
       segments, formatTime, stampToCursor, loadCluster,
       openModels, modelBusy, modelError, toggleModels, showingModels, modelKey,
       inMemory, modelSummary, modelInMemory, setLoaded,
-      agents, agentsInRoom, agentRoomChoices, agentMoving, showAgents, agentForm, agentError, hostsAgents,
-      modelChoices, modelsForHome, MODES, stateLabel,
       nodeSkewed, anySkew, ourSchema, anyPlaintextLink,
-      toggleAgents, newAgent, editAgent, cancelAgentForm, saveAgent,
-      setAgentEnabled, removeAgent, loadAgents,
-      templates, templateModelMissing, applyTemplate, useTemplate, saveTemplate, removeTemplate,
-      prompts, placeholders, promptForm, promptError, promptName,
-      newPrompt, editPrompt, cancelPromptForm, savePrompt, removePrompt,
+      MODES, stateLabel, hostsAgents,
+      // The room's agents panel.
+      showAgents, toggleAgents, agentsInRoom, agentChoicesForRoom, addAgentID, addAgentToRoom,
+      // The settings view, and everything it manages.
+      view, settingsTab, openSettings, closeSettings, goToRoom,
+      ...settings,
     };
   },
 }).mount('#app');

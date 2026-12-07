@@ -1054,7 +1054,7 @@ func TestSupervisorStartsStopsAndRestarts(t *testing.T) {
 
 	enabled := true
 	created, err := svc.CreateAgent(ctx, room.AgentSpec{
-		Room: rm.ID, Name: "marina", Model: "test-model", Enabled: &enabled,
+		Room: &rm.ID, Name: "marina", Model: "test-model", Enabled: &enabled,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1129,7 +1129,7 @@ func TestSupervisorRestartsOnAConfigurationChange(t *testing.T) {
 	t.Cleanup(cancel)
 
 	created, err := svc.CreateAgent(ctx, room.AgentSpec{
-		Room: rm.ID, Name: "marina", Model: "test-model",
+		Room: &rm.ID, Name: "marina", Model: "test-model",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1773,14 +1773,14 @@ func TestMovingAnAgentTakesItFromOneRoomToAnother(t *testing.T) {
 	params := chat.DefaultAgentParams()
 	params.Greet = false
 	created, err := svc.CreateAgent(ctx, room.AgentSpec{
-		Room: lounge.ID, Name: "marina", Model: "test-model", Params: &params,
+		Room: &lounge.ID, Name: "marina", Model: "test-model", Params: &params,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	waitForAgent(t, svc, lounge.ID, "marina")
 
-	if _, err := svc.UpdateAgent(ctx, created.ID, room.AgentSpec{Room: study.ID}); err != nil {
+	if _, err := svc.UpdateAgent(ctx, created.ID, room.AgentSpec{Room: &study.ID}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1829,6 +1829,74 @@ func TestMovingAnAgentTakesItFromOneRoomToAnother(t *testing.T) {
 	}
 	if len(statuses) != 1 || statuses[0].Agent.Room != study.ID || statuses[0].State == chat.RunStopped {
 		t.Errorf("status after the move = %+v", statuses)
+	}
+}
+
+// An agent in no room is configuration waiting for a room: the supervisor
+// runs nothing for it, and the moment it is seated it joins. Taking it out
+// again stops it, and the room sees it leave as it would see anyone go.
+func TestAnAgentWithNoRoomIsNotRun(t *testing.T) {
+	svc, lounge, ctx := newRoomService(t)
+	_, llm := newFakeLLM(t, nil, reply{text: "fine"})
+	sup := NewSupervisor(svc, llm, Options{Log: quietLog()})
+	runCtx, cancel := context.WithCancel(ctx)
+	go sup.Run(runCtx)
+	t.Cleanup(cancel)
+
+	params := chat.DefaultAgentParams()
+	params.Greet = false
+	created, err := svc.CreateAgent(ctx, room.AgentSpec{Name: "marina", Model: "test-model", Params: &params})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Give the supervisor a moment to do the wrong thing, then check it
+	// did not: the agent is reported as stopped, and it is in no room.
+	time.Sleep(100 * time.Millisecond)
+	for _, st := range mustStatus(t, sup, ctx) {
+		if st.Agent.ID == created.ID && st.State != chat.RunStopped {
+			t.Fatalf("an agent in no room is %q, want stopped", st.State)
+		}
+	}
+	if people, _ := svc.Participants(ctx, lounge.ID); len(people) != 0 {
+		t.Fatalf("an agent in no room joined one: %+v", people)
+	}
+
+	// Seating it starts it.
+	if _, err := svc.UpdateAgent(ctx, created.ID, room.AgentSpec{Room: &lounge.ID}); err != nil {
+		t.Fatal(err)
+	}
+	waitForAgent(t, svc, lounge.ID, "marina")
+
+	// Taking it out stops it and the room is told.
+	empty := ""
+	if _, err := svc.UpdateAgent(ctx, created.ID, room.AgentSpec{Room: &empty}); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the agent to leave the lounge", func() bool {
+		people, _ := svc.Participants(ctx, lounge.ID)
+		return len(people) == 0
+	})
+	eventually(t, "the agent to be stopped", func() bool {
+		for _, st := range mustStatus(t, sup, ctx) {
+			if st.Agent.ID == created.ID {
+				return st.State == chat.RunStopped && st.Agent.Room == "" && st.Agent.Enabled
+			}
+		}
+		return false
+	})
+	msgs, err := svc.Messages(ctx, lounge.ID, hlc.Stamp{}, chat.PageSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var last string
+	for _, m := range msgs {
+		if m.Kind == chat.KindNotice {
+			last = m.Text
+		}
+	}
+	if last != "marina left" {
+		t.Errorf("the lounge's last notice = %q, want %q", last, "marina left")
 	}
 }
 

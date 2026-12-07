@@ -162,7 +162,11 @@ func (s *Supervisor) reconcile(ctx context.Context) {
 
 	wanted := map[string]chat.Agent{}
 	for _, a := range want {
-		if a.Enabled && !a.Deleted {
+		// An agent in no room has nothing to listen to and nowhere to speak,
+		// so it is not run: it is configuration waiting for a room. Taking
+		// one out of its room stops it here, and the runner's leave is what
+		// tells the room it has gone.
+		if a.Enabled && !a.Deleted && a.Room != "" {
 			wanted[a.ID] = a
 		}
 	}

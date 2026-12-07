@@ -1283,6 +1283,52 @@ func TestAgentCanBeMovedBetweenRooms(t *testing.T) {
 	}
 }
 
+// An agent is created apart from any room and put in one when wanted, so
+// a cast can be configured first and seated later, from the settings view
+// rather than from inside a room.
+func TestAgentCanBeCreatedWithoutARoomAndSeatedLater(t *testing.T) {
+	h := newHarness(t)
+	h.join("george")
+	lounge := h.room("lounge")
+
+	var created chat.Agent
+	h.expect(http.MethodPost, "/api/agents", map[string]any{
+		"name": "marina", "model": "qwen3.5:4b",
+	}, http.StatusCreated, &created)
+	if created.Room != "" || !created.Enabled {
+		t.Fatalf("created = %+v; want an enabled agent in no room", created)
+	}
+	// The record is listed like any other, with its room empty.
+	var list struct {
+		Agents []chat.AgentStatus `json:"agents"`
+	}
+	h.expect(http.MethodGet, "/api/agents", nil, http.StatusOK, &list)
+	if len(list.Agents) != 1 || list.Agents[0].Agent.Room != "" {
+		t.Fatalf("agents = %+v", list.Agents)
+	}
+
+	var seated chat.Agent
+	h.expect(http.MethodPatch, "/api/agents/"+created.ID,
+		map[string]any{"room": lounge.ID}, http.StatusOK, &seated)
+	if seated.Room != lounge.ID {
+		t.Errorf("room = %q, want %q", seated.Room, lounge.ID)
+	}
+
+	// Omitting the room leaves it; "" takes the agent out of it.
+	var same chat.Agent
+	h.expect(http.MethodPatch, "/api/agents/"+created.ID,
+		map[string]any{"mode": "assertive"}, http.StatusOK, &same)
+	if same.Room != lounge.ID {
+		t.Errorf("an update that said nothing about the room moved the agent to %q", same.Room)
+	}
+	var out chat.Agent
+	h.expect(http.MethodPatch, "/api/agents/"+created.ID,
+		map[string]any{"room": ""}, http.StatusOK, &out)
+	if out.Room != "" || out.Mode != chat.ModeAssertive || !out.Enabled {
+		t.Errorf("taking the agent out of its room changed more than the room: %+v", out)
+	}
+}
+
 func TestDeleteRoom(t *testing.T) {
 	h := newHarness(t)
 	h.join("alice")

@@ -950,7 +950,7 @@ func TestDeleteRoomTombstonesAndHides(t *testing.T) {
 	if _, err := s.SetRoomMeta(ctx, r.ID, "", "", chat.RoomOpen); !errors.Is(err, ErrRoomDeleted) {
 		t.Errorf("reopening a deleted room: err = %v, want ErrRoomDeleted", err)
 	}
-	if _, err := s.CreateAgent(ctx, AgentSpec{Room: r.ID, Name: "marina", Model: "m"}); !errors.Is(err, ErrRoomDeleted) {
+	if _, err := s.CreateAgent(ctx, AgentSpec{Room: &r.ID, Name: "marina", Model: "m"}); !errors.Is(err, ErrRoomDeleted) {
 		t.Errorf("creating an agent in a deleted room: err = %v, want ErrRoomDeleted", err)
 	}
 
@@ -976,7 +976,7 @@ func TestDeleteRoomRetiresItsAgentsAndPresence(t *testing.T) {
 	if err := s.Join(ctx, r.ID, human("alice")); err != nil {
 		t.Fatal(err)
 	}
-	a, err := s.CreateAgent(ctx, AgentSpec{Room: r.ID, Name: "marina", Model: "m"})
+	a, err := s.CreateAgent(ctx, AgentSpec{Room: &r.ID, Name: "marina", Model: "m"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -984,7 +984,7 @@ func TestDeleteRoomRetiresItsAgentsAndPresence(t *testing.T) {
 	if err := s.Join(ctx, r.ID, bot); err != nil {
 		t.Fatal(err)
 	}
-	elsewhere, err := s.CreateAgent(ctx, AgentSpec{Room: other.ID, Name: "keeper", Model: "m"})
+	elsewhere, err := s.CreateAgent(ctx, AgentSpec{Room: &other.ID, Name: "keeper", Model: "m"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1032,7 +1032,7 @@ func TestDeleteRoomRetiresItsAgentsAndPresence(t *testing.T) {
 func TestApplyRoomTombstoneRetiresLocalAgents(t *testing.T) {
 	s, ctx := newTest(t)
 	r := mustRoom(t, s, ctx, "lounge")
-	a, err := s.CreateAgent(ctx, AgentSpec{Room: r.ID, Name: "marina", Model: "m"})
+	a, err := s.CreateAgent(ctx, AgentSpec{Room: &r.ID, Name: "marina", Model: "m"})
 	if err != nil {
 		t.Fatal(err)
 	}
