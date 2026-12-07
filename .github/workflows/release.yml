@@ -31,20 +31,42 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      # Tags are cut from main, which CI already gated, but a release is the
-      # one build people will run without reading the log first.
+      # A tag is a name for a commit, and a commit is only a release when it
+      # is one main has merged. A tag pushed from a feature branch would build
+      # just as happily, so refuse it here rather than publish it.
+      - name: tag is on main
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "$TAG is not on main; release only from main"
+            exit 1
+          fi
+
+      # Main is gated by CI, but a release is the one build people will run
+      # without reading the log first.
       - name: check
         run: make check
 
       - name: cross-compile
         run: make cross VERSION=${{ github.ref_name }}
 
+      # A semver pre-release has a hyphen after the patch number, v0.4.0-rc1.
+      # Marking it so keeps GitHub's "latest" pointing at a release someone
+      # meant to be run.
       - name: publish
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
         run: |
-          gh release create "${{ github.ref_name }}" dist/* \
+          prerelease=""
+          case "$TAG" in
+            *-*) prerelease="--prerelease" ;;
+          esac
+          gh release create "$TAG" dist/* \
             --repo "${{ github.repository }}" \
-            --title "${{ github.ref_name }}" \
+            --title "$TAG" \
             --generate-notes \
-            --verify-tag
+            --verify-tag \
+            $prerelease
