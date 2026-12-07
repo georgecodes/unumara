@@ -256,10 +256,7 @@ var commandRe = regexp.MustCompile(`^\s*\**\s*/([A-Za-z]+)(?:\s+(.*?))?\s*\**\s*
 // Unknown slash commands are dropped rather than posted, since a model
 // inventing "/think" should not have it appear in the room.
 func ParseReply(raw, selfName string) (act *Call, text string, pass bool) {
-	t := strings.TrimSpace(thinkRe.ReplaceAllString(raw, ""))
-	if m := fenceRe.FindStringSubmatch(t); m != nil {
-		t = strings.TrimSpace(m[1])
-	}
+	t := stripScaffold(raw)
 
 	var rest []string
 	for _, line := range strings.Split(t, "\n") {
@@ -275,7 +272,7 @@ func ParseReply(raw, selfName string) (act *Call, text string, pass bool) {
 		act = d.withArg(m[2], selfName)
 	}
 
-	text, pass = CleanReply(strings.Join(rest, "\n"), selfName)
+	text, pass = cleanText(strings.Join(rest, "\n"), selfName)
 	if pass {
 		text = ""
 	}

@@ -742,14 +742,14 @@ func (r *Runner) retractDraft() {
 
 // draftText is what a partial reply would read as if it were posted now.
 //
-// A reasoning block still open is cut off entirely: the cleaner only strips a
-// closed one, and showing a model's deliberation as its draft would be worse
-// than showing nothing. A partial reply that could still become the pass
-// token is held back for the same reason.
+// A reasoning block still open is cut off entirely by the cleaner, since
+// showing a model's deliberation as its draft would be worse than showing
+// nothing. That holds only when the opening tag is in the reply: a template
+// that puts it in the prompt, as DeepSeek's does, streams its reasoning as
+// the draft until the closing tag arrives and the finished message is cleaned.
+// A partial reply that could still become the pass token is held back for the
+// same reason.
 func draftText(raw, name string) string {
-	if i := strings.Index(raw, "<think>"); i >= 0 && !strings.Contains(raw[i:], "</think>") {
-		raw = raw[:i]
-	}
 	_, text, _ := ParseReply(raw, name)
 	if strings.HasPrefix(PassToken, strings.ToUpper(strings.TrimSpace(text))) {
 		return ""
