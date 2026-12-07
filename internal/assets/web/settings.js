@@ -1,5 +1,5 @@
-// The settings view: agents, templates and system prompts for the whole
-// cluster.
+// The settings view: agents, templates, system prompts and node settings for
+// the whole cluster.
 //
 // Configuration lives here rather than inside a room because an agent is
 // configured apart from any room — made first, seated later, moved at will —
@@ -82,6 +82,7 @@ export function useAgentSettings({ nodes, node, roomList, canWrite, busy, notice
     promptForm.value = null;
     agentError.value = '';
     promptError.value = '';
+    nodeError.value = '';
   }
 
   // --- agents -------------------------------------------------------------
@@ -320,6 +321,64 @@ export function useAgentSettings({ nodes, node, roomList, canWrite, busy, notice
     }
   }
 
+  // --- nodes --------------------------------------------------------------
+  //
+  // A node's own settings: so far, the context window every agent on it asks
+  // Ollama for. The node itself writes the setting, at the request of
+  // whichever node serves this page, exactly as a model load is carried; the
+  // answer is that node's record as it now stands, which replaces our copy so
+  // the change shows under the click rather than at the next cluster poll.
+
+  const contextDrafts = ref({}); // node id → the field's text while it is being edited
+  const nodeBusy = ref(''); // node id while its save is in flight
+  const nodeError = ref('');
+
+  // contextValue is what a node's field shows: the draft while one is being
+  // typed, otherwise the record's setting, with zero shown as empty — the
+  // placeholder says that means Ollama's default.
+  const contextValue = (n) => {
+    if (n.id in contextDrafts.value) return contextDrafts.value[n.id];
+    return n.context_size ? String(n.context_size) : '';
+  };
+  const setContextDraft = (n, text) => {
+    contextDrafts.value = { ...contextDrafts.value, [n.id]: text };
+  };
+  // contextChanged is whether saving would change anything, so the button is
+  // live only when there is something to save.
+  const contextChanged = (n) =>
+    n.id in contextDrafts.value && Number(contextDrafts.value[n.id] || 0) !== (n.context_size || 0);
+  function resetContextDraft(n) {
+    const drafts = { ...contextDrafts.value };
+    delete drafts[n.id];
+    contextDrafts.value = drafts;
+  }
+
+  async function saveContextSize(n) {
+    if (!canWrite.value || nodeBusy.value) return;
+    const size = Number(contextValue(n) || 0);
+    if (!Number.isInteger(size) || size < 0) {
+      nodeError.value = 'The context size is a whole number of tokens.';
+      return;
+    }
+    nodeBusy.value = n.id;
+    nodeError.value = '';
+    try {
+      const res = await api.patchNode(n.id, { context_size: size });
+      if (res && res.node) {
+        // The self flag is ours to set, not theirs.
+        nodes.value = nodes.value.map((x) => (x.id === res.node.id ? { ...res.node, self: x.self } : x));
+      }
+      resetContextDraft(n);
+      notice.value = size
+        ? `Agents on ${n.name} now ask for ${size.toLocaleString()} tokens of context.`
+        : `Agents on ${n.name} now leave the context size to Ollama.`;
+    } catch (err) {
+      fail(err, nodeError);
+    } finally {
+      nodeBusy.value = '';
+    }
+  }
+
   return {
     agents, agentForm, agentError, loadAgents, watch, unwatch, closeForms,
     modelChoices, modelsForHome, roomChoicesFor, agentMoving,
@@ -327,5 +386,6 @@ export function useAgentSettings({ nodes, node, roomList, canWrite, busy, notice
     templates, templateModelMissing, applyTemplate, useTemplate, saveTemplate, removeTemplate,
     prompts, placeholders, promptForm, promptError, promptName,
     newPrompt, editPrompt, cancelPromptForm, savePrompt, removePrompt,
+    nodeBusy, nodeError, contextValue, setContextDraft, contextChanged, resetContextDraft, saveContextSize,
   };
 }

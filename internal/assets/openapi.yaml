@@ -178,6 +178,66 @@ paths:
                     items:
                       $ref: '#/components/schemas/Link'
 
+  /api/nodes/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Node id, from `GET /api/cluster`.
+        schema:
+          type: string
+    patch:
+      tags: [cluster]
+      summary: Change a node's own settings
+      description: |
+        Settings that belong to the machine rather than to any agent on it.
+        So far there is one: `context_size`, the context window in tokens
+        (`num_ctx`) that every agent the node runs asks Ollama for. Zero
+        sends nothing and leaves the size to Ollama, whose default varies by
+        version — the model's whole window on recent builds, a fixed 4,096 on
+        older ones, which the system prompt and forty messages overflow
+        without a word. Agents read the setting at each turn, so a change
+        takes effect at their next one with nothing restarted.
+
+        The node itself writes its record, so a request about another node
+        is forwarded there, as a model load is, and a `503` means it could
+        not be reached and nothing was changed. A node running a build from
+        before the setting existed is refused with `409` rather than asked.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/NodeSettings'
+      responses:
+        '200':
+          $ref: '#/components/responses/NodeAfterWrite'
+        '400':
+          description: No setting named, or a context size that is neither 0 nor at least 1024.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: No such node.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '409':
+          description: |
+            That node hosts no models, having been started without an Ollama
+            endpoint, so the setting would do nothing; or it runs an older
+            build that has no such setting.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/HomeUnreachable'
+
   /api/nodes/{id}/models/load:
     parameters:
       - name: id
@@ -207,7 +267,7 @@ paths:
               $ref: '#/components/schemas/ModelRequest'
       responses:
         '200':
-          $ref: '#/components/responses/NodeAfterModelWrite'
+          $ref: '#/components/responses/NodeAfterWrite'
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
@@ -257,7 +317,7 @@ paths:
               $ref: '#/components/schemas/ModelRequest'
       responses:
         '200':
-          $ref: '#/components/responses/NodeAfterModelWrite'
+          $ref: '#/components/responses/NodeAfterWrite'
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
@@ -1313,11 +1373,12 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/Error'
-    NodeAfterModelWrite:
+    NodeAfterWrite:
       description: |
-        The node's record as it stands after the change, with `loaded`
-        current, so a client can show the result without waiting for the
-        record to replicate.
+        The node's record as it stands after the change — `loaded` current
+        after a model write, `context_size` after a settings write — so a
+        client can show the result without waiting for the record to
+        replicate.
       content:
         application/json:
           schema:
@@ -1394,6 +1455,18 @@ components:
           type: string
           description: A model from that node's `models` list, e.g. `qwen3.5:4b`.
 
+    NodeSettings:
+      type: object
+      required: [context_size]
+      properties:
+        context_size:
+          type: integer
+          minimum: 0
+          description: |
+            The context window, in tokens, every agent on the node asks Ollama
+            for. `0` leaves it to Ollama; otherwise at least 1024, below which
+            the built-in prompt alone does not fit.
+
     Node:
       type: object
       required: [id, name, models, last_seen, updated]
@@ -1420,6 +1493,13 @@ components:
             older build.
           items:
             type: string
+        context_size:
+          type: integer
+          description: |
+            The context window, in tokens, every agent on this node asks
+            Ollama for; `PATCH /api/nodes/{id}` changes it. Absent when the
+            node leaves the size to Ollama, and from a node running an older
+            build.
         last_seen:
           type: string
           format: date-time

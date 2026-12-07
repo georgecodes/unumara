@@ -371,7 +371,7 @@ func (s *Server) mcpReadTools() []mcp.Tool {
 				}
 				return map[string]any{"agents": statuses}, nil
 			}),
-		mcpTool("cluster", "This node, the nodes it knows of with the models each has installed and loaded, and the state of its peer links.",
+		mcpTool("cluster", "This node, the nodes it knows of with the models each has installed and loaded and the context window its agents ask for, and the state of its peer links.",
 			obj(map[string]any{}), true,
 			func(ctx context.Context, _ *mcpSession, _ struct{}) (any, error) {
 				res, err := s.cluster(ctx)

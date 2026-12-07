@@ -397,26 +397,27 @@ func (s *Store) UpsertNode(ctx context.Context, n chat.Node) (bool, error) {
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO nodes (node_id, name, addr, models, loaded, last_seen, updated, schema_version, build_version)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO nodes (node_id, name, addr, models, loaded, context_size, last_seen, updated, schema_version, build_version)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(node_id) DO UPDATE SET
 			name = excluded.name, addr = excluded.addr, models = excluded.models,
-			loaded = excluded.loaded,
+			loaded = excluded.loaded, context_size = excluded.context_size,
 			last_seen = excluded.last_seen, updated = excluded.updated,
 			schema_version = excluded.schema_version, build_version = excluded.build_version`,
-		n.ID, n.Name, n.Addr, string(models), string(loaded), n.LastSeen.UnixMilli(), n.Updated.String(),
+		n.ID, n.Name, n.Addr, string(models), string(loaded), n.ContextSize, n.LastSeen.UnixMilli(), n.Updated.String(),
 		n.Schema, n.Version); err != nil {
 		return false, err
 	}
 	return true, tx.Commit()
 }
 
+// nodeColumns is the SELECT list every node read shares, so the two readers
+// cannot drift apart in what they decode.
+const nodeColumns = `node_id, name, addr, models, loaded, context_size, last_seen, updated, schema_version, build_version`
+
 // Nodes lists the cluster as this replica understands it, by name.
 func (s *Store) Nodes(ctx context.Context) ([]chat.Node, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT node_id, name, addr, models, loaded, last_seen, updated, schema_version, build_version
-		FROM nodes
-		ORDER BY name COLLATE NOCASE, node_id`)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+nodeColumns+` FROM nodes ORDER BY name COLLATE NOCASE, node_id`)
 	if err != nil {
 		return nil, err
 	}
@@ -424,24 +425,51 @@ func (s *Store) Nodes(ctx context.Context) ([]chat.Node, error) {
 
 	out := []chat.Node{}
 	for rows.Next() {
-		var n chat.Node
-		var models, loaded, updated string
-		var lastSeen int64
-		if err := rows.Scan(&n.ID, &n.Name, &n.Addr, &models, &loaded, &lastSeen, &updated,
-			&n.Schema, &n.Version); err != nil {
+		n, err := scanNode(rows)
+		if err != nil {
 			return nil, err
 		}
-		if err := json.Unmarshal([]byte(models), &n.Models); err != nil || n.Models == nil {
-			n.Models = []string{}
-		}
-		if err := json.Unmarshal([]byte(loaded), &n.Loaded); err != nil || n.Loaded == nil {
-			n.Loaded = []string{}
-		}
-		n.LastSeen = time.UnixMilli(lastSeen)
-		n.Updated, _ = hlc.ParseStamp(updated)
 		out = append(out, n)
 	}
 	return out, rows.Err()
+}
+
+// Node reads one node's record. ErrNotFound when this replica has never
+// heard of it, which for the node's own id means it has not published itself
+// yet.
+func (s *Store) Node(ctx context.Context, id string) (chat.Node, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+nodeColumns+` FROM nodes WHERE node_id = ?`, id)
+	if err != nil {
+		return chat.Node{}, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return chat.Node{}, err
+		}
+		return chat.Node{}, ErrNotFound
+	}
+	return scanNode(rows)
+}
+
+// scanNode decodes one row of nodeColumns.
+func scanNode(rows *sql.Rows) (chat.Node, error) {
+	var n chat.Node
+	var models, loaded, updated string
+	var lastSeen int64
+	if err := rows.Scan(&n.ID, &n.Name, &n.Addr, &models, &loaded, &n.ContextSize, &lastSeen, &updated,
+		&n.Schema, &n.Version); err != nil {
+		return chat.Node{}, err
+	}
+	if err := json.Unmarshal([]byte(models), &n.Models); err != nil || n.Models == nil {
+		n.Models = []string{}
+	}
+	if err := json.Unmarshal([]byte(loaded), &n.Loaded); err != nil || n.Loaded == nil {
+		n.Loaded = []string{}
+	}
+	n.LastSeen = time.UnixMilli(lastSeen)
+	n.Updated, _ = hlc.ParseStamp(updated)
+	return n, nil
 }
 
 // NodeNames maps node ids to names, for qualifying colliding participant

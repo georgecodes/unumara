@@ -145,6 +145,35 @@ func (m *Manager) WriteModelAt(ctx context.Context, nodeID string, req ModelWrit
 	return *res.Node, nil
 }
 
+// A node's own settings — so far the context window its agents ask for — are
+// carried to that node for the same reason models are: the memory a window
+// costs belongs to that machine, and only that machine writes its record.
+
+// NodeWrite is a request to change a node's settings, carried to that node.
+// Each field is a pointer so that a write names only what it changes.
+type NodeWrite struct {
+	// ContextSize is the window, in tokens, every agent on the node is to
+	// ask Ollama for; zero leaves it to Ollama.
+	ContextSize *int `json:"context_size,omitempty"`
+}
+
+// WriteNodeAt asks a node to change its own settings, and returns its record
+// afterwards. The answer has the same shape as a model write's, since both
+// are "the node as it now stands".
+func (m *Manager) WriteNodeAt(ctx context.Context, nodeID string, req NodeWrite) (chat.Node, error) {
+	var res modelWriteResult
+	if err := m.postTo(ctx, nodeID, "/peer/nodes", req, &res); err != nil {
+		return chat.Node{}, err
+	}
+	if res.Error != "" {
+		return chat.Node{}, remoteError(res.Status, res.Error)
+	}
+	if res.Node == nil {
+		return chat.Node{}, fmt.Errorf("node %s answered without its record", nodeID)
+	}
+	return *res.Node, nil
+}
+
 // postTo sends a proxied write to the link serving a node and decodes the
 // answer into res. It is the transport the proxied writes share: the same
 // mutually authenticated connection as everything else, the same errors for a
@@ -301,6 +330,50 @@ func (h *Handler) handleModelWrite(w http.ResponseWriter, r *http.Request) {
 	// must not be told that our record is its own.
 	node.Self = false
 	writeJSON(w, modelWriteResult{Node: &node})
+}
+
+// handleNodeWrite changes this node's own settings on another node's behalf.
+// Refused on a node that hosts no agents, as a model write is: a context size
+// means nothing on a machine with no Ollama, and accepting it would show an
+// operator a setting that does nothing.
+func (h *Handler) handleNodeWrite(w http.ResponseWriter, r *http.Request) {
+	var req NodeWrite
+	if !decode(w, r, &req) {
+		return
+	}
+	h.log.Info("node settings write from peer", "peer", peerID(r))
+
+	if h.peers.modelHost() == nil {
+		writeJSON(w, modelWriteResult{Error: ErrNoModelHost.Error(), Status: NodeWriteStatus(ErrNoModelHost)})
+		return
+	}
+	if req.ContextSize == nil {
+		writeJSON(w, modelWriteResult{Error: "a node write must name a setting to change", Status: http.StatusBadRequest})
+		return
+	}
+	node, err := h.svc.SetContextSize(r.Context(), *req.ContextSize)
+	if err != nil {
+		writeJSON(w, modelWriteResult{Error: err.Error(), Status: NodeWriteStatus(err)})
+		return
+	}
+	// Self is meaningful only to whoever is reading; the requesting node
+	// must not be told that our record is its own.
+	node.Self = false
+	writeJSON(w, modelWriteResult{Node: &node})
+}
+
+// NodeWriteStatus maps a node-settings error to the status a client should
+// see, so the local and the proxied path answer alike.
+func NodeWriteStatus(err error) int {
+	switch {
+	case err == nil:
+		return http.StatusOK
+	case errors.Is(err, ErrNoModelHost):
+		return http.StatusConflict
+	case errors.Is(err, room.ErrInvalid):
+		return http.StatusBadRequest
+	}
+	return http.StatusInternalServerError
 }
 
 // ModelWriteStatus maps a model-write error to the status a client should see,

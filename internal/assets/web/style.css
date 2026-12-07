@@ -628,6 +628,14 @@ textarea { resize: vertical; }
 /* An agent in no room: still a record, but not a participant anywhere. */
 .agent-list > li.parked { border-style: dashed; }
 .agent-list > li.parked .dot { background: transparent; border: 1px solid var(--ink-soft); }
+/* The node list borrows the agent list's layout; its dots mean reachability,
+   coloured as the cluster rail colours them. */
+.node-list > li.node-linked .dot { background: var(--ok); }
+.node-list > li.node-offline .dot { background: var(--danger); }
+.node-list > li.node-unknown .dot { background: var(--warn); }
+.node-list > li.node-self .dot { background: var(--accent); }
+.node-list .agent-actions { align-items: flex-start; }
+.node-list .agent-actions > span { flex-basis: 100%; }
 
 .inline-pick { display: inline-flex; align-items: center; gap: 0.35rem; }
 .inline-pick select { width: auto; padding: 0.25em 0.4em; font-size: 0.82rem; }

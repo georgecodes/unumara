@@ -127,6 +127,55 @@ test('the settings view polls agents while open and the room keeps its place', a
   });
 });
 
+// A node's context size is saved through the node that owns it; the answer is
+// that node's record, which replaces our copy so the change shows at once.
+test('the nodes tab saves a context size and shows the record that came back', async () => {
+  const nodes = [
+    { id: 'n1', name: 'studio', self: true, models: ['m'], loaded: [], schema: 10 },
+    { id: 'n2', name: 'barn', models: ['m'], loaded: [], schema: 10, context_size: 8192 },
+  ];
+  // Patches are made inside the context and so carry that realm's
+  // prototypes; they are recorded as plain data to be compared.
+  const patches = [];
+  const { view } = await boot({
+    cluster: async () => ({ node: { node_id: 'n1', name: 'studio' }, nodes, hosts_agents: true }),
+    rooms: async () => ({ rooms: [] }),
+    patchNode: async (id, patch) => {
+      patches.push(JSON.parse(JSON.stringify([id, patch])));
+      return { node: { id, name: 'barn', models: ['m'], loaded: [], schema: 10, context_size: patch.context_size || undefined } };
+    },
+  });
+  view.joined.value = true;
+  await view.loadCluster();
+  const [studio, barn] = view.nodes.value;
+  assert.equal(view.contextValue(studio), '', 'a node leaving the size to Ollama shows an empty field');
+  assert.equal(view.contextValue(barn), '8192');
+  assert.equal(view.contextChanged(barn), false, 'nothing to save until the field is edited');
+
+  view.setContextDraft(barn, '32768');
+  assert.equal(view.contextValue(barn), '32768');
+  assert.equal(view.contextChanged(barn), true);
+  await view.saveContextSize(barn);
+  assert.deepEqual(patches, [['n2', { context_size: 32768 }]]);
+  assert.equal(view.nodes.value[1].context_size, 32768, 'the record that came back replaces ours');
+  assert.equal(view.nodes.value[1].self, undefined, 'and the self flag stays ours to set');
+  assert.equal(view.contextChanged(view.nodes.value[1]), false, 'the draft is cleared once saved');
+  assert.match(view.notice.value, /32,768|32768/);
+
+  // Clearing the field hands the choice back to Ollama: a zero is sent, and
+  // the field reads as empty again.
+  view.setContextDraft(view.nodes.value[1], '');
+  await view.saveContextSize(view.nodes.value[1]);
+  assert.deepEqual(patches[1], ['n2', { context_size: 0 }]);
+  assert.equal(view.contextValue(view.nodes.value[1]), '');
+
+  // A fraction is refused here, before anything is sent.
+  view.setContextDraft(view.nodes.value[1], '12.5');
+  await view.saveContextSize(view.nodes.value[1]);
+  assert.equal(patches.length, 2);
+  assert.match(view.nodeError.value, /whole number/);
+});
+
 test('an agent in no room is labelled as such, whatever its node reports', async () => {
   const { stateLabel } = await moduleFrom('agents.js');
   assert.equal(stateLabel({ agent: { room: '', enabled: true }, state: 'stopped' }), 'no room');

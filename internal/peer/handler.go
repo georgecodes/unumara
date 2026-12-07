@@ -63,6 +63,7 @@ func NewHandler(svc *room.Service, mgr *Manager, key, addr string, log *slog.Log
 	h.mux.HandleFunc("POST /peer/push", h.handlePush)
 	h.mux.HandleFunc("POST /peer/agents", h.handleAgentWrite)
 	h.mux.HandleFunc("POST /peer/models", h.handleModelWrite)
+	h.mux.HandleFunc("POST /peer/nodes", h.handleNodeWrite)
 	h.mux.HandleFunc("GET /peer/events", h.handleEvents)
 	h.mux.HandleFunc("/peer/", func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no such peer endpoint", http.StatusNotFound)

@@ -106,6 +106,10 @@ export const api = {
     request('POST', `/api/nodes/${encodeURIComponent(node)}/models/load`, { model }),
   unloadModel: (node, model) =>
     request('POST', `/api/nodes/${encodeURIComponent(node)}/models/unload`, { model }),
+  // A node's own settings go the same way: the node itself writes them, so a
+  // change made here is carried to it. So far there is one, the context
+  // window its agents ask for.
+  patchNode: (node, patch) => request('PATCH', `/api/nodes/${encodeURIComponent(node)}`, patch),
 
   // Agents are read from whichever node serves this page, because every node
   // holds the whole fleet's configuration. Writes go to the same place and are

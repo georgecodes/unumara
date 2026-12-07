@@ -1040,6 +1040,30 @@ func TestUpsertRoomSettlesEveryField(t *testing.T) {
 // A record from a build that predates the column, or from a node with no
 // Ollama, reads back with an empty list rather than nil, so JSON says [] and
 // a client need not special-case it.
+func TestNodeContextSizeIsStoredAndReadBack(t *testing.T) {
+	s, ctx := openTest(t)
+	if _, err := s.UpsertNode(ctx, chat.Node{ID: "n2", Name: "barn", ContextSize: 32768, Updated: stamp("n2", 1, 0)}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.Node(ctx, "n2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ContextSize != 32768 || got.Name != "barn" {
+		t.Errorf("node = %+v, want barn with a 32768-token window", got)
+	}
+	nodes, err := s.Nodes(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nodes) != 1 || nodes[0].ContextSize != 32768 {
+		t.Errorf("nodes = %+v, want the window listed too", nodes)
+	}
+	if _, err := s.Node(ctx, "nobody"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("unknown node: err = %v, want ErrNotFound", err)
+	}
+}
+
 func TestNodeWithNothingLoadedReadsAsEmptyLists(t *testing.T) {
 	s, ctx := openTest(t)
 	if _, err := s.UpsertNode(ctx, chat.Node{ID: "n3", Name: "attic", Updated: stamp("n3", 1, 0)}); err != nil {

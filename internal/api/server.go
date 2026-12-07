@@ -81,6 +81,7 @@ func New(svc *room.Service, opts Options) *Server {
 	s.mux.HandleFunc("GET /api/cluster", s.handleCluster)
 	s.mux.HandleFunc("POST /api/nodes/{id}/models/load", s.handleLoadModel)
 	s.mux.HandleFunc("POST /api/nodes/{id}/models/unload", s.handleUnloadModel)
+	s.mux.HandleFunc("PATCH /api/nodes/{id}", s.handlePatchNode)
 
 	s.mux.HandleFunc("GET /api/rooms", s.handleListRooms)
 	s.mux.HandleFunc("POST /api/rooms", s.handleCreateRoom)
@@ -583,6 +584,9 @@ func (s *Server) handleAPIFallback(w http.ResponseWriter, r *http.Request) {
 			return
 		case "agents":
 			fail(w, http.StatusMethodNotAllowed, "method not allowed on this agent endpoint")
+			return
+		case "nodes":
+			fail(w, http.StatusMethodNotAllowed, "method not allowed on this node endpoint")
 			return
 		case "templates":
 			fail(w, http.StatusMethodNotAllowed, "method not allowed on this template endpoint")
