@@ -254,9 +254,10 @@ var commandRe = regexp.MustCompile(`^\s*\**\s*/([A-Za-z]+)(?:\s+(.*?))?\s*\**\s*
 
 // ParseReply splits raw model output into an optional action and message text.
 // Unknown slash commands are dropped rather than posted, since a model
-// inventing "/think" should not have it appear in the room.
-func ParseReply(raw, selfName string) (act *Call, text string, pass bool) {
-	t := stripScaffold(raw)
+// inventing "/think" should not have it appear in the room. others are as for
+// CleanReply.
+func ParseReply(raw, selfName string, others ...string) (act *Call, text string, pass bool) {
+	t := stripScaffold(raw, selfName, others)
 
 	var rest []string
 	for _, line := range strings.Split(t, "\n") {
