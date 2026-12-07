@@ -125,7 +125,7 @@ func TestAgentFromTemplate(t *testing.T) {
 	}
 
 	// Everything from the template.
-	a, err := s.CreateAgent(ctx, AgentSpec{Room: rm.ID, Template: tpl.ID})
+	a, err := s.CreateAgent(ctx, AgentSpec{Room: &rm.ID, Template: tpl.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +136,7 @@ func TestAgentFromTemplate(t *testing.T) {
 
 	// The spec wins where it says something: a second marina on this node
 	// needs a new name, and here a different model too.
-	b, err := s.CreateAgent(ctx, AgentSpec{Room: rm.ID, Template: tpl.ID, Name: "marina2", Model: "other"})
+	b, err := s.CreateAgent(ctx, AgentSpec{Room: &rm.ID, Template: tpl.ID, Name: "marina2", Model: "other"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -146,7 +146,7 @@ func TestAgentFromTemplate(t *testing.T) {
 
 	// Expanding clears the reference, so the result can travel to a home
 	// node that need not resolve it.
-	spec, err := s.FromTemplate(ctx, AgentSpec{Room: rm.ID, Template: tpl.ID})
+	spec, err := s.FromTemplate(ctx, AgentSpec{Room: &rm.ID, Template: tpl.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,13 +155,13 @@ func TestAgentFromTemplate(t *testing.T) {
 	}
 
 	// An unknown or deleted template is a clear error, not a blank agent.
-	if _, err := s.CreateAgent(ctx, AgentSpec{Room: rm.ID, Template: "nope"}); !errors.Is(err, store.ErrNotFound) {
+	if _, err := s.CreateAgent(ctx, AgentSpec{Room: &rm.ID, Template: "nope"}); !errors.Is(err, store.ErrNotFound) {
 		t.Errorf("unknown template: err = %v, want ErrNotFound", err)
 	}
 	if err := s.DeleteTemplate(ctx, tpl.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CreateAgent(ctx, AgentSpec{Room: rm.ID, Template: tpl.ID, Name: "marina3"}); !errors.Is(err, ErrTemplateDeleted) {
+	if _, err := s.CreateAgent(ctx, AgentSpec{Room: &rm.ID, Template: tpl.ID, Name: "marina3"}); !errors.Is(err, ErrTemplateDeleted) {
 		t.Errorf("deleted template: err = %v, want ErrTemplateDeleted", err)
 	}
 }

@@ -980,7 +980,7 @@ func TestAgentConfigReplicatesAndWritesProxyToHome(t *testing.T) {
 
 	// barn creates an agent it will run itself.
 	created, err := barn.svc.CreateAgent(ctx, room.AgentSpec{
-		Room: rm.ID, Name: "marina", Model: "qwen3.5:4b",
+		Room: &rm.ID, Name: "marina", Model: "qwen3.5:4b",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1024,7 +1024,7 @@ func TestAgentConfigReplicatesAndWritesProxyToHome(t *testing.T) {
 	// Creating an agent on the far node works the same way.
 	remote, err := studio.mgr.WriteAgentAt(ctx, barn.nodeID(), AgentWrite{
 		Op:   OpCreate,
-		Spec: room.AgentSpec{Room: rm.ID, Name: "ada", Model: "gemma4:latest"},
+		Spec: room.AgentSpec{Room: &rm.ID, Name: "ada", Model: "gemma4:latest"},
 	})
 	if err != nil {
 		t.Fatalf("proxying a create: %v", err)
@@ -1037,7 +1037,7 @@ func TestAgentConfigReplicatesAndWritesProxyToHome(t *testing.T) {
 	// not flattened into a generic failure.
 	if _, err := studio.mgr.WriteAgentAt(ctx, barn.nodeID(), AgentWrite{
 		Op:   OpCreate,
-		Spec: room.AgentSpec{Room: rm.ID, Name: "ada", Model: "gemma4:latest"},
+		Spec: room.AgentSpec{Room: &rm.ID, Name: "ada", Model: "gemma4:latest"},
 	}); err == nil {
 		t.Error("creating a duplicate name was accepted")
 	} else {
@@ -1064,7 +1064,7 @@ func TestDeletedAgentIsNotResurrected(t *testing.T) {
 	})
 
 	created, err := barn.svc.CreateAgent(ctx, room.AgentSpec{
-		Room: rm.ID, Name: "marina", Model: "m",
+		Room: &rm.ID, Name: "marina", Model: "m",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1121,7 +1121,7 @@ func TestProxiedWriteFailsWhenHomeIsUnreachable(t *testing.T) {
 		return err == nil
 	})
 	created, err := barn.svc.CreateAgent(ctx, room.AgentSpec{
-		Room: rm.ID, Name: "marina", Model: "m",
+		Room: &rm.ID, Name: "marina", Model: "m",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1281,7 +1281,7 @@ func TestAgentCreateCarriesTheRoomToItsHomeNode(t *testing.T) {
 	// Without the room, barn cannot act and says so.
 	res := barn.agentWrite(t, AgentWrite{
 		Op:   OpCreate,
-		Spec: room.AgentSpec{Room: rm.ID, Name: "marina", Model: "m"},
+		Spec: room.AgentSpec{Room: &rm.ID, Name: "marina", Model: "m"},
 	})
 	if res.Error == "" {
 		t.Fatal("barn created an agent for a room it had never heard of")
@@ -1293,7 +1293,7 @@ func TestAgentCreateCarriesTheRoomToItsHomeNode(t *testing.T) {
 	// Carrying the room is enough.
 	res = barn.agentWrite(t, AgentWrite{
 		Op:   OpCreate,
-		Spec: room.AgentSpec{Room: rm.ID, Name: "marina", Model: "m"},
+		Spec: room.AgentSpec{Room: &rm.ID, Name: "marina", Model: "m"},
 		Room: &rm,
 	})
 	if res.Error != "" {
@@ -1330,7 +1330,7 @@ func TestAgentCreateForAnUnknownRoomSaysWhichRoom(t *testing.T) {
 
 	_, err := studio.mgr.WriteAgentAt(ctx, barn.nodeID(), AgentWrite{
 		Op:   OpCreate,
-		Spec: room.AgentSpec{Room: "no-such-room", Name: "marina", Model: "m"},
+		Spec: room.AgentSpec{Room: strp("no-such-room"), Name: "marina", Model: "m"},
 	})
 	if err == nil {
 		t.Fatal("an agent was created for a room that does not exist")
@@ -1915,7 +1915,7 @@ func TestTemplatesReplicateAndSettle(t *testing.T) {
 	})
 
 	// barn builds an agent of its own from studio's description.
-	a, err := barn.svc.CreateAgent(ctx, room.AgentSpec{Room: rm.ID, Template: tpl.ID})
+	a, err := barn.svc.CreateAgent(ctx, room.AgentSpec{Room: &rm.ID, Template: tpl.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1966,7 +1966,7 @@ func TestAgentMoveCarriesTheRoomToItsHomeNode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	agent, err := barn.svc.CreateAgent(ctx, room.AgentSpec{Room: lounge.ID, Name: "marina", Model: "m"})
+	agent, err := barn.svc.CreateAgent(ctx, room.AgentSpec{Room: &lounge.ID, Name: "marina", Model: "m"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1979,7 +1979,7 @@ func TestAgentMoveCarriesTheRoomToItsHomeNode(t *testing.T) {
 	}
 
 	res := barn.agentWrite(t, AgentWrite{
-		Op: OpUpdate, ID: agent.ID, Spec: room.AgentSpec{Room: study.ID},
+		Op: OpUpdate, ID: agent.ID, Spec: room.AgentSpec{Room: &study.ID},
 	})
 	if res.Error == "" {
 		t.Fatal("barn moved an agent into a room it had never heard of")
@@ -1989,7 +1989,7 @@ func TestAgentMoveCarriesTheRoomToItsHomeNode(t *testing.T) {
 	}
 
 	res = barn.agentWrite(t, AgentWrite{
-		Op: OpUpdate, ID: agent.ID, Spec: room.AgentSpec{Room: study.ID}, Room: &study,
+		Op: OpUpdate, ID: agent.ID, Spec: room.AgentSpec{Room: &study.ID}, Room: &study,
 	})
 	if res.Error != "" {
 		t.Fatalf("moving an agent with the room carried: %s", res.Error)
@@ -2098,7 +2098,7 @@ func TestRoomDeletionReplicatesAndRetiresRemoteAgents(t *testing.T) {
 		_, err := barn.svc.Room(ctx, rm.ID)
 		return err == nil
 	})
-	created, err := barn.svc.CreateAgent(ctx, room.AgentSpec{Room: rm.ID, Name: "marina", Model: "m"})
+	created, err := barn.svc.CreateAgent(ctx, room.AgentSpec{Room: &rm.ID, Name: "marina", Model: "m"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2298,7 +2298,7 @@ func TestPromptsReplicateAndSettle(t *testing.T) {
 	})
 
 	// barn points an agent of its own at studio's prompt, and reads it.
-	a, err := barn.svc.CreateAgent(ctx, room.AgentSpec{Room: rm.ID, Name: "marina", Model: "m", Prompt: &p.ID})
+	a, err := barn.svc.CreateAgent(ctx, room.AgentSpec{Room: &rm.ID, Name: "marina", Model: "m", Prompt: &p.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2362,7 +2362,7 @@ func TestAgentCreateCarriesThePromptToItsHomeNode(t *testing.T) {
 	// Without the prompt, barn cannot honour the reference and says so.
 	res := barn.agentWrite(t, AgentWrite{
 		Op:   OpCreate,
-		Spec: room.AgentSpec{Room: rm.ID, Name: "marina", Model: "m", Prompt: &p.ID},
+		Spec: room.AgentSpec{Room: &rm.ID, Name: "marina", Model: "m", Prompt: &p.ID},
 		Room: &rm,
 	})
 	if res.Error == "" {
@@ -2375,7 +2375,7 @@ func TestAgentCreateCarriesThePromptToItsHomeNode(t *testing.T) {
 	// Carrying the prompt is enough, and barn keeps it.
 	res = barn.agentWrite(t, AgentWrite{
 		Op:     OpCreate,
-		Spec:   room.AgentSpec{Room: rm.ID, Name: "marina", Model: "m", Prompt: &p.ID},
+		Spec:   room.AgentSpec{Room: &rm.ID, Name: "marina", Model: "m", Prompt: &p.ID},
 		Room:   &rm,
 		Prompt: &p,
 	})
@@ -2387,5 +2387,54 @@ func TestAgentCreateCarriesThePromptToItsHomeNode(t *testing.T) {
 	}
 	if got, err := barn.svc.PromptText(ctx, p.ID); err != nil || got != text {
 		t.Errorf("barn's copy of the prompt = %q, %v", got, err)
+	}
+}
+
+func strp(s string) *string { return &s }
+
+// An agent is configured apart from any room and seated in one later, and
+// both halves of that go through the proxied write like every other edit:
+// a create naming no room, and an update naming "" to take it out again.
+// The home node does the work; the node that took the request carries no
+// room, because there is none to carry.
+func TestProxiedAgentWriteMayNameNoRoom(t *testing.T) {
+	ctx := context.Background()
+	studio, barn := newNode(t, "studio"), newNode(t, "barn")
+
+	res := barn.agentWrite(t, AgentWrite{
+		Op: OpCreate, Spec: room.AgentSpec{Name: "marina", Model: "m"},
+	})
+	if res.Error != "" {
+		t.Fatalf("creating an agent in no room: %s", res.Error)
+	}
+	if res.Agent == nil || res.Agent.Room != "" || !res.Agent.Enabled {
+		t.Fatalf("created = %+v; want an enabled agent in no room", res.Agent)
+	}
+
+	// Seating it carries the room, as a move does.
+	lounge, err := studio.svc.CreateRoom(ctx, "lounge", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res = barn.agentWrite(t, AgentWrite{
+		Op: OpUpdate, ID: res.Agent.ID, Spec: room.AgentSpec{Room: &lounge.ID}, Room: &lounge,
+	})
+	if res.Error != "" || res.Agent == nil || res.Agent.Room != lounge.ID {
+		t.Fatalf("seating the agent: err %q, agent %+v", res.Error, res.Agent)
+	}
+
+	// And "" takes it out again, with nothing to carry.
+	res = barn.agentWrite(t, AgentWrite{
+		Op: OpUpdate, ID: res.Agent.ID, Spec: room.AgentSpec{Room: strp("")},
+	})
+	if res.Error != "" || res.Agent == nil || res.Agent.Room != "" {
+		t.Fatalf("taking the agent out of its room: err %q, agent %+v", res.Error, res.Agent)
+	}
+	got, err := barn.svc.Agent(ctx, res.Agent.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Room != "" || !got.Enabled {
+		t.Errorf("barn's record = %+v; want enabled and in no room", got)
 	}
 }

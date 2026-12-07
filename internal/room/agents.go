@@ -30,8 +30,12 @@ const MaxPersonaRunes = 8000
 // alone" on an update and "use the default" on a create, so one shape serves
 // both and a client need not resend everything to change one thing.
 type AgentSpec struct {
-	Home    string  `json:"home"`
-	Room    string  `json:"room"`
+	Home string `json:"home"`
+	// Room is the room the agent takes part in, or "" for none: an agent
+	// with no room is configured but not running, and is put in a room
+	// later. A pointer so that "leave it where it is" and "take it out of
+	// its room" are different requests, as with Prompt.
+	Room    *string `json:"room"`
 	Name    string  `json:"name"`
 	Model   string  `json:"model"`
 	Persona *string `json:"persona"`
@@ -93,19 +97,16 @@ func (s *Service) CreateAgent(ctx context.Context, spec AgentSpec) (chat.Agent, 
 	if err != nil {
 		return chat.Agent{}, err
 	}
-	if _, err := s.liveRoom(ctx, spec.Room); err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			// Name the room. A bare "not found" leaves an operator guessing
-			// whether it was the agent, the room or the node, and on a proxied
-			// write it was the far node that could not find it.
-			return chat.Agent{}, fmt.Errorf("%w: this node has no room %q", store.ErrNotFound, spec.Room)
-		}
+	// An agent need not start in a room. One created without is held as
+	// configuration alone — the supervisor runs nothing for it — until an
+	// edit puts it somewhere, which is how an operator builds a cast first
+	// and seats it later.
+	if err := s.requireRoomFor(ctx, spec); err != nil {
 		return chat.Agent{}, err
 	}
 
 	a := chat.Agent{
 		Home:    s.id.NodeID,
-		Room:    spec.Room,
 		Mode:    chat.ModePassive,
 		Params:  chat.DefaultAgentParams(),
 		Enabled: true,
@@ -163,11 +164,8 @@ func (s *Service) UpdateAgent(ctx context.Context, id string, spec AgentSpec) (c
 	if spec.Home != "" && spec.Home != a.Home {
 		return chat.Agent{}, fmt.Errorf("%w: delete it and create it on %q instead", ErrInvalid, spec.Home)
 	}
-	if spec.Room != "" && spec.Room != a.Room {
-		if _, err := s.liveRoom(ctx, spec.Room); err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return chat.Agent{}, fmt.Errorf("%w: this node has no room %q", store.ErrNotFound, spec.Room)
-			}
+	if spec.Room != nil && *spec.Room != a.Room {
+		if err := s.requireRoomFor(ctx, spec); err != nil {
 			return chat.Agent{}, err
 		}
 	}
@@ -218,13 +216,35 @@ func (s *Service) DeleteAgent(ctx context.Context, id string) error {
 	if err := s.store.PutAgent(ctx, a); err != nil {
 		return err
 	}
+	s.log.Info("agent deleted", "agent", a.ID, "name", a.Name)
+	s.publish(Event{Kind: EventAgent, Room: a.Room, AgentInfo: &a})
+	if a.Room == "" {
+		return nil // it was in no room, so there is nobody to tell
+	}
 	// Take the name out of the room at once rather than let it lapse.
 	if err := s.store.RemoveParticipant(ctx, a.Room, s.id.NodeID, a.Name); err != nil {
 		s.log.Warn("removing a deleted agent from its room", "agent", a.ID, "err", err)
 	}
-	s.log.Info("agent deleted", "agent", a.ID, "name", a.Name)
-	s.publish(Event{Kind: EventAgent, Room: a.Room, AgentInfo: &a})
 	s.publishPresence(ctx, a.Room)
+	return nil
+}
+
+// requireRoomFor checks that the room a spec names exists here and is live.
+// A spec naming no room, or naming "" to take the agent out of its room,
+// needs nothing checked.
+func (s *Service) requireRoomFor(ctx context.Context, spec AgentSpec) error {
+	if spec.Room == nil || *spec.Room == "" {
+		return nil
+	}
+	if _, err := s.liveRoom(ctx, *spec.Room); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			// Name the room. A bare "not found" leaves an operator guessing
+			// whether it was the agent, the room or the node, and on a proxied
+			// write it was the far node that could not find it.
+			return fmt.Errorf("%w: this node has no room %q", store.ErrNotFound, *spec.Room)
+		}
+		return err
+	}
 	return nil
 }
 
@@ -271,8 +291,8 @@ func (s *Service) ApplyAgent(ctx context.Context, a chat.Agent, from string) (bo
 
 // applySpec folds a spec onto an agent, validating as it goes.
 func applySpec(a *chat.Agent, spec AgentSpec) error {
-	if spec.Room != "" {
-		a.Room = spec.Room
+	if spec.Room != nil {
+		a.Room = strings.TrimSpace(*spec.Room)
 	}
 	if spec.Name != "" {
 		name := strings.TrimSpace(spec.Name)

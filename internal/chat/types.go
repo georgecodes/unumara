@@ -281,8 +281,12 @@ func (p AgentParams) Silence() time.Duration {
 // how it behaves — can be changed from any node, with the write proxied to its
 // home.
 type Agent struct {
-	ID      string `json:"id"`
-	Home    string `json:"home"`
+	ID   string `json:"id"`
+	Home string `json:"home"`
+	// Room is where the agent takes part, or "" for nowhere: an agent is
+	// created and configured apart from any room and seated in one when it
+	// is wanted there. One with no room is held as configuration alone and
+	// is not run.
 	Room    string `json:"room"`
 	Name    string `json:"name"`
 	Model   string `json:"model"`

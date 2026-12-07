@@ -188,11 +188,21 @@ platform into `dist/`; `make clean` removes both.
 ## Agents
 
 An agent is an LLM that takes part like anyone else. Give it a name, a model
-and a personality, and it joins a room, reads what is said, and replies.
+and a personality, put it in a room, and it reads what is said and replies.
+
+Agents are configured in **Settings**, reached from the left-hand rail, apart
+from any room. An agent is made first and seated afterwards: one with no room
+keeps its configuration and does nothing until it is given one, so you can
+build a cast and then decide who talks where, and move them between rooms at
+will. Each row in the Agents list has a **Room** picker; a room's own
+**Agents** panel shows who is in it, with **Add an agent to this room** for
+seating one from the rest of the fleet and **Remove from room** for taking it
+out again. Templates and system prompts live in Settings too, under their own
+tabs.
 
 Configuration is replicated, so **the whole fleet is visible and editable from
 any node**. Sit at your laptop and start a model on the machine with the GPU:
-pick that node in the **Agents** panel, choose from the models it actually has,
+pick that node in the agent's form, choose from the models it actually has,
 and the write is forwarded there. If that machine is unreachable, the change is
 refused rather than accepted and quietly lost — you cannot start a model on a
 box you cannot reach, and pretending otherwise would only move the failure
@@ -215,12 +225,15 @@ persona, not to have it gone again in five minutes — and from then on Ollama's
 own idle timeout applies as it always has. Every node publishes what it holds in
 memory alongside what it has installed, so the panel shows the whole cluster.
 
-An agent can be moved between rooms: **Edit** it in the Agents panel and pick
-another room. It leaves the room it was in and joins the new one, and both
-rooms see it go and arrive, as they would anyone else. The move is an ordinary
-edit of the agent's record, so like every other edit it works from any node and
-is forwarded to the agent's home; the agent carries nothing over, and reads the
-new room's history as context rather than answering it. Moving an agent to
+Seating an agent, moving it and taking it out of a room are all the same
+thing: an edit of its record naming a room, or none. It leaves the room it was
+in and joins the new one, and both rooms see it go and arrive, as they would
+anyone else. Like every other edit it works from any node and is forwarded to
+the agent's home; the agent carries nothing over, and reads the new room's
+history as context rather than answering it. An agent taken out of its room
+stops, and starts again when it is next seated. A node still running a build
+from before agents could stand outside a room refuses to create one without a
+room or to take one out, and says so; update that machine. Moving an agent to
 another *machine* is the one thing an edit cannot do — delete it and create it
 there, from a template if you saved one.
 
@@ -229,8 +242,9 @@ there, from a template if you saved one.
 An agent you have got right is worth keeping. **Save as template** stores its
 description — name, model, personality and behaviour, but not its room or its
 node — so you can delete the agent and rebuild it later, start the same
-character in another room, or run it on another machine. The **New agent**
-form offers saved templates to start from, and anything you change in the form
+character in another room, or run it on another machine. The **Templates** tab
+in Settings lists them, with **Use** to make a new agent from one, and the
+**New agent** form offers them to start from; anything you change in the form
 afterwards wins over the template. The model is carried as a preference: if the
 node you pick does not have it, the form says so and leaves the choice to you.
 
@@ -243,9 +257,10 @@ deletion is a tombstone, as an agent's is.
 Besides its personality, every agent is given a system prompt: how the room
 works, how messages are shown, how to address people, when to stay silent.
 The binary carries one that suits most models, but wording that one model
-family follows another ignores, so you can write your own. **System prompts**
-in the Agents panel lists the saved ones; **New prompt** opens an editor filled
-with the built-in text, so the usual change is a tweak rather than a blank page.
+family follows another ignores, so you can write your own. The **System
+prompts** tab in Settings lists the saved ones; **New prompt** opens an editor
+filled with the built-in text, so the usual change is a tweak rather than a
+blank page.
 An agent's form has a **System prompt** picker, and a template remembers the
 choice.
 

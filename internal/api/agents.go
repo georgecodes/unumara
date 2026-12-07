@@ -66,22 +66,21 @@ func (s *Server) handleCreateAgent(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if spec.Home != self {
+		write := peer.AgentWrite{Op: peer.OpCreate, Spec: spec}
 		// Check the room here, where the operator is, so a mistyped id is a
 		// clear local error rather than a puzzling one from another machine —
 		// and carry the record so the home node need not already know it.
-		rm, err := s.svc.Room(r.Context(), spec.Room)
-		if err != nil {
-			s.failRoom(w, spec.Room, err)
+		if write.Room, err = s.carriedRoom(r, spec); err != nil {
+			s.failRoom(w, *spec.Room, err)
 			return
 		}
-		write := peer.AgentWrite{Op: peer.OpCreate, Spec: spec, Room: &rm}
 		if write.Prompt, err = s.carriedPrompt(r, spec.Home, spec); err != nil {
 			s.failPrompt(w, err)
 			return
 		}
 		agent, err := s.proxy(r, spec.Home, write)
 		if err != nil {
-			s.failProxy(w, spec.Home, err)
+			s.failProxy(w, spec.Home, roomlessOnOldBuild(spec, err))
 			return
 		}
 		writeJSON(w, http.StatusCreated, agent)
@@ -112,13 +111,11 @@ func (s *Server) handlePatchAgent(w http.ResponseWriter, r *http.Request) {
 
 	if existing.Home != s.svc.Identity().NodeID {
 		write := peer.AgentWrite{Op: peer.OpUpdate, ID: id, Spec: spec}
-		if spec.Room != "" && spec.Room != existing.Room {
-			rm, err := s.svc.Room(r.Context(), spec.Room)
-			if err != nil {
-				s.failRoom(w, spec.Room, err)
+		if spec.Room != nil && *spec.Room != existing.Room {
+			if write.Room, err = s.carriedRoom(r, spec); err != nil {
+				s.failRoom(w, *spec.Room, err)
 				return
 			}
-			write.Room = &rm
 		}
 		if write.Prompt, err = s.carriedPrompt(r, existing.Home, spec); err != nil {
 			s.failPrompt(w, err)
@@ -127,6 +124,14 @@ func (s *Server) handlePatchAgent(w http.ResponseWriter, r *http.Request) {
 		agent, err := s.proxy(r, existing.Home, write)
 		if err != nil {
 			s.failProxy(w, existing.Home, err)
+			return
+		}
+		// A build from before agents could stand outside a room reads "" as
+		// "leave the room alone" and answers with the agent still seated.
+		// Say so, rather than let the operator take the unchanged record for
+		// a success.
+		if spec.Room != nil && *spec.Room == "" && agent.Room != "" {
+			fail(w, http.StatusConflict, "node "+existing.Home+" runs an older build that cannot take an agent out of its room; update it")
 			return
 		}
 		writeJSON(w, http.StatusOK, agent)
@@ -196,6 +201,33 @@ func (s *Server) failProxy(w http.ResponseWriter, home string, err error) {
 		s.log.Error("forwarding an agent write", "home", home, "err", err)
 		fail(w, http.StatusBadGateway, "could not reach node "+home+": "+err.Error())
 	}
+}
+
+// carriedRoom fetches the room a spec names, to travel with a proxied write.
+// Nil when the spec names none: an agent may be created in no room, and
+// taking one out of its room needs nothing carried.
+func (s *Server) carriedRoom(r *http.Request, spec room.AgentSpec) (*chat.Room, error) {
+	if spec.Room == nil || *spec.Room == "" {
+		return nil, nil
+	}
+	rm, err := s.svc.Room(r.Context(), *spec.Room)
+	if err != nil {
+		return nil, err
+	}
+	return &rm, nil
+}
+
+// roomlessOnOldBuild explains a home node's refusal to create an agent in no
+// room. A build from before that was allowed answers that it has no room "",
+// which is true and no help; the operator's remedy is to update that machine
+// or pick a room.
+func roomlessOnOldBuild(spec room.AgentSpec, err error) error {
+	var remote *peer.RemoteError
+	if (spec.Room == nil || *spec.Room == "") && errors.As(err, &remote) && remote.Status == http.StatusNotFound {
+		return &peer.RemoteError{Status: http.StatusConflict,
+			Message: "node " + spec.Home + " runs an older build that needs a room for every agent; update it, or choose a room"}
+	}
+	return err
 }
 
 // failRoom answers a request naming a room that does not exist here, saying

@@ -65,8 +65,8 @@
 
           <ul class="rooms">
             <li v-for="r in roomList" :key="r.id">
-              <button type="button" class="room-link" :class="{ active: r.id === roomID }"
-                      @click="openRoom(r.id)">
+              <button type="button" class="room-link" :class="{ active: r.id === roomID && view === 'room' }"
+                      @click="goToRoom(r.id)">
                 <span class="room-name">{{ r.name }}</span>
                 <span v-if="r.ambiguous" class="muted small" :title="'Created on node ' + r.madeBy">{{ r.madeBy }}</span>
                 <span v-if="r.state !== 'open'" class="pill">{{ r.state }}</span>
@@ -125,6 +125,14 @@
           </ul>
         </section>
 
+        <nav class="rail-nav" aria-label="Views">
+          <button type="button" class="ghost" :class="{ on: view === 'settings' }"
+                  title="Agents, templates and system prompts for the whole cluster"
+                  @click="view === 'settings' ? closeSettings() : openSettings()">
+            Settings
+          </button>
+        </nav>
+
         <footer class="rail-foot">
           <span v-if="observing" class="me observing-label" title="You are not in the room">observing</span>
           <span v-else class="me">{{ name }}</span>
@@ -134,7 +142,7 @@
         </footer>
       </aside>
 
-      <main class="main">
+      <main v-if="view === 'room'" class="main">
         <header class="main-head">
           <div class="titles">
             <h2 v-if="room">
@@ -198,14 +206,11 @@
         <section v-if="showAgents" class="agents-panel">
           <header>
             <h3>Agents in this room</h3>
-            <button v-if="canWrite" type="button" @click="newAgent" :disabled="!room">New agent</button>
-            <span v-else class="muted small">Read-only while observing.</span>
+            <span v-if="!canWrite" class="muted small">Read-only while observing.</span>
+            <button v-else type="button" class="ghost" title="Configure agents, templates and system prompts"
+                    @click="openSettings('agents')">Manage agents</button>
           </header>
 
-          <p v-if="!hostsAgents && modelChoices.length === 0" class="muted small">
-            No models are visible anywhere in the cluster. A node needs a reachable
-            Ollama to host agents.
-          </p>
           <p v-if="agentError" class="error small" role="alert">{{ agentError }}</p>
 
           <ul class="agent-list">
@@ -219,223 +224,37 @@
                       title="The model is loaded in memory on its node">in memory</span>
                 <span class="muted small">on {{ nodeName(a.agent.home) }}</span>
                 <span class="muted small">{{ a.agent.mode }}</span>
-                <span v-if="a.agent.prompt" class="muted small" title="The saved system prompt this agent runs on">prompt: {{ promptName(a.agent.prompt) }}</span>
                 <span v-if="a.turns" class="muted small">{{ a.turns }} turn(s)</span>
               </div>
               <p v-if="a.last_error" class="error small agent-err">{{ a.last_error }}</p>
               <p v-else-if="a.waiting" class="muted small agent-waiting">{{ a.waiting }}</p>
-              <p v-if="a.agent.persona" class="muted small persona">{{ a.agent.persona }}</p>
               <div v-if="canWrite" class="agent-actions">
-                <button type="button" class="ghost" @click="editAgent(a)">Edit</button>
                 <button type="button" class="ghost" v-if="a.agent.enabled"
                         @click="setAgentEnabled(a, false)">Stop</button>
                 <button type="button" class="ghost" v-else
                         @click="setAgentEnabled(a, true)">Start</button>
-                <button type="button" class="ghost" @click="saveTemplate(a.agent)"
-                        title="Keep a description of this agent, so it can be rebuilt or reused">Save as template</button>
-                <button type="button" class="ghost danger" @click="removeAgent(a)">Delete</button>
+                <button type="button" class="ghost" @click="openSettings('agents', { edit: a })">Edit</button>
+                <button type="button" class="ghost" @click="setAgentRoom(a, '')"
+                        title="It leaves the room and keeps its configuration, to be put in a room again later">Remove from room</button>
               </div>
             </li>
             <li v-if="agentsInRoom.length === 0" class="muted small">
-              None yet. An agent takes part like anyone else: give it a name, a model and a personality.
+              No agents here. Add one below, or make one in Settings.
             </li>
           </ul>
 
-          <details v-if="templates.length" class="templates">
-            <summary>Saved templates <span class="count-chip">{{ templates.length }}</span></summary>
-            <p class="muted small">
-              A template is an agent's description without a room or a node, so the
-              same character can be rebuilt here or started on another machine.
-            </p>
-            <ul class="template-list">
-              <li v-for="t in templates" :key="t.id">
-                <div class="agent-head">
-                  <strong>{{ t.name }}</strong>
-                  <span v-if="t.model" class="muted small">{{ t.model }}</span>
-                  <span class="muted small">{{ t.mode }}</span>
-                  <span v-if="t.prompt" class="muted small">prompt: {{ promptName(t.prompt) }}</span>
-                </div>
-                <p v-if="t.persona" class="muted small persona">{{ t.persona }}</p>
-                <div v-if="canWrite" class="agent-actions">
-                  <button type="button" class="ghost" @click="useTemplate(t)" :disabled="!room">Use</button>
-                  <button type="button" class="ghost danger" @click="removeTemplate(t)">Delete</button>
-                </div>
-              </li>
-            </ul>
-          </details>
-
-          <details v-if="prompts.length || canWrite" class="templates prompts">
-            <summary>System prompts <span v-if="prompts.length" class="count-chip">{{ prompts.length }}</span></summary>
-            <p class="muted small">
-              The system prompt tells a model how the room works and how to respond. The one
-              built in suits most models; save your own to change the wording, and point agents at it.
-              Agents read it afresh each turn, so an edit takes effect at once.
-            </p>
-            <ul class="template-list">
-              <li v-for="p in prompts" :key="p.id">
-                <div class="agent-head">
-                  <strong>{{ p.name }}</strong>
-                  <span class="muted small">{{ p.text.length }} chars</span>
-                </div>
-                <div v-if="canWrite" class="agent-actions">
-                  <button type="button" class="ghost" @click="editPrompt(p)">Edit</button>
-                  <button type="button" class="ghost danger" @click="removePrompt(p)">Delete</button>
-                </div>
-              </li>
-            </ul>
-            <div v-if="canWrite && !promptForm" class="agent-actions">
-              <button type="button" class="ghost" @click="newPrompt"
-                      title="Start from the built-in prompt and change it">New prompt</button>
-            </div>
-
-            <form v-if="promptForm && canWrite" class="agent-form prompt-form" @submit.prevent="savePrompt">
-              <h3>{{ promptForm.id ? 'Edit ' + promptForm.name : 'New system prompt' }}</h3>
-              <label>
-                Name
-                <input v-model.trim="promptForm.name" maxlength="64" autocomplete="off"
-                       placeholder="e.g. terse, for small models" :disabled="busy">
-              </label>
-              <label>
-                Prompt
-                <textarea v-model="promptForm.text" rows="18" spellcheck="false" :disabled="busy"></textarea>
-                <span class="muted small">
-                  Placeholders, filled in for each agent and each turn:
-                  <code v-for="ph in placeholders" :key="ph" v-text="'{{' + ph + '}}'"></code>.
-                  Actions and the personality are appended if their placeholders are left out.
-                </span>
-              </label>
-              <p v-if="promptError" class="error small">{{ promptError }}</p>
-              <div class="row">
-                <button type="submit" :disabled="busy || !promptForm.name || !promptForm.text.trim()">
-                  {{ busy ? 'Saving…' : (promptForm.id ? 'Save' : 'Create') }}
-                </button>
-                <button type="button" class="ghost" @click="cancelPromptForm" :disabled="busy">Cancel</button>
-              </div>
-            </form>
-          </details>
-
-          <form v-if="agentForm && canWrite" class="agent-form" @submit.prevent="saveAgent">
-            <h3>{{ agentForm.id ? 'Edit ' + agentForm.name : 'New agent' }}</h3>
-
-            <label v-if="!agentForm.id && templates.length">
-              Start from
-              <select v-model="agentForm.template" @change="applyTemplate" :disabled="busy">
-                <option value="">A blank agent</option>
-                <option v-for="t in templates" :key="t.id" :value="t.id">
-                  {{ t.name }}{{ t.model ? ' — ' + t.model : '' }}
-                </option>
-              </select>
-              <span v-if="templateModelMissing" class="muted small">
-                The template's model, {{ templateModelMissing }}, is not on {{ nodeName(agentForm.home) }}; choose another.
-              </span>
-            </label>
-
-            <div class="grid">
-              <label>
-                Name
-                <input v-model.trim="agentForm.name" maxlength="32" autocomplete="off"
-                       placeholder="e.g. marina" :disabled="busy">
-              </label>
-
-              <label v-if="!agentForm.id">
-                Runs on
-                <select v-model="agentForm.home" :disabled="busy">
-                  <option v-for="n in modelChoices" :key="n.id" :value="n.id">
-                    {{ n.name }}{{ n.self ? ' (this node)' : '' }} — {{ n.models.length }} model(s)
-                  </option>
-                </select>
-              </label>
-              <label v-else>
-                Runs on
-                <input :value="nodeName(agentForm.home)" disabled
-                       title="Moving an agent between machines means deleting it and creating it there">
-              </label>
-
-              <label>
-                Room
-                <select v-model="agentForm.room" :disabled="busy">
-                  <option v-for="r in agentRoomChoices" :key="r.id" :value="r.id">
-                    {{ r.name }}{{ r.ambiguous ? ' (' + r.madeBy + ')' : '' }}{{ r.state !== 'open' ? ' — ' + r.state : '' }}
-                  </option>
-                </select>
-                <span v-if="agentMoving" class="muted small">
-                  Saving moves it: it leaves the room it is in and joins this one, and both rooms see that.
-                </span>
-              </label>
-
-              <label>
-                Model
-                <select v-model="agentForm.model" :disabled="busy">
-                  <option value="" disabled>Choose a model…</option>
-                  <option v-for="m in modelsForHome" :key="m" :value="m">
-                    {{ m }}{{ modelInMemory(agentForm.home, m) ? ' — in memory' : '' }}
-                  </option>
-                </select>
-              </label>
-
-              <label>
-                Mode
-                <select v-model="agentForm.mode" :disabled="busy">
-                  <option v-for="m in MODES" :key="m.value" :value="m.value">{{ m.label }}</option>
-                </select>
-                <span class="muted small">{{ (MODES.find(m => m.value === agentForm.mode) || {}).hint }}</span>
-              </label>
-
-              <label>
-                System prompt
-                <select v-model="agentForm.prompt" :disabled="busy">
-                  <option value="">Built in</option>
-                  <option v-for="p in prompts" :key="p.id" :value="p.id">{{ p.name }}</option>
-                  <option v-if="agentForm.prompt && !prompts.some(p => p.id === agentForm.prompt)"
-                          :value="agentForm.prompt">missing prompt</option>
-                </select>
-                <span class="muted small">How the room works, as told to the model. Saved ones are in the System prompts list.</span>
-              </label>
-            </div>
-
-            <label>
-              Personality
-              <textarea v-model="agentForm.persona" rows="4" :disabled="busy"
-                        placeholder="A grumpy but secretly kind lighthouse keeper. Terse. Dry humour."></textarea>
-            </label>
-
-            <details class="tuning">
-              <summary>Behaviour</summary>
-              <div class="grid">
-                <label>Temperature
-                  <input type="number" v-model="agentForm.params.temperature" step="0.05" min="0" max="2" :disabled="busy">
-                </label>
-                <label>Cooldown (s)
-                  <input type="number" v-model="agentForm.params.cooldown_seconds" min="0" max="3600" :disabled="busy">
-                  <span class="muted small">Least time between its own messages.</span>
-                </label>
-                <label>History
-                  <input type="number" v-model="agentForm.params.history" min="1" max="500" :disabled="busy">
-                  <span class="muted small">Messages given to the model as context.</span>
-                </label>
-                <label>Silence (s)
-                  <input type="number" v-model="agentForm.params.silence_seconds" min="1" max="86400" :disabled="busy">
-                  <span class="muted small">Assertive only: quiet before it follows up.</span>
-                </label>
-                <label>Max follow-ups
-                  <input type="number" v-model="agentForm.params.max_followups" min="0" max="100" :disabled="busy">
-                </label>
-                <label class="check">
-                  <input type="checkbox" v-model="agentForm.params.greet" :disabled="busy">
-                  Say hello on joining
-                </label>
-              </div>
-            </details>
-
-            <div class="row">
-              <button type="submit" :disabled="busy || !agentForm.name || !agentForm.model || !agentForm.room">
-                {{ busy ? 'Saving…' : (agentForm.id ? 'Save' : 'Create') }}
-              </button>
-              <button type="button" class="ghost" @click="cancelAgentForm" :disabled="busy">Cancel</button>
-              <button type="button" class="ghost" @click="saveTemplate(agentForm)"
-                      :disabled="busy || !agentForm.name"
-                      title="Keep this description, so the agent can be rebuilt or reused elsewhere">Save as template</button>
-            </div>
+          <form v-if="canWrite && room && room.state !== 'archived'" class="add-agent" @submit.prevent="addAgentToRoom">
+            <select v-model="addAgentID" :disabled="busy" aria-label="Agent to add to this room">
+              <option value="" disabled>Add an agent to this room…</option>
+              <optgroup v-if="agentChoicesForRoom.free.length" label="Not in a room">
+                <option v-for="c in agentChoicesForRoom.free" :key="c.id" :value="c.id">{{ c.label }}</option>
+              </optgroup>
+              <optgroup v-if="agentChoicesForRoom.elsewhere.length" label="In another room (moving it takes it from there)">
+                <option v-for="c in agentChoicesForRoom.elsewhere" :key="c.id" :value="c.id">{{ c.label }}</option>
+              </optgroup>
+            </select>
+            <button type="submit" :disabled="busy || !addAgentID">Add</button>
+            <button type="button" class="ghost" @click="openSettings('agents', { newIn: roomID })">New agent…</button>
           </form>
         </section>
 
@@ -534,6 +353,332 @@
           <button v-if="!inRoom" type="button" class="link" @click="join">rejoin</button>
           <button type="button" class="link" @click="error = ''">dismiss</button>
         </p>
+      </main>
+
+      <!-- Settings -->
+      <main v-else class="main settings">
+        <header class="main-head">
+          <div class="titles">
+            <h2>Settings</h2>
+            <p class="muted small">Agents, templates and system prompts, for every node in the cluster.</p>
+          </div>
+          <div class="head-actions">
+            <span v-if="!canWrite" class="muted small">Read-only while observing.</span>
+            <button type="button" class="ghost" @click="closeSettings">
+              {{ room ? 'Back to ' + room.name : 'Back' }}
+            </button>
+          </div>
+        </header>
+
+        <nav class="tabs" role="tablist" aria-label="Settings sections">
+          <button type="button" role="tab" :class="{ active: settingsTab === 'agents' }"
+                  :aria-selected="settingsTab === 'agents' ? 'true' : 'false'" @click="settingsTab = 'agents'">
+            Agents<span v-if="agents.length" class="count-chip">{{ agents.length }}</span>
+          </button>
+          <button type="button" role="tab" :class="{ active: settingsTab === 'templates' }"
+                  :aria-selected="settingsTab === 'templates' ? 'true' : 'false'" @click="settingsTab = 'templates'">
+            Templates<span v-if="templates.length" class="count-chip">{{ templates.length }}</span>
+          </button>
+          <button type="button" role="tab" :class="{ active: settingsTab === 'prompts' }"
+                  :aria-selected="settingsTab === 'prompts' ? 'true' : 'false'" @click="settingsTab = 'prompts'">
+            System prompts<span v-if="prompts.length" class="count-chip">{{ prompts.length }}</span>
+          </button>
+        </nav>
+
+        <div v-if="anySkew" class="bar skew-bar" role="status">
+          A node in this cluster is running a different build. Rooms and agents
+          may be refused in ways that look like nothing at all — update every
+          machine to the same version.
+        </div>
+        <p v-if="notice" class="bar notice" role="status">
+          {{ notice }}
+          <button type="button" class="link" @click="notice = ''">dismiss</button>
+        </p>
+
+        <div class="settings-body">
+          <!-- Agents -->
+          <section v-if="settingsTab === 'agents'" class="settings-section" aria-label="Agents">
+            <header>
+              <div>
+                <h3>Agents</h3>
+                <p class="muted small">
+                  An agent is made here and put in a room when you want it there. One
+                  with no room keeps its settings and does nothing until it is given
+                  one, and it can be moved between rooms at will.
+                </p>
+              </div>
+              <button v-if="canWrite" type="button" @click="newAgent()">New agent</button>
+            </header>
+
+            <p v-if="!hostsAgents && modelChoices.length === 0" class="muted small">
+              No models are visible anywhere in the cluster. A node needs a reachable
+              Ollama to host agents.
+            </p>
+            <p v-if="agentError" class="error small" role="alert">{{ agentError }}</p>
+
+            <ul class="agent-list">
+              <li v-for="a in agents" :key="a.agent.id" :class="['agent-' + a.state, { parked: !a.agent.room }]">
+                <div class="agent-head">
+                  <span class="dot" aria-hidden="true"></span>
+                  <strong>{{ a.agent.name }}</strong>
+                  <span class="badge agent-badge">{{ stateLabel(a) }}</span>
+                  <span v-if="a.agent.room" class="muted small">
+                    in <button type="button" class="link" :title="'Go to ' + roomName(a.agent.room)"
+                               @click="goToRoom(a.agent.room)">{{ roomName(a.agent.room) }}</button>
+                  </span>
+                  <span v-else class="muted small">not in a room</span>
+                  <span class="muted small">{{ a.agent.model }}</span>
+                  <span v-if="modelInMemory(a.agent.home, a.agent.model)" class="badge loaded-badge"
+                        title="The model is loaded in memory on its node">in memory</span>
+                  <span class="muted small">on {{ nodeName(a.agent.home) }}</span>
+                  <span class="muted small">{{ a.agent.mode }}</span>
+                  <span v-if="a.agent.prompt" class="muted small" title="The saved system prompt this agent runs on">prompt: {{ promptName(a.agent.prompt) }}</span>
+                  <span v-if="a.turns" class="muted small">{{ a.turns }} turn(s)</span>
+                </div>
+                <p v-if="a.last_error" class="error small agent-err">{{ a.last_error }}</p>
+                <p v-else-if="a.waiting" class="muted small agent-waiting">{{ a.waiting }}</p>
+                <p v-if="a.agent.persona" class="muted small persona">{{ a.agent.persona }}</p>
+                <div v-if="canWrite" class="agent-actions">
+                  <label class="inline-pick muted small">
+                    Room
+                    <select :value="a.agent.room" :disabled="busy" @change="setAgentRoom(a, $event.target.value)">
+                      <option value="">None</option>
+                      <option v-for="r in roomChoicesFor(a.agent.room)" :key="r.id" :value="r.id">
+                        {{ r.name }}{{ r.ambiguous ? ' (' + r.madeBy + ')' : '' }}{{ r.state !== 'open' ? ' — ' + r.state : '' }}
+                      </option>
+                    </select>
+                  </label>
+                  <button type="button" class="ghost" @click="editAgent(a)">Edit</button>
+                  <button type="button" class="ghost" v-if="a.agent.enabled"
+                          @click="setAgentEnabled(a, false)">Stop</button>
+                  <button type="button" class="ghost" v-else
+                          @click="setAgentEnabled(a, true)">Start</button>
+                  <button type="button" class="ghost" @click="saveTemplate(a.agent)"
+                          title="Keep a description of this agent, so it can be rebuilt or reused">Save as template</button>
+                  <button type="button" class="ghost danger" @click="removeAgent(a)">Delete</button>
+                </div>
+              </li>
+              <li v-if="agents.length === 0" class="muted small">
+                None yet. An agent takes part like anyone else: give it a name, a model and a personality,
+                then put it in a room.
+              </li>
+            </ul>
+
+            <form v-if="agentForm && canWrite" class="agent-form" @submit.prevent="saveAgent">
+              <h3>{{ agentForm.id ? 'Edit ' + agentForm.name : 'New agent' }}</h3>
+
+              <label v-if="!agentForm.id && templates.length">
+                Start from
+                <select v-model="agentForm.template" @change="applyTemplate" :disabled="busy">
+                  <option value="">A blank agent</option>
+                  <option v-for="t in templates" :key="t.id" :value="t.id">
+                    {{ t.name }}{{ t.model ? ' — ' + t.model : '' }}
+                  </option>
+                </select>
+                <span v-if="templateModelMissing" class="muted small">
+                  The template's model, {{ templateModelMissing }}, is not on {{ nodeName(agentForm.home) }}; choose another.
+                </span>
+              </label>
+
+              <div class="grid">
+                <label>
+                  Name
+                  <input v-model.trim="agentForm.name" maxlength="32" autocomplete="off"
+                         placeholder="e.g. marina" :disabled="busy">
+                </label>
+
+                <label v-if="!agentForm.id">
+                  Runs on
+                  <select v-model="agentForm.home" :disabled="busy">
+                    <option v-for="n in modelChoices" :key="n.id" :value="n.id">
+                      {{ n.name }}{{ n.self ? ' (this node)' : '' }} — {{ n.models.length }} model(s)
+                    </option>
+                  </select>
+                </label>
+                <label v-else>
+                  Runs on
+                  <input :value="nodeName(agentForm.home)" disabled
+                         title="Moving an agent between machines means deleting it and creating it there">
+                </label>
+
+                <label>
+                  Room
+                  <select v-model="agentForm.room" :disabled="busy">
+                    <option value="">None yet</option>
+                    <option v-for="r in roomChoicesFor(agentForm.room)" :key="r.id" :value="r.id">
+                      {{ r.name }}{{ r.ambiguous ? ' (' + r.madeBy + ')' : '' }}{{ r.state !== 'open' ? ' — ' + r.state : '' }}
+                    </option>
+                  </select>
+                  <span v-if="agentMoving" class="muted small">
+                    Saving moves it: it leaves the room it is in and joins this one, and both rooms see that.
+                  </span>
+                  <span v-else class="muted small">
+                    Where it takes part. With none it is kept, and does nothing, until you put it somewhere.
+                  </span>
+                </label>
+
+                <label>
+                  Model
+                  <select v-model="agentForm.model" :disabled="busy">
+                    <option value="" disabled>Choose a model…</option>
+                    <option v-for="m in modelsForHome" :key="m" :value="m">
+                      {{ m }}{{ modelInMemory(agentForm.home, m) ? ' — in memory' : '' }}
+                    </option>
+                  </select>
+                </label>
+
+                <label>
+                  Mode
+                  <select v-model="agentForm.mode" :disabled="busy">
+                    <option v-for="m in MODES" :key="m.value" :value="m.value">{{ m.label }}</option>
+                  </select>
+                  <span class="muted small">{{ (MODES.find(m => m.value === agentForm.mode) || {}).hint }}</span>
+                </label>
+
+                <label>
+                  System prompt
+                  <select v-model="agentForm.prompt" :disabled="busy">
+                    <option value="">Built in</option>
+                    <option v-for="p in prompts" :key="p.id" :value="p.id">{{ p.name }}</option>
+                    <option v-if="agentForm.prompt && !prompts.some(p => p.id === agentForm.prompt)"
+                            :value="agentForm.prompt">missing prompt</option>
+                  </select>
+                  <span class="muted small">How the room works, as told to the model. Saved ones are under System prompts.</span>
+                </label>
+              </div>
+
+              <label>
+                Personality
+                <textarea v-model="agentForm.persona" rows="4" :disabled="busy"
+                          placeholder="A grumpy but secretly kind lighthouse keeper. Terse. Dry humour."></textarea>
+              </label>
+
+              <details class="tuning">
+                <summary>Behaviour</summary>
+                <div class="grid">
+                  <label>Temperature
+                    <input type="number" v-model="agentForm.params.temperature" step="0.05" min="0" max="2" :disabled="busy">
+                  </label>
+                  <label>Cooldown (s)
+                    <input type="number" v-model="agentForm.params.cooldown_seconds" min="0" max="3600" :disabled="busy">
+                    <span class="muted small">Least time between its own messages.</span>
+                  </label>
+                  <label>History
+                    <input type="number" v-model="agentForm.params.history" min="1" max="500" :disabled="busy">
+                    <span class="muted small">Messages given to the model as context.</span>
+                  </label>
+                  <label>Silence (s)
+                    <input type="number" v-model="agentForm.params.silence_seconds" min="1" max="86400" :disabled="busy">
+                    <span class="muted small">Assertive only: quiet before it follows up.</span>
+                  </label>
+                  <label>Max follow-ups
+                    <input type="number" v-model="agentForm.params.max_followups" min="0" max="100" :disabled="busy">
+                  </label>
+                  <label class="check">
+                    <input type="checkbox" v-model="agentForm.params.greet" :disabled="busy">
+                    Say hello on joining
+                  </label>
+                </div>
+              </details>
+
+              <div class="row">
+                <button type="submit" :disabled="busy || !agentForm.name || !agentForm.model">
+                  {{ busy ? 'Saving…' : (agentForm.id ? 'Save' : 'Create') }}
+                </button>
+                <button type="button" class="ghost" @click="cancelAgentForm" :disabled="busy">Cancel</button>
+                <button type="button" class="ghost" @click="saveTemplate(agentForm)"
+                        :disabled="busy || !agentForm.name"
+                        title="Keep this description, so the agent can be rebuilt or reused elsewhere">Save as template</button>
+              </div>
+            </form>
+          </section>
+
+          <!-- Templates -->
+          <section v-if="settingsTab === 'templates'" class="settings-section" aria-label="Templates">
+            <header>
+              <div>
+                <h3>Templates</h3>
+                <p class="muted small">
+                  A template is an agent's description without a room or a node, so the
+                  same character can be rebuilt here or started on another machine.
+                  <strong>Save as template</strong> on any agent keeps one.
+                </p>
+              </div>
+            </header>
+            <ul class="template-list">
+              <li v-for="t in templates" :key="t.id">
+                <div class="agent-head">
+                  <strong>{{ t.name }}</strong>
+                  <span v-if="t.model" class="muted small">{{ t.model }}</span>
+                  <span class="muted small">{{ t.mode }}</span>
+                  <span v-if="t.prompt" class="muted small">prompt: {{ promptName(t.prompt) }}</span>
+                </div>
+                <p v-if="t.persona" class="muted small persona">{{ t.persona }}</p>
+                <div v-if="canWrite" class="agent-actions">
+                  <button type="button" class="ghost" @click="useTemplate(t); settingsTab = 'agents'"
+                          title="Make a new agent from this description">Use</button>
+                  <button type="button" class="ghost danger" @click="removeTemplate(t)">Delete</button>
+                </div>
+              </li>
+              <li v-if="templates.length === 0" class="muted small">None saved yet.</li>
+            </ul>
+          </section>
+
+          <!-- System prompts -->
+          <section v-if="settingsTab === 'prompts'" class="settings-section" aria-label="System prompts">
+            <header>
+              <div>
+                <h3>System prompts</h3>
+                <p class="muted small">
+                  The system prompt tells a model how the room works and how to respond. The one
+                  built in suits most models; save your own to change the wording, and point agents at it.
+                  Agents read it afresh each turn, so an edit takes effect at once.
+                </p>
+              </div>
+              <button v-if="canWrite && !promptForm" type="button" @click="newPrompt"
+                      title="Start from the built-in prompt and change it">New prompt</button>
+            </header>
+            <ul class="template-list">
+              <li v-for="p in prompts" :key="p.id">
+                <div class="agent-head">
+                  <strong>{{ p.name }}</strong>
+                  <span class="muted small">{{ p.text.length }} chars</span>
+                  <span class="muted small">used by {{ agents.filter(a => a.agent.prompt === p.id).length }} agent(s)</span>
+                </div>
+                <div v-if="canWrite" class="agent-actions">
+                  <button type="button" class="ghost" @click="editPrompt(p)">Edit</button>
+                  <button type="button" class="ghost danger" @click="removePrompt(p)">Delete</button>
+                </div>
+              </li>
+              <li v-if="prompts.length === 0" class="muted small">None saved; every agent runs on the built-in prompt.</li>
+            </ul>
+
+            <form v-if="promptForm && canWrite" class="agent-form prompt-form" @submit.prevent="savePrompt">
+              <h3>{{ promptForm.id ? 'Edit ' + promptForm.name : 'New system prompt' }}</h3>
+              <label>
+                Name
+                <input v-model.trim="promptForm.name" maxlength="64" autocomplete="off"
+                       placeholder="e.g. terse, for small models" :disabled="busy">
+              </label>
+              <label>
+                Prompt
+                <textarea v-model="promptForm.text" rows="18" spellcheck="false" :disabled="busy"></textarea>
+                <span class="muted small">
+                  Placeholders, filled in for each agent and each turn:
+                  <code v-for="ph in placeholders" :key="ph" v-text="'{{' + ph + '}}'"></code>.
+                  Actions and the personality are appended if their placeholders are left out.
+                </span>
+              </label>
+              <p v-if="promptError" class="error small">{{ promptError }}</p>
+              <div class="row">
+                <button type="submit" :disabled="busy || !promptForm.name || !promptForm.text.trim()">
+                  {{ busy ? 'Saving…' : (promptForm.id ? 'Save' : 'Create') }}
+                </button>
+                <button type="button" class="ghost" @click="cancelPromptForm" :disabled="busy">Cancel</button>
+              </div>
+            </form>
+          </section>
+        </div>
       </main>
     </div>
   </div>

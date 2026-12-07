@@ -53,7 +53,7 @@ func TestClockRecoversAcrossDatabaseReopen(t *testing.T) {
 				}
 				last = r.Updated
 			case "agent":
-				a, err := s.CreateAgent(ctx, AgentSpec{Room: rm.ID, Name: "bot", Model: "test"})
+				a, err := s.CreateAgent(ctx, AgentSpec{Room: &rm.ID, Name: "bot", Model: "test"})
 				if err != nil {
 					t.Fatal(err)
 				}

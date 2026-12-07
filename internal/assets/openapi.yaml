@@ -743,6 +743,11 @@ paths:
 
         The model must be one that node actually has; see `models` on each
         entry in `GET /api/cluster`.
+
+        `room` is optional. An agent created without one is kept, with
+        everything about it but where it sits, and is put in a room by a
+        later update. A home node running a build from before that was
+        allowed refuses with a `409` that says so.
       requestBody:
         required: true
         content:
@@ -800,7 +805,11 @@ paths:
         the restart does the rest: the agent leaves the room it was in and
         joins the new one, so each room sees it go or arrive. The room record
         travels with a forwarded write, as on a create, so a room made moments
-        ago on this node can be moved into before it has replicated.
+        ago on this node can be moved into before it has replicated. A `room`
+        of `""` takes the agent out of its room: it leaves, stops, and keeps
+        its configuration for the next room. A home node running a build
+        from before that was allowed answers with the agent still seated,
+        which is reported as a `409` rather than returned as a success.
 
         `home` cannot be changed — moving an agent to another machine means
         deleting it and creating it there, since the new record could only be
@@ -829,7 +838,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: The new name is taken.
+          description: The new name is taken, or the home node runs a build that cannot take an agent out of its room.
           content:
             application/json:
               schema:
@@ -1558,10 +1567,14 @@ components:
         room:
           type: string
           description: |
-            The room the agent takes part in. On an update, a different room
-            moves the agent: it leaves the room it was in and joins this one,
-            and both rooms see it go and arrive. Must exist on the node
-            serving the request.
+            The room the agent takes part in, or the empty string for none.
+            An agent is configured apart from any room: created with none, it
+            is kept but not run until an update seats it. On an update, a
+            different room moves the agent: it leaves the room it was in and
+            joins this one, and both rooms see it go and arrive. The empty
+            string takes it out of its room and stops it; omitted, the room
+            is left alone. A room named must exist on the node serving the
+            request.
         name:
           $ref: '#/components/schemas/Name'
         model:
@@ -1697,6 +1710,10 @@ components:
           description: The node that runs this agent, and the only node that writes this record.
         room:
           type: string
+          description: |
+            The room the agent is in, or the empty string for none. An agent
+            in no room is configuration waiting for a room: its home node
+            reports it `stopped` and runs nothing for it.
         name:
           $ref: '#/components/schemas/Name'
         model:
@@ -1732,9 +1749,10 @@ components:
           enum: [stopped, idle, thinking, error, remote]
           description: |
             `idle` is listening with nothing to say, `thinking` is generating,
-            `stopped` is configured but not running, `error` means the last
-            attempt failed and it keeps trying, and `remote` means the agent
-            runs on another node which does not publish its live state.
+            `stopped` is configured but not running — disabled, or in no
+            room — `error` means the last attempt failed and it keeps trying,
+            and `remote` means the agent runs on another node which does not
+            publish its live state.
         last_error:
           type: string
           description: The most recent failure, kept so a bad model or an unreachable Ollama is visible rather than silent.

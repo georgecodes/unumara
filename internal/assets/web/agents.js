@@ -20,7 +20,9 @@ export function defaultParams() {
 }
 
 // blankAgent is the form's starting state. home is the node that will run it,
-// which is also the node whose models you may choose from.
+// which is also the node whose models you may choose from. roomID is where it
+// starts, and is usually empty: an agent is configured apart from any room and
+// seated in one when wanted there.
 export function blankAgent(roomID, homeNode) {
   return {
     id: '',
@@ -149,6 +151,10 @@ export function specFrom(form, { creating }) {
 // failure: it means the agent runs on another node, which does not publish its
 // live state, so this node genuinely cannot say what it is doing.
 export function stateLabel(status) {
+  // An agent in no room is not running, and the reason is that it has nowhere
+  // to run rather than that it is off or starting: say which. The record is
+  // replicated, so this is known for an agent on another node too.
+  if (!status.agent.room) return status.agent.enabled ? 'no room' : 'off';
   switch (status.state) {
     case 'thinking': return 'thinking';
     // An agent waiting its turn, or waiting for a person to break up an
