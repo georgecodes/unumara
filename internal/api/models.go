@@ -163,12 +163,12 @@ func (s *Server) handlePatchNode(w http.ResponseWriter, r *http.Request) {
 	}
 	s.log.Info("forwarding a node settings write to its node", "node", nodeID, "context_size", *req.ContextSize)
 	if s.links == nil {
-		s.failProxy(w, node.Name, peer.ErrNoRoute)
+		s.failWith(w, s.proxyError(node.Name, peer.ErrNoRoute))
 		return
 	}
 	got, err := s.links.WriteNodeAt(r.Context(), nodeID, peer.NodeWrite{ContextSize: req.ContextSize})
 	if err != nil {
-		s.failProxy(w, node.Name, err)
+		s.failWith(w, s.proxyError(node.Name, err))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"node": got})
