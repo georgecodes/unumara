@@ -584,20 +584,30 @@ func (s *Service) LocalPresence(ctx context.Context, roomID string) ([]chat.Part
 }
 
 // SelfNode returns this node's own record, for announcing to peers. models is
-// the local inventory, which the agent layer supplies.
+// the local inventory, which the agent layer supplies. Whatever the record
+// already holds that no caller supplies — the context size — is carried
+// forward from the stored row, so that republishing the inventory does not
+// quietly reset a setting the operator chose.
 func (s *Service) SelfNode(ctx context.Context, addr string, models, loaded []string) chat.Node {
-	return chat.Node{
+	n := chat.Node{
 		ID: s.id.NodeID, Name: s.id.Name, Addr: addr, Models: models, Loaded: loaded,
 		Schema: store.SchemaVersion(), Version: chat.Version(),
 		LastSeen: time.Now(), Updated: s.clock.Now(), Self: true,
 	}
+	if stored, err := s.store.Node(ctx, s.id.NodeID); err == nil {
+		n.ContextSize = stored.ContextSize
+	}
+	return n
 }
 
 // PublishSelf records this node's own details and announces them, so a change
 // — most usefully a new model having been pulled or loaded — reaches the
 // cluster at once rather than at whatever point a peer next greets us.
 func (s *Service) PublishSelf(ctx context.Context, addr string, models, loaded []string) error {
-	n := s.SelfNode(ctx, addr, models, loaded)
+	return s.publishSelf(ctx, s.SelfNode(ctx, addr, models, loaded))
+}
+
+func (s *Service) publishSelf(ctx context.Context, n chat.Node) error {
 	if _, err := s.store.UpsertNode(ctx, n); err != nil {
 		return err
 	}
@@ -607,6 +617,49 @@ func (s *Service) PublishSelf(ctx context.Context, addr string, models, loaded [
 	out.Self = false
 	s.publish(Event{Kind: EventNode, NodeInfo: &out})
 	return nil
+}
+
+// SetContextSize changes the context window every agent on this node asks
+// for, and announces the record so the setting is visible from any node. The
+// rest of the record — address, inventory — is kept as it stands.
+//
+// Only this node calls it for itself: a change wanted from elsewhere is
+// carried here by the peer layer, as a model load is, because the memory a
+// window costs is this machine's and only this machine knows what it holds.
+// Runners read the value at each turn, so nothing is restarted.
+func (s *Service) SetContextSize(ctx context.Context, size int) (chat.Node, error) {
+	if !chat.ValidContextSize(size) {
+		return chat.Node{}, fmt.Errorf("%w: context size must be 0, for Ollama's default, or at least %d tokens",
+			ErrInvalid, chat.MinContextSize)
+	}
+	// A node that has not published itself yet — before the first inventory
+	// has been read, say — has a record with nothing else in it; this node is
+	// the only writer of its own record, so there is nothing to wait for.
+	stored, err := s.store.Node(ctx, s.id.NodeID)
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return chat.Node{}, err
+	}
+	n := s.SelfNode(ctx, stored.Addr, stored.Models, stored.Loaded)
+	n.ContextSize = size
+	if err := s.publishSelf(ctx, n); err != nil {
+		return chat.Node{}, err
+	}
+	return n, nil
+}
+
+// ContextSize is the window this node's agents ask Ollama for, or zero to
+// leave it to Ollama. Read from the record rather than cached so an edit is
+// seen by the next turn; a node that has not published itself yet has no
+// setting, which is zero, not an error.
+func (s *Service) ContextSize(ctx context.Context) (int, error) {
+	n, err := s.store.Node(ctx, s.id.NodeID)
+	if errors.Is(err, store.ErrNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return n.ContextSize, nil
 }
 
 func (s *Service) requireOpen(ctx context.Context, roomID string) error {

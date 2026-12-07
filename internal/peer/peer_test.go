@@ -629,6 +629,54 @@ func TestModelInventoryReachesOtherNodes(t *testing.T) {
 // Pulling a model on one machine must show up in the other's picker without
 // waiting for a reconnect, or an operator would configure an agent against a
 // stale list.
+// A node's context size is written by the node itself, at another node's
+// request, and the new record comes back along the link like any other.
+func TestContextSizeIsWrittenAtItsNodeAndReplicates(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	studio, barn := newNode(t, "studio"), newNode(t, "barn")
+	hostModels(barn, "qwen3.5:4b")
+	if err := barn.svc.PublishSelf(ctx, barn.server.URL, []string{"qwen3.5:4b"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	studio.start(ctx, barn)
+	barn.start(ctx, studio)
+	eventually(t, "studio to learn barn's models", func() bool {
+		return len(studio.modelsFor(barn.nodeID())) == 1
+	})
+
+	size := 16384
+	got, err := studio.mgr.WriteNodeAt(ctx, barn.nodeID(), NodeWrite{ContextSize: &size})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ID != barn.nodeID() || got.ContextSize != 16384 || got.Self {
+		t.Errorf("barn answered %+v, want its own record with the window set and not flagged as ours", got)
+	}
+	if n, _ := barn.svc.ContextSize(ctx); n != 16384 {
+		t.Errorf("barn's agents would read %d", n)
+	}
+	eventually(t, "studio's copy of barn's record to carry the window", func() bool {
+		return studio.nodeFor(barn.nodeID()).ContextSize == 16384
+	})
+
+	// A node that hosts no models has no use for the setting and refuses it,
+	// and a nonsense size is refused where it was meant to apply, each with
+	// the status the operator's node should mirror.
+	var remote *RemoteError
+	if _, err := barn.mgr.WriteNodeAt(ctx, studio.nodeID(), NodeWrite{ContextSize: &size}); !errors.As(err, &remote) || remote.Status != http.StatusConflict {
+		t.Errorf("writing to a node without models: err = %v, want a 409", err)
+	}
+	tiny := 10
+	if _, err := studio.mgr.WriteNodeAt(ctx, barn.nodeID(), NodeWrite{ContextSize: &tiny}); !errors.As(err, &remote) || remote.Status != http.StatusBadRequest {
+		t.Errorf("writing a 10-token window: err = %v, want a 400", err)
+	}
+	if n, _ := barn.svc.ContextSize(ctx); n != 16384 {
+		t.Errorf("the refused write changed the setting to %d", n)
+	}
+}
+
 func TestNewModelsReachOtherNodesWhileLinked(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

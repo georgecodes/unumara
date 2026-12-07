@@ -11,6 +11,12 @@ func SchemaVersion() int { return len(migrations) }
 // refused for such a node rather than quietly honoured without it.
 const PromptsSchema = 8
 
+// ContextSizeSchema is the first schema version whose node record carries a
+// context size. A node publishing an older one has no column for it and no
+// peer endpoint to set it through, so a request to tune that node is refused
+// with a reason rather than answered by a 404 from the far end.
+const ContextSizeSchema = 10
+
 // migrations are applied in order, once each, tracked by user_version. Append
 // to this list; never edit or reorder an entry that has shipped.
 //
@@ -247,5 +253,19 @@ ALTER TABLE agent_templates ADD COLUMN prompt TEXT NOT NULL DEFAULT '';
 	// sees the recreated room. See store.DeleteRoom.
 	`
 ALTER TABLE rooms ADD COLUMN purged TEXT NOT NULL DEFAULT '';
+`,
+	// 10 — how much context a node's agents ask for
+	//
+	// The Ollama request never named a context size, so every agent ran on
+	// whatever Ollama's default happened to be on that machine: the model's
+	// whole window on a recent build, a fixed 4,096 tokens on older ones,
+	// which the system prompt and forty messages overflow without a word.
+	// The size is a property of the machine, since the memory it costs is
+	// that machine's, so it lives on the node record: written only by the
+	// node itself, like the rest of the record, and tuned from any node by a
+	// write carried there as a model load is. Zero means "not set", which
+	// keeps the old behaviour and is what every existing row reads as.
+	`
+ALTER TABLE nodes ADD COLUMN context_size INTEGER NOT NULL DEFAULT 0;
 `,
 }

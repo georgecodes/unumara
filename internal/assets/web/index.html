@@ -362,7 +362,7 @@
         <header class="main-head">
           <div class="titles">
             <h2>Settings</h2>
-            <p class="muted small">Agents, templates and system prompts, for every node in the cluster.</p>
+            <p class="muted small">Agents, templates, system prompts and node settings, for every node in the cluster.</p>
           </div>
           <div class="head-actions">
             <span v-if="!canWrite" class="muted small">Read-only while observing.</span>
@@ -384,6 +384,10 @@
           <button type="button" role="tab" :class="{ active: settingsTab === 'prompts' }"
                   :aria-selected="settingsTab === 'prompts' ? 'true' : 'false'" @click="settingsTab = 'prompts'">
             System prompts<span v-if="prompts.length" class="count-chip">{{ prompts.length }}</span>
+          </button>
+          <button type="button" role="tab" :class="{ active: settingsTab === 'nodes' }"
+                  :aria-selected="settingsTab === 'nodes' ? 'true' : 'false'" @click="settingsTab = 'nodes'">
+            Nodes<span v-if="nodes.length" class="count-chip">{{ nodes.length }}</span>
           </button>
         </nav>
 
@@ -593,6 +597,59 @@
                         title="Keep this description, so the agent can be rebuilt or reused elsewhere">Save as template</button>
               </div>
             </form>
+          </section>
+
+          <!-- Nodes -->
+          <section v-if="settingsTab === 'nodes'" class="settings-section" aria-label="Nodes">
+            <header>
+              <div>
+                <h3>Nodes</h3>
+                <p class="muted small">
+                  Each machine in the cluster and how its agents talk to Ollama. A setting
+                  here is the machine's, not any one agent's: it applies to every agent that
+                  node runs, from their next turn, and is saved on that node.
+                </p>
+              </div>
+            </header>
+
+            <p v-if="nodeError" class="error small" role="alert">{{ nodeError }}</p>
+
+            <ul class="agent-list node-list">
+              <li v-for="n in nodes" :key="n.id" :class="['node-' + nodeState(n), { self: n.self }]">
+                <div class="agent-head">
+                  <span class="dot" aria-hidden="true"></span>
+                  <strong>{{ n.name }}</strong>
+                  <span class="muted small">{{ n.self ? 'this node' : nodeState(n) }}</span>
+                  <span v-if="nodeSkewed(n)" class="badge skew"
+                        :title="'This node is running schema ' + n.schema + ' (' + (n.version || 'unknown') + '); we are on ' + ourSchema + '. Update both machines.'">old build</span>
+                  <span class="muted small">{{ n.models && n.models.length ? modelSummary(n) : 'no models' }}</span>
+                  <span v-if="n.version" class="muted small" :title="'Build ' + n.version + ', schema ' + (n.schema || 'not reported')">{{ n.version }}</span>
+                </div>
+                <form class="agent-actions" @submit.prevent="saveContextSize(n)">
+                  <label class="inline-pick muted small">
+                    Context size
+                    <input type="number" inputmode="numeric" min="0" step="1024" size="9"
+                           placeholder="Ollama's default"
+                           :value="contextValue(n)"
+                           :disabled="!canWrite || nodeBusy === n.id"
+                           @input="setContextDraft(n, $event.target.value)">
+                  </label>
+                  <button v-if="canWrite" type="submit" :disabled="nodeBusy === n.id || !contextChanged(n)">
+                    {{ nodeBusy === n.id ? 'Saving…' : 'Save' }}
+                  </button>
+                  <button v-if="canWrite && contextChanged(n)" type="button" class="ghost"
+                          :disabled="nodeBusy === n.id" @click="resetContextDraft(n)">Cancel</button>
+                  <span class="muted small">
+                    Tokens of context each agent on this machine asks Ollama for
+                    (<code>num_ctx</code>). Empty leaves it to Ollama, whose default is the model's
+                    whole window on recent builds but a fixed 4,096 on older ones — less than the
+                    built-in prompt and forty messages need, and what overflows is cut from the
+                    front, which is the instructions. Memory for the window is this machine's.
+                  </span>
+                </form>
+              </li>
+              <li v-if="nodes.length === 0" class="muted small">No nodes yet.</li>
+            </ul>
           </section>
 
           <!-- Templates -->

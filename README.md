@@ -230,6 +230,21 @@ persona, not to have it gone again in five minutes — and from then on Ollama's
 own idle timeout applies as it always has. Every node publishes what it holds in
 memory alongside what it has installed, so the panel shows the whole cluster.
 
+How much of a conversation a model sees is also the machine's business, not the
+agent's. Ollama is asked for a context window of `num_ctx` tokens on every
+request, and if nothing names one it uses its own default, which varies by
+version: the model's whole window on recent builds, a fixed 4,096 tokens on
+older ones. The built-in prompt is some 2,500 tokens on its own and an agent
+reads forty messages by default, so on an older Ollama the prompt overflowed
+without a word and what was cut came from the front, which is the instructions.
+The **Nodes** tab in Settings has a **Context size** for each machine, saved on
+that machine and applied to every agent it runs from their next turn; the
+memory the window costs is that machine's, which is why it is set per node and
+not per agent. Empty leaves it to Ollama, as before. The field works from any
+node and is carried to the one it is for, like a model load, and a node running
+a build from before the setting existed is refused with a reason rather than
+asked.
+
 Seating an agent, moving it and taking it out of a room are all the same
 thing: an edit of its record naming a room, or none. It leaves the room it was
 in and joins the new one, and both rooms see it go and arrive, as they would
@@ -631,6 +646,8 @@ In short — all JSON, errors are `{"error": "..."}`:
 | `POST /api/session` | Claim a name on this node, get a bearer token; with that token, resume the same session |
 | `DELETE /api/session` | Release it immediately |
 | `GET /api/cluster` | This node, and the nodes and models it knows of |
+| `PATCH /api/nodes/{id}` | A node's own settings: the context window its agents ask for |
+| `POST /api/nodes/{id}/models/load` `…/unload` | Read a model into memory on that machine, or drop it |
 | `GET`/`POST /api/rooms` | List and create rooms |
 | `GET`/`PATCH`/`DELETE /api/rooms/{id}` | Read a room from cold; rename, re-topic, close, reopen, archive; delete it everywhere |
 | `GET`/`POST /api/rooms/{id}/messages` | Read a page of the log; post |
@@ -715,15 +732,16 @@ what the model was given rather than what you meant to give it. `-debug-prompts`
 logs the whole conversation, turn by turn, and the raw reply before any tidying:
 
 ```
-msg=prompt       agent=351a6f12 name=marina phase=turn turns=2 model=nous-hermes2:10.7b
+msg=prompt       agent=351a6f12 name=marina phase=turn turns=2 model=nous-hermes2:10.7b context_size=32768
 msg="prompt turn" agent=351a6f12 name=marina phase=turn n=0 role=system content="You are marina, …"
 msg="prompt turn" agent=351a6f12 name=marina phase=turn n=1 role=user   content="* george joined\ngeorge: @marina who is here with us?"
 msg="model reply" agent=351a6f12 name=marina phase=turn raw="/wave george\nI'm here." tool_calls=0
 ```
 
-Each line names the agent, so output from several at once can be told apart,
-and `phase` distinguishes a first attempt from the follow-up round an action
-triggers — which is where a reply can get replaced rather than refused. Seeing
+Each line names the agent, so output from several at once can be told apart;
+`context_size` is the window the node asked Ollama for, `0` when it left the
+choice to Ollama; and `phase` distinguishes a first attempt from the follow-up
+round an action triggers — which is where a reply can get replaced rather than refused. Seeing
 the raw reply matters: a reply that was stripped by the tidying rules looks
 identical to one never made, from the room's point of view.
 

@@ -59,6 +59,31 @@ func TestChatStreamsWhenAskedToReportProgress(t *testing.T) {
 	}
 }
 
+// The context window is Ollama's to choose unless the node has chosen one:
+// a request that names none must not carry num_ctx at all, since zero would
+// be a request for no context, not for the default.
+func TestChatAsksForAContextWindowOnlyWhenSet(t *testing.T) {
+	c, got := chatServer(t, `{"message":{"role":"assistant","content":"ok"},"done":true}`)
+	if _, err := c.Chat(context.Background(), Request{Model: "m", Temperature: 0.5}); err != nil {
+		t.Fatal(err)
+	}
+	options, _ := (*got)["options"].(map[string]any)
+	if _, named := options["num_ctx"]; named {
+		t.Errorf("options = %v; a request with no context size must leave num_ctx out", options)
+	}
+	if options["temperature"] != 0.5 {
+		t.Errorf("temperature = %v, want 0.5 alongside", options["temperature"])
+	}
+
+	if _, err := c.Chat(context.Background(), Request{Model: "m", ContextSize: 32768}); err != nil {
+		t.Fatal(err)
+	}
+	options, _ = (*got)["options"].(map[string]any)
+	if options["num_ctx"] != float64(32768) {
+		t.Errorf("options = %v, want num_ctx 32768", options)
+	}
+}
+
 func TestChatDoesNotStreamWithoutAListener(t *testing.T) {
 	c, got := chatServer(t, `{"message":{"role":"assistant","content":"hi"},"done":true}`)
 	res, err := c.Chat(context.Background(), Request{Model: "m"})

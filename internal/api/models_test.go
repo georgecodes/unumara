@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"unumara/internal/chat"
 	"unumara/internal/ollama"
 	"unumara/internal/room"
+	"unumara/internal/store"
 )
 
 // fakeOllama serves the three endpoints that managing memory needs. Models are
@@ -119,6 +121,90 @@ func TestLoadAndUnloadAModelHere(t *testing.T) {
 	// Validation: the model must be named, and must be one this node has.
 	h.expect(http.MethodPost, "/api/nodes/node1/models/load", map[string]string{}, http.StatusBadRequest, nil)
 	h.expect(http.MethodPost, "/api/nodes/node1/models/load", map[string]string{"model": "nope"}, http.StatusNotFound, nil)
+}
+
+func TestTuneTheContextSizeHere(t *testing.T) {
+	h := newHarnessWith(t, withSupervisor(t, "qwen3.5:4b"))
+	h.join("george")
+	ctx := context.Background()
+
+	var res struct {
+		Node chat.Node `json:"node"`
+	}
+	h.expect(http.MethodPatch, "/api/nodes/node1", map[string]int{"context_size": 32768}, http.StatusOK, &res)
+	if res.Node.ID != "node1" || res.Node.ContextSize != 32768 || !res.Node.Self {
+		t.Errorf("after the write: node = %+v, want our own record with a 32768-token window", res.Node)
+	}
+	// The cluster view agrees at once, and so does what the agents read.
+	var cluster clusterResponse
+	h.expect(http.MethodGet, "/api/cluster", nil, http.StatusOK, &cluster)
+	for _, n := range cluster.Nodes {
+		if n.Self && n.ContextSize != 32768 {
+			t.Errorf("cluster view shows a %d-token window", n.ContextSize)
+		}
+	}
+	if got, _ := h.svc.ContextSize(ctx); got != 32768 {
+		t.Errorf("the runners would read %d, want 32768", got)
+	}
+
+	// Republishing the inventory — which a model load does — must not reset
+	// the setting: the record carries what it already held.
+	h.expect(http.MethodPost, "/api/nodes/node1/models/load", map[string]string{"model": "qwen3.5:4b"}, http.StatusOK, &res)
+	if res.Node.ContextSize != 32768 || !slices.Equal(res.Node.Loaded, []string{"qwen3.5:4b"}) {
+		t.Errorf("after a model load: node = %+v, want the window kept alongside the loaded model", res.Node)
+	}
+
+	// Zero hands the choice back to Ollama, and is absent from the record.
+	// Decoded afresh: an omitted field leaves whatever a reused struct held.
+	var cleared struct {
+		Node chat.Node `json:"node"`
+	}
+	raw := h.expect(http.MethodPatch, "/api/nodes/node1", map[string]int{"context_size": 0}, http.StatusOK, &cleared)
+	if cleared.Node.ContextSize != 0 || strings.Contains(string(raw), "context_size") {
+		t.Errorf("after clearing: %s", raw)
+	}
+	if got, _ := h.svc.ContextSize(ctx); got != 0 {
+		t.Errorf("the runners would still read %d", got)
+	}
+
+	// Validation: the field is required, and a window too small to hold the
+	// prompt is a slip, not a choice.
+	h.expect(http.MethodPatch, "/api/nodes/node1", map[string]int{}, http.StatusBadRequest, nil)
+	h.expect(http.MethodPatch, "/api/nodes/node1", map[string]int{"context_size": 512}, http.StatusBadRequest, nil)
+	h.expect(http.MethodPatch, "/api/nodes/node1", map[string]int{"context_size": -1}, http.StatusBadRequest, nil)
+	h.expect(http.MethodPatch, "/api/nodes/node1", map[string]int{"context_size": chat.MinContextSize}, http.StatusOK, nil)
+}
+
+func TestContextSizeNeedsANodeThatHostsModelsAndCanTakeIt(t *testing.T) {
+	h := newHarness(t) // no supervisor: this node was started without Ollama
+	h.join("george")
+	ctx := context.Background()
+	body := map[string]int{"context_size": 8192}
+
+	h.expect(http.MethodPatch, "/api/nodes/nobody", body, http.StatusNotFound, nil)
+	h.expect(http.MethodPatch, "/api/nodes/node1", body, http.StatusConflict, nil)
+
+	// Another node, with no links to carry the request there.
+	if _, err := h.svc.Store().UpsertNode(ctx, chat.Node{
+		ID: "node2", Name: "barn", Models: []string{"qwen3.5:4b"}, Schema: store.SchemaVersion(),
+		LastSeen: time.Now(), Updated: h.svc.Clock().Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.expect(http.MethodPatch, "/api/nodes/node2", body, http.StatusServiceUnavailable, nil)
+
+	// A node on a build from before the setting existed would answer a bare
+	// 404 from its peer endpoint; it is refused here with the remedy instead.
+	if _, err := h.svc.Store().UpsertNode(ctx, chat.Node{
+		ID: "node3", Name: "attic", Models: []string{"qwen3.5:4b"}, Schema: store.ContextSizeSchema - 1,
+		LastSeen: time.Now(), Updated: h.svc.Clock().Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw := h.expect(http.MethodPatch, "/api/nodes/node3", body, http.StatusConflict, nil)
+	if !strings.Contains(string(raw), "older build") || !strings.Contains(string(raw), "attic") {
+		t.Errorf("refusal does not say which node is out of date or why: %s", raw)
+	}
 }
 
 func TestModelWritesNeedANodeThatHostsModels(t *testing.T) {

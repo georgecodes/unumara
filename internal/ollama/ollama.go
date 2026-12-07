@@ -280,6 +280,11 @@ type Request struct {
 	Messages    []Message
 	Tools       []Tool
 	Temperature float64
+	// ContextSize is the context window to ask for, in tokens (`num_ctx`).
+	// Zero sends nothing, leaving the size to Ollama: its default varies by
+	// version, from a fixed 4,096 to the model's whole window, and a request
+	// that names none gets whichever this server has.
+	ContextSize int
 	// NoThinking switches off a model's reasoning mode when it has one.
 	NoThinking bool
 	// OnProgress, when set, makes the completion stream and is called with
@@ -300,11 +305,15 @@ type Request struct {
 // and a server that ignores the stream flag — older Ollamas do, when tools
 // are supplied — is handled without noticing.
 func (c *Client) Chat(ctx context.Context, req Request) (*Result, error) {
+	options := map[string]any{"temperature": req.Temperature}
+	if req.ContextSize > 0 {
+		options["num_ctx"] = req.ContextSize
+	}
 	body := map[string]any{
 		"model":    req.Model,
 		"messages": req.Messages,
 		"stream":   req.OnProgress != nil,
-		"options":  map[string]any{"temperature": req.Temperature},
+		"options":  options,
 	}
 	if len(req.Tools) > 0 {
 		body["tools"] = req.Tools

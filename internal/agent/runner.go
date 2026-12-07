@@ -121,11 +121,12 @@ func NewRunner(svc *room.Service, llm *ollama.Client, gate chan struct{}, cfg ch
 // and routing it through the debug level would mean also turning on every HTTP
 // request on the node to see it. Each turn is a line of its own so the output
 // can be grepped by agent, by phase or by role.
-func (r *Runner) logPrompt(phase string, msgs []ollama.Message) {
+func (r *Runner) logPrompt(phase string, req ollama.Request) {
 	if !r.debug {
 		return
 	}
-	r.log.Info("prompt", "phase", phase, "turns", len(msgs), "model", r.cfg.Model)
+	msgs := req.Messages
+	r.log.Info("prompt", "phase", phase, "turns", len(msgs), "model", req.Model, "context_size", req.ContextSize)
 	for i, m := range msgs {
 		r.log.Info("prompt turn", "phase", phase, "n", i, "role", m.Role, "content", m.Content)
 	}
@@ -582,21 +583,37 @@ func (r *Runner) promptText(ctx context.Context) string {
 	return text
 }
 
+// request is the completion every round of a turn starts from: the agent's
+// own settings, and the node's. The context size is read from the node's
+// record here, at each round, for the same reason the saved prompt is: an
+// operator tuning the machine should see the effect at the next turn, and
+// nothing about an agent needs restarting for a change that is the node's.
+func (r *Runner) request(ctx context.Context, msgs []ollama.Message) ollama.Request {
+	size, err := r.svc.ContextSize(ctx)
+	if err != nil {
+		// Leave the size to Ollama rather than skip the turn: the record is
+		// the one thing that can be read again next time.
+		r.log.Warn("reading the node's context size", "err", err)
+	}
+	return ollama.Request{
+		Model:       r.cfg.Model,
+		Messages:    msgs,
+		Temperature: r.cfg.Params.Temperature,
+		ContextSize: size,
+		NoThinking:  r.caps.Thinking,
+		OnProgress:  r.showDraft,
+	}
+}
+
 // think asks the model for a turn and interprets it as an optional action plus
 // optional text. A tool call with no words gets one follow-up round so the
 // model can add something to the gesture, or decline.
 func (r *Runner) think(ctx context.Context, msgs []ollama.Message) (*Call, string, error) {
-	req := ollama.Request{
-		Model:       r.cfg.Model,
-		Messages:    msgs,
-		Temperature: r.cfg.Params.Temperature,
-		NoThinking:  r.caps.Thinking,
-	}
+	req := r.request(ctx, msgs)
 	if r.caps.Tools {
 		req.Tools = Tools()
 	}
-	req.OnProgress = r.showDraft
-	r.logPrompt("turn", msgs)
+	r.logPrompt("turn", req)
 	res, err := r.llm.Chat(ctx, req)
 	if err != nil {
 		return nil, "", err
@@ -675,12 +692,9 @@ func (r *Runner) followUp(ctx context.Context, msgs []ollama.Message, res *ollam
 			ollama.Message{Role: "user", Content: "[" + note + "]"},
 		)
 	}
-	r.logPrompt("follow-up", msgs)
-	again, err := r.llm.Chat(ctx, ollama.Request{
-		Model: r.cfg.Model, Messages: msgs,
-		Temperature: r.cfg.Params.Temperature, NoThinking: r.caps.Thinking,
-		OnProgress: r.showDraft,
-	})
+	req := r.request(ctx, msgs)
+	r.logPrompt("follow-up", req)
+	again, err := r.llm.Chat(ctx, req)
 	if err != nil {
 		r.log.Warn("follow-up after an action", "err", err)
 		return ""

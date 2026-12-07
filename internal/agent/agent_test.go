@@ -123,6 +123,7 @@ func newFakeLLM(t *testing.T, caps []string, replies ...reply) (*fakeLLM, *ollam
 			Stream   bool             `json:"stream"`
 			Options  struct {
 				Temperature float64 `json:"temperature"`
+				NumCtx      int     `json:"num_ctx"`
 			} `json:"options"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -131,8 +132,8 @@ func newFakeLLM(t *testing.T, caps []string, replies ...reply) (*fakeLLM, *ollam
 		}
 		req = ollama.Request{
 			Model: body.Model, Messages: body.Messages, Tools: body.Tools,
-			Temperature: body.Options.Temperature,
-			NoThinking:  body.Think != nil && !*body.Think,
+			Temperature: body.Options.Temperature, ContextSize: body.Options.NumCtx,
+			NoThinking: body.Think != nil && !*body.Think,
 		}
 
 		f.mu.Lock()
@@ -1014,6 +1015,49 @@ func TestRequestCarriesConfiguredSettings(t *testing.T) {
 	// models that have it.
 	if !req.NoThinking {
 		t.Error("thinking was not disabled for a model that advertises it")
+	}
+}
+
+// The context window is the node's setting, not the agent's, and is read at
+// every round of a turn: the first request and the follow-up an action earns
+// both carry it, and a change made while the agent runs reaches its next turn
+// without a restart.
+func TestRequestCarriesTheNodesContextSize(t *testing.T) {
+	svc, rm, ctx := newRoomService(t)
+	f, llm := newFakeLLM(t, []string{"tools"},
+		reply{tool: "wave", param: "recipient", arg: "george"}, // earns a follow-up round
+		reply{text: "hello"},
+		reply{text: "again"})
+	if err := svc.PublishSelf(ctx, "", []string{"test-model"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.SetContextSize(ctx, 8192); err != nil {
+		t.Fatal(err)
+	}
+	startRunner(t, svc, llm, testAgent(rm, nil))
+	waitForAgent(t, svc, rm.ID, "marina")
+
+	if _, err := svc.Post(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}, "hello?"); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "the turn and its follow-up", func() bool { return len(f.requests()) >= 2 })
+	for i, req := range f.requests()[:2] {
+		if req.ContextSize != 8192 {
+			t.Errorf("request %d asked for %d tokens of context, want the node's 8192", i, req.ContextSize)
+		}
+	}
+
+	// Back to Ollama's default, seen at the next turn with nothing restarted.
+	if _, err := svc.SetContextSize(ctx, 0); err != nil {
+		t.Fatal(err)
+	}
+	before := len(f.requests())
+	if _, err := svc.Post(ctx, rm.ID, room.Author{Name: "george", Kind: chat.AuthorHuman}, "still there?"); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "another turn", func() bool { return len(f.requests()) > before })
+	if got := f.requests()[before].ContextSize; got != 0 {
+		t.Errorf("after clearing the setting the request still asked for %d tokens", got)
 	}
 }
 

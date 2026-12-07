@@ -204,9 +204,18 @@ type Node struct {
 	// GPU and see from any node that it took, or drop one to get the memory
 	// back. Only the names travel: how long each has left changes with every
 	// use, and republishing a node record for that would be chatter.
-	Loaded   []string  `json:"loaded"`
-	LastSeen time.Time `json:"last_seen"`
-	Updated  hlc.Stamp `json:"updated"`
+	Loaded []string `json:"loaded"`
+	// ContextSize is the context window, in tokens, that every agent this
+	// node runs asks Ollama for (`num_ctx`). Zero sends nothing and leaves
+	// the size to Ollama, which is what happened before the field existed.
+	//
+	// It is a property of the machine, not of an agent: the memory the window
+	// costs is this node's, and one operator tunes it for the hardware they
+	// have. Only the node itself writes it, like the rest of its record; a
+	// change made elsewhere is carried here, as a model load is.
+	ContextSize int       `json:"context_size,omitempty"`
+	LastSeen    time.Time `json:"last_seen"`
+	Updated     hlc.Stamp `json:"updated"`
 	// Schema is the replica schema version the node is running.
 	//
 	// Nodes are separate machines updated by hand, so they will sometimes run
@@ -225,6 +234,17 @@ type Node struct {
 // here so the agent layer, which detects it, and the peer layer, which maps it
 // to a status, need not import each other.
 var ErrUnknownModel = errors.New("no such model on this node")
+
+// MinContextSize is the smallest context window a node may be set to. The
+// built-in system prompt alone is some 2,500 tokens, so a window below this
+// cannot hold a turn and the number is a slip of the finger, not a choice;
+// Ollama would take it and silently truncate the prompt from the front, which
+// is to say drop the instructions and keep the chatter.
+const MinContextSize = 1024
+
+// ValidContextSize reports whether n is an acceptable ContextSize: zero for
+// Ollama's default, or a window large enough to be meant.
+func ValidContextSize(n int) bool { return n == 0 || n >= MinContextSize }
 
 // Identity is a node's own name and permanent id. The id is minted on first
 // run and never changes; the name is the operator-facing label and may be
