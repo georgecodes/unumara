@@ -361,6 +361,26 @@ func TestCleanReply(t *testing.T) {
 		{name: "single break kept", raw: "first\nsecond", want: "first\nsecond"},
 		{name: "trailing spaces trimmed", raw: "first   \nsecond", want: "first\nsecond"},
 		{name: "pass after unwrapping a fence", raw: "```\nPASS\n```", pass: true},
+		{name: "unclosed thinking cut", raw: "hello<think>and then", want: "hello"},
+		{name: "thinking close with the open in the prompt", raw: "hmm, what to say</think>hello", want: "hello"},
+		{name: "channel stripped", raw: "<|channel>thought\nwhat to say<channel|>hello", want: "hello"},
+		{name: "unclosed channel cut", raw: "hello<|channel>thought\nand then", want: "hello"},
+		// Verbatim from the lounge, 2026-12-07: the tokenizer ate "<|channel".
+		{name: "channel close with the open swallowed", raw: ">thought\n<channel|>Right now we're just seeing how it handles multiple agents talking at once.", want: "Right now we're just seeing how it handles multiple agents talking at once."},
+		// Also verbatim: the model finished its turn and carried on as everyone else.
+		{name: "invented next turn cut", raw: "A house who's going to test this software until it's perfect!\n<|turn>user\nClaude: Haha, that's a good one. I enjoyed that.\nHermes: I liked that too!", want: "A house who's going to test this software until it's perfect!"},
+		{name: "end of turn cut", raw: "hello<turn|>", want: "hello"},
+		{name: "gemma 3 turn cut", raw: "hello<end_of_turn>\n<start_of_turn>user\nbye", want: "hello"},
+		{name: "chatml turn cut", raw: "hello<|im_end|>\n<|im_start|>user\nbye", want: "hello"},
+		{name: "llama turn cut", raw: "hello<|eot_id|><|start_header_id|>user<|end_header_id|>bye", want: "hello"},
+		{name: "end of text cut", raw: "hello<|end_of_text|>", want: "hello"},
+		{name: "strikethrough is not a turn mark", raw: "I <s>hate</s> love this plan", want: "I <s>hate</s> love this plan"},
+		{name: "own turn header dropped", raw: "<|turn>model\nKnock knock.<turn|>", want: "Knock knock."},
+		{name: "gemma 3 turn header dropped", raw: "<start_of_turn>model\nhello<end_of_turn>", want: "hello"},
+		{name: "chatml turn header dropped", raw: "<|im_start|>assistant\nhello<|im_end|>", want: "hello"},
+		{name: "own turn header then invented turn", raw: "<|turn>model\nhello<turn|>\n<|turn>user\nbob: hi", want: "hello"},
+		{name: "only an invented turn is a pass", raw: "<|turn>user\nbob: hi", pass: true},
+		{name: "channel then invented turn", raw: "<|channel>thought\nhmm<channel|>hello<turn|>\n<|turn>user\nbob: hi", want: "hello"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, pass := CleanReply(tc.raw, "marina")
@@ -409,6 +429,10 @@ func TestParseReply(t *testing.T) {
 		{name: "close with reason", raw: "/close we are going in circles", wantCmd: "close", wantArg: "we are going in circles"},
 		{name: "self mention rejected", raw: "/wave @marina", wantCmd: "wave", wantArg: ""},
 		{name: "pass", raw: "PASS", wantPass: true},
+		{name: "invented next turn cut before its command is read", raw: "/wave @bob\nhi<|turn>user\n/wave @ada", wantCmd: "wave", wantArg: "bob", wantText: "hi"},
+		// Cleaned once, like CleanReply: a second pass would drop "b".
+		{name: "stray close consumed once", raw: "hmm</think>b</think>c", wantText: "b</think>c"},
+		{name: "own turn header dropped", raw: "<|turn>model\n/wave @bob\nhi<turn|>", wantCmd: "wave", wantArg: "bob", wantText: "hi"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			act, text, pass := ParseReply(tc.raw, "marina")
@@ -2065,6 +2089,8 @@ func TestDraftText(t *testing.T) {
 		{"marina: Evening", "Evening"},
 		{"<think>should I", ""},
 		{"<think>yes</think>Hello", "Hello"},
+		{"<|channel>thought\nshould I", ""},
+		{"Knock knock.<|turn>user\nbob: who's there", "Knock knock."},
 		{"/wave @bob\nHello", "Hello"},
 	} {
 		if got := draftText(tc.raw, "marina"); got != tc.want {

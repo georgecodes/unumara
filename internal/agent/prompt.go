@@ -174,9 +174,28 @@ func ConversationWith(prompt string, a chat.Agent, history []chat.Message, here 
 }
 
 var (
-	thinkRe = regexp.MustCompile(`(?s)<think>.*?</think>`)
 	fenceRe = regexp.MustCompile("(?s)^```[a-zA-Z]*\n?(.*?)\n?```$")
-	passRe  = regexp.MustCompile(`(?i)^\**\s*` + PassToken + `\s*\**[.!]?$`)
+	// turnMarkRe is the start or end of a turn in the chat templates met so
+	// far: Gemma 4, Gemma 3, ChatML and Llama 3. A model writes one only when
+	// it has finished speaking, so whatever follows is it carrying on as the
+	// next speaker, and is cut off. These reach the reply as text when Ollama
+	// is not applying a template for the model: gemma-4-heretic ships with a
+	// template of bare {{ .Prompt }} and "<turn|>" as its only stop string, so
+	// "<|turn>user" sailed through and Alec answered its own knock-knock joke
+	// in the other three participants' voices.
+	//
+	// Deliberately absent: "</s>", which is also HTML strikethrough, and
+	// "<|end|>", which in gpt-oss's Harmony format closes each channel rather
+	// than the turn, so cutting there would post the reasoning and drop the
+	// answer. Both are sequence ends that Ollama does honour as stops.
+	turnMarkRe = regexp.MustCompile(`(?s)(?:<\|turn>|<turn\|>|<start_of_turn>|<end_of_turn>|<\|im_start\|>|<\|im_end\|>|<\|eot_id\|>|<\|end_of_text\|>|<\|endoftext\|>).*`)
+	// turnHeaderRe is a model opening its own turn, "<|turn>model\n", which
+	// the same bare template obliges it to write before it can speak. It is
+	// removed before turnMarkRe looks, or the whole reply would be cut away
+	// and read as a pass. Only the model's own roles: a reply that opens as
+	// "user" is an invented speaker, and the cut is right.
+	turnHeaderRe = regexp.MustCompile(`^\s*(?:<\|turn>|<start_of_turn>|<\|im_start\|>)\s*(?:model|assistant)[ \t]*\n?`)
+	passRe       = regexp.MustCompile(`(?i)^\**\s*` + PassToken + `\s*\**[.!]?$`)
 	// fumbledPassRe catches a reply that is one word beginning with the pass
 	// token and nothing else — "PASSEn", say. A small model mangles the token
 	// often enough that the alternative is its refusal to speak being posted
@@ -193,18 +212,65 @@ var (
 	trailingSpaceRe = regexp.MustCompile(`[ \t]+\n`)
 )
 
+// reasoningTags are the open and close of a model's reasoning block, which is
+// never for the room: the <think> pair most reasoning models use, and the
+// Gemma 4 channel, "<|channel>thought ... <channel|>".
+var reasoningTags = [][2]string{{"<think>", "</think>"}, {"<|channel>", "<channel|>"}}
+
+// stripScaffold removes what a model leaks of its chat template: the text it
+// generated past the end of its turn, its reasoning, and a code fence around
+// the whole reply. CleanReply and ParseReply both start here, exactly once, so
+// slash commands and prose are read from the same text and a reply is cleaned
+// the same way whichever path the runner took.
+func stripScaffold(raw string) string {
+	t := turnHeaderRe.ReplaceAllString(raw, "")
+	t = turnMarkRe.ReplaceAllString(t, "")
+	for _, tag := range reasoningTags {
+		open, close := tag[0], tag[1]
+		for {
+			i := strings.Index(t, open)
+			if i < 0 {
+				break
+			}
+			j := strings.Index(t[i:], close)
+			if j < 0 {
+				// Still open: the reasoning ran to the end of the reply.
+				t = t[:i]
+				break
+			}
+			t = t[:i] + t[i+j+len(close):]
+		}
+		// A close with no open is one whose opening never reached us: the
+		// template put it in the prompt, as DeepSeek's does with <think>, or
+		// the tokenizer swallowed it, which is how ">thought\n<channel|>Right
+		// now we're..." was once posted word for word. What precedes it is
+		// the reasoning.
+		if j := strings.Index(t, close); j >= 0 {
+			t = t[j+len(close):]
+		}
+	}
+	t = strings.TrimSpace(t)
+	if m := fenceRe.FindStringSubmatch(t); m != nil {
+		t = strings.TrimSpace(m[1])
+	}
+	return t
+}
+
 // CleanReply normalises raw model output into something postable, reporting
 // pass=true when the model chose to stay silent.
 //
 // Small models leak their scaffolding: a reasoning block, a code fence around
 // plain prose, their own name echoed as a transcript prefix, the whole reply in
-// quotes. None of that belongs in the room, and stripping it is cheaper than
-// prompting hard enough to prevent it.
+// quotes, the end of their turn and an invented next one. None of that belongs
+// in the room, and stripping it is cheaper than prompting hard enough to
+// prevent it.
 func CleanReply(raw, name string) (text string, pass bool) {
-	t := strings.TrimSpace(thinkRe.ReplaceAllString(raw, ""))
-	if m := fenceRe.FindStringSubmatch(t); m != nil {
-		t = strings.TrimSpace(m[1])
-	}
+	return cleanText(stripScaffold(raw), name)
+}
+
+// cleanText is CleanReply after stripScaffold, for a caller that has already
+// stripped the text: ParseReply, which takes the slash commands out in between.
+func cleanText(t, name string) (text string, pass bool) {
 	if isPass(t) {
 		return "", true
 	}
