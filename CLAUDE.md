@@ -144,6 +144,9 @@ block in `internal/api/events.go`, and `MessagesByArrival` in
 | `internal/mcp` | the Model Context Protocol transport: JSON-RPC over Streamable HTTP, sessions, a tool registry. No domain types; the api package registers the tools |
 | `internal/api` | HTTP API, SSE, serves the client, and the MCP tools at `/mcp` |
 | `internal/assets` | the embedded web client and `openapi.yaml` |
+| `internal/node` | the bootstrap: `Flags` defines every setting once, `Start` wires the packages above into a running node |
+| `cmd/unumara` | the command: a command line, `UNUMARA_*` env twins and a signal handler over `internal/node` |
+| `cmd/unumaralib` | the node as a C archive (`-buildmode=c-archive`) for embedding, as the iOS app does; JSON in and out, keyed by the flag names |
 | `deploy` | systemd unit and launchd plist; `cmd/unumara/deploy_test.go` checks they name real flags |
 
 **`internal/room` is the only way into a room's log.** It stamps, validates,
