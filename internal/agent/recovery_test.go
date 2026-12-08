@@ -127,3 +127,59 @@ func TestLateHistoryKeepsTranscriptOrderAndCurrentTrigger(t *testing.T) {
 		t.Fatal("fresh messages no longer trigger a turn")
 	}
 }
+
+// The loop may decide again the instant a turn is posted, before the pump has
+// delivered the post back through the room. Until the post is in history the
+// floor still sees somebody else as the last speaker, so with a message
+// pending from while the model was thinking the agent would be at the front
+// of the queue for a turn it had just taken, and speak twice in a row. The
+// post must therefore be in the runner's own state when perform returns, and
+// the pump's later copy of it must not be counted twice.
+func TestAPostIsInHistoryBeforeTheNextDecision(t *testing.T) {
+	svc, rm, ctx := newRoomService(t)
+	_, llm := newFakeLLM(t, nil, reply{text: "quite so."})
+	cfg := testAgent(rm, nil)
+	// Not started: no pump runs, so nothing reaches history but what the
+	// runner puts there itself.
+	r := NewRunner(svc, llm, make(chan struct{}, 1), cfg, testFloor(), false, quietLog())
+	r.here = []chat.Participant{
+		{Node: "node1", Name: cfg.Name, Kind: chat.AuthorAgent, AgentID: cfg.ID},
+		{Node: "node1", Name: "bruno", Kind: chat.AuthorAgent, AgentID: "agent2"},
+	}
+	asked, err := svc.Post(ctx, rm.ID, room.Author{Name: "bruno", Kind: chat.AuthorAgent, AgentID: "agent2"}, "well?")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.absorb(asked)
+	if _, speak := r.decide(); !speak {
+		t.Fatalf("the agent will not answer a question put to the room: %s", r.waiting)
+	}
+
+	r.takeTurn(ctx, "")
+
+	last, ok := lastSpoken(r.history)
+	if !ok || !r.isMine(last) {
+		t.Fatalf("the agent's own post is not in its history when its turn ends: %v", r.history)
+	}
+	if r.pendingFromOthers {
+		t.Fatal("the agent's own post left something pending")
+	}
+
+	// The pump delivers the same post a moment later.
+	msgs, err := svc.Messages(ctx, rm.ID, hlc.Stamp{}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range msgs {
+		r.absorb(m)
+	}
+	var mine int
+	for _, m := range r.history {
+		if r.isMine(m) {
+			mine++
+		}
+	}
+	if mine != 1 {
+		t.Fatalf("the agent's post appears %d times in its history", mine)
+	}
+}

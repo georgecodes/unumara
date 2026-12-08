@@ -527,14 +527,24 @@ func (r *Runner) takeTurn(ctx context.Context, nudge string) {
 }
 
 // perform posts the agent's turn: any words first, then the action.
+//
+// Each post is folded into the runner's own state here, before the pump
+// delivers it back through the room. The loop can decide again the moment
+// this returns, and until the post is in history the floor still sees
+// somebody else as the last speaker: with something pending from while the
+// model was thinking, that put the agent at the front of the queue for a
+// message it had just answered, and it spoke twice in a row. absorb is
+// idempotent on the arrival number, so the pump's copy is a no-op.
 func (r *Runner) perform(ctx context.Context, act *Call, text string) error {
 	author := room.Author{Name: r.cfg.Name, Kind: chat.AuthorAgent, AgentID: r.cfg.ID}
 
 	if text != "" {
 		r.log.Info("speaking", "text", text)
-		if _, err := r.svc.Post(ctx, r.cfg.Room, author, text); err != nil {
+		m, err := r.svc.Post(ctx, r.cfg.Room, author, text)
+		if err != nil {
 			return err
 		}
+		r.absorb(m)
 		r.noteSpoke()
 	}
 	if act == nil {
@@ -552,9 +562,11 @@ func (r *Runner) perform(ctx context.Context, act *Call, text string) error {
 		return err
 	default:
 		r.log.Info("acting", "action", act.Describe(r.cfg.Name))
-		if _, err := r.svc.PostAction(ctx, r.cfg.Room, author, act.Def.Text, act.Recipient()); err != nil {
+		m, err := r.svc.PostAction(ctx, r.cfg.Room, author, act.Def.Text, act.Recipient())
+		if err != nil {
 			return err
 		}
+		r.absorb(m)
 		r.noteSpoke()
 		return nil
 	}
