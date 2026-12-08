@@ -645,6 +645,18 @@ func TestContextSizeIsWrittenAtItsNodeAndReplicates(t *testing.T) {
 	eventually(t, "studio to learn barn's models", func() bool {
 		return len(studio.modelsFor(barn.nodeID())) == 1
 	})
+	// The greeting applies barn's record, models and all, a moment before
+	// the link claims barn's id; a proxied write routes by that claim, so
+	// wait for the link itself or the write can find "no link" on a slow
+	// machine. Seen once in CI under -race.
+	eventually(t, "studio's link to barn to be up", func() bool {
+		for _, st := range studio.mgr.Status() {
+			if st.Node == barn.nodeID() && st.Connected {
+				return true
+			}
+		}
+		return false
+	})
 
 	size := 16384
 	got, err := studio.mgr.WriteNodeAt(ctx, barn.nodeID(), NodeWrite{ContextSize: &size})
