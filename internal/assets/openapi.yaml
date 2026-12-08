@@ -53,7 +53,7 @@ info:
     no accounts: a token asserts a display name and nothing more.
 
 servers:
-  - url: http://localhost:8080
+  - url: http://localhost:18080
     description: A node on this machine
 
 tags:

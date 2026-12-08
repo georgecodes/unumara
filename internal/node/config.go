@@ -61,7 +61,7 @@ type Config struct {
 func Flags(fs *flag.FlagSet) *Config {
 	c := &Config{}
 	fs.StringVar(&c.Name, "name", DefaultName(), "this node's name, shown in the cluster and used to qualify colliding participant names")
-	fs.StringVar(&c.Addr, "addr", "127.0.0.1:8080", "address to listen on")
+	fs.StringVar(&c.Addr, "addr", "127.0.0.1:18080", "address to listen on")
 	fs.StringVar(&c.DBPath, "db", "unumara.db", "path to this node's sqlite replica")
 	fs.DurationVar(&c.PresenceTTL, "presence-ttl", 90*time.Second, "how long a participant stays listed without contact")
 	fs.StringVar(&c.LogLevel, "log", "info", "log level: debug, info, warn or error")
@@ -85,7 +85,7 @@ func Flags(fs *flag.FlagSet) *Config {
 	fs.StringVar(&c.ClusterKeyFile, "cluster-key-file", "", "read the cluster key from this file instead")
 	fs.BoolVar(&c.PeerInsecure, "peer-insecure", false,
 		"run peer links in the clear instead of deriving TLS from the cluster key; the key then travels in plaintext and is replayable")
-	fs.Var((*peerList)(&c.Peers), "peer", "address of a peer node, e.g. barn:8080 (repeatable, or comma-separated)")
+	fs.Var((*peerList)(&c.Peers), "peer", "address of a peer node, e.g. barn:18081 (repeatable, or comma-separated)")
 
 	fs.StringVar(&c.MCPAccess, "mcp-access", string(api.MCPRead),
 		"what an external agent connecting over MCP at /mcp may do: none, read (rooms, messages, the fleet), "+

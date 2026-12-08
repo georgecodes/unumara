@@ -13,7 +13,7 @@ import (
 )
 
 // defaultPeerPort is assumed for an address that names no port.
-const defaultPeerPort = "8081"
+const defaultPeerPort = "18081"
 
 // Manager keeps one link open to every peer it knows about.
 //
@@ -226,7 +226,7 @@ func (m *Manager) Status() []Status {
 
 // claimNode records that addr is the link serving the given peer node,
 // reporting false if another address already is. Two addresses for one machine
-// — "localhost:8081" and "127.0.0.1:8081", say — would otherwise each open a
+// — "localhost:18081" and "127.0.0.1:18081", say — would otherwise each open a
 // link and replicate everything twice.
 func (m *Manager) claimNode(nodeID, addr string) bool {
 	m.mu.Lock()
