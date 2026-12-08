@@ -6,17 +6,17 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"unumara/internal/node"
 )
 
-func newSet() (*flag.FlagSet, *string, *time.Duration, *bool, *peerList) {
+// newSet is the node's real flag set, so the tests exercise the same types
+// (durations, booleans, the repeatable -peer) the binary parses.
+func newSet() (*flag.FlagSet, *string, *time.Duration, *bool, *[]string) {
 	fs := flag.NewFlagSet("test", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	addr := fs.String("addr", "127.0.0.1:8080", "")
-	ttl := fs.Duration("presence-ttl", 90*time.Second, "")
-	insecure := fs.Bool("peer-insecure", false, "")
-	var peers peerList
-	fs.Var(&peers, "peer", "")
-	return fs, addr, ttl, insecure, &peers
+	cfg := node.Flags(fs)
+	return fs, &cfg.Addr, &cfg.PresenceTTL, &cfg.PeerInsecure, &cfg.Peers
 }
 
 func mapEnv(m map[string]string) func(string) (string, bool) {
