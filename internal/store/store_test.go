@@ -667,7 +667,7 @@ func TestSetRoomMetaRejectsDuplicateName(t *testing.T) {
 func TestUpsertNodeKeepsNewestRecordButAlwaysNotesContact(t *testing.T) {
 	s, ctx := openTest(t)
 	n := chat.Node{
-		ID: "n2", Name: "barn", Addr: "barn:8080",
+		ID: "n2", Name: "barn", Addr: "barn:18080",
 		Models: []string{"qwen3.5:4b", "llama3.3:70b"}, Loaded: []string{"qwen3.5:4b"},
 		LastSeen: epoch, Updated: stamp("n2", 10, 0),
 	}

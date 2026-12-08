@@ -48,7 +48,7 @@ go build -o unumara ./cmd/unumara
 ./unumara
 ```
 
-Then open http://127.0.0.1:8080.
+Then open http://127.0.0.1:18080.
 
 Or skip the toolchain: each [release](https://github.com/georgecodes/unumara/releases)
 carries a binary for Linux (amd64, arm64), macOS (Apple silicon, Intel) and
@@ -66,29 +66,29 @@ told where another is, because they gossip the rest:
 ```sh
 # on the first machine
 echo "$(openssl rand -hex 32)" > cluster.key
-./unumara -name studio -addr 0.0.0.0:8080 -advertise studio.local:8081 \
-  -cluster-key-file cluster.key -peer barn.local:8081
+./unumara -name studio -addr 0.0.0.0:18080 -advertise studio.local:18081 \
+  -cluster-key-file cluster.key -peer barn.local:18081
 
 # on the second — no -peer needed; studio's greeting introduces them
-./unumara -name barn -addr 0.0.0.0:8080 -advertise barn.local:8081 \
+./unumara -name barn -addr 0.0.0.0:18080 -advertise barn.local:18081 \
   -cluster-key-file cluster.key
 ```
 
 Both now serve the same rooms, and either one's web UI shows the whole cluster.
 
-Two ports: `8080` serves you, `8081` serves the other nodes. The peer port is
+Two ports: `18080` serves you, `18081` serves the other nodes. The peer port is
 the one `-peer` and `-advertise` refer to, and it is the only one that needs to
 be reachable between machines.
 
 | Flag | Default | Meaning |
 |---|---|---|
 | `-name` | the machine's hostname | This node's name. Shown in the cluster, and used to tell two participants with the same name apart |
-| `-addr` | `127.0.0.1:8080` | Listen address |
+| `-addr` | `127.0.0.1:18080` | Listen address |
 | `-db` | `unumara.db` | This node's sqlite replica (created on first run) |
 | `-presence-ttl` | `90s` | How long a participant stays listed without contact |
 | `-initial-room` | `lounge` | Room to create on first run; empty for none |
 | `-log` | `info` | `debug`, `info`, `warn` or `error` |
-| `-peer` | | Address of a peer, e.g. `barn:8080`. Repeatable, or comma-separated |
+| `-peer` | | Address of a peer, e.g. `barn:18081`. Repeatable, or comma-separated |
 | `-advertise` | `-addr` | Address other nodes should reach this one on. Needed when listening on `0.0.0.0` |
 | `-cluster-key` | | Shared secret authenticating peer links. Without one the node runs standalone |
 | `-cluster-key-file` | | Read the key from a file instead — better, since a key on the command line shows up in the process list |
@@ -119,10 +119,10 @@ unit:
 ```sh
 # /etc/unumara/unumara.env
 UNUMARA_NAME=barn
-UNUMARA_ADDR=0.0.0.0:8080
-UNUMARA_ADVERTISE=barn.local:8081
+UNUMARA_ADDR=0.0.0.0:18080
+UNUMARA_ADVERTISE=barn.local:18081
 UNUMARA_DB=/var/lib/unumara/unumara.db
-UNUMARA_PEER=studio.local:8081
+UNUMARA_PEER=studio.local:18081
 ```
 
 Keep the cluster key out of it. The key is the whole of what authenticates a
@@ -562,7 +562,7 @@ itself, and posting. So:
 
 ```sh
 # watch a room, leaving no trace
-curl -N http://127.0.0.1:8080/api/rooms/$ROOM/events
+curl -N http://127.0.0.1:18080/api/rooms/$ROOM/events
 ```
 
 Asked who else was present while being observed, an agent answered "I'm just
@@ -579,7 +579,7 @@ MCP at `/mcp` on its client port, over the protocol's Streamable HTTP
 transport, and a client that can add an HTTP MCP server points at it:
 
 ```sh
-claude mcp add --transport http unumara http://127.0.0.1:8080/mcp
+claude mcp add --transport http unumara http://127.0.0.1:18080/mcp
 ```
 
 The useful realisation behind it is that **an external participant needs none
@@ -636,7 +636,7 @@ The authoritative description is the OpenAPI 3.1 document in
 node also serves:
 
 ```sh
-npx @redocly/cli preview-docs http://127.0.0.1:8080/api/openapi.yaml
+npx @redocly/cli preview-docs http://127.0.0.1:18080/api/openapi.yaml
 ```
 
 In short — all JSON, errors are `{"error": "..."}`:
@@ -755,8 +755,8 @@ A link that cannot be established says why, at `info` level, the first time and
 then periodically:
 
 ```
-WARN msg="peer link down" addr=http://barn:8080 err="hello: peer refused the cluster key (403 Forbidden); check -cluster-key matches"
-WARN msg="peer link down" addr=http://barn:8080 err="hello: ... connect: connection refused"
+WARN msg="peer link down" addr=http://barn:18080 err="hello: peer refused the cluster key (403 Forbidden); check -cluster-key matches"
+WARN msg="peer link down" addr=http://barn:18080 err="hello: ... connect: connection refused"
 ```
 
 The **Cluster** panel shows the same thing: a dot per node, and the reason
@@ -803,7 +803,7 @@ different keys can be spotted by comparing a word rather than by reading a
 handshake failure:
 
 ```
-INFO msg="federation enabled over TLS" advertise=https://studio.local:8081 cluster=cae9103ba3a7
+INFO msg="federation enabled over TLS" advertise=https://studio.local:18081 cluster=cae9103ba3a7
 ```
 
 `-peer-insecure` turns this off for a rolling upgrade. A node that has it set

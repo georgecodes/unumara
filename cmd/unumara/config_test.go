@@ -65,7 +65,7 @@ func TestUnsetEnvLeavesDefaults(t *testing.T) {
 	if err := applyEnv(fs, mapEnv(nil)); err != nil {
 		t.Fatal(err)
 	}
-	if *addr != "127.0.0.1:8080" || *ttl != 90*time.Second || *insecure || len(*peers) != 0 {
+	if *addr != "127.0.0.1:18080" || *ttl != 90*time.Second || *insecure || len(*peers) != 0 {
 		t.Errorf("defaults changed: addr=%q ttl=%v insecure=%v peers=%v", *addr, *ttl, *insecure, *peers)
 	}
 }

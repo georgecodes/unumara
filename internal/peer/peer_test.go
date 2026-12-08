@@ -828,15 +828,15 @@ func TestNormaliseAddresses(t *testing.T) {
 		in, want string
 		ok       bool
 	}{
-		{"barn:8080", "http://barn:8080", true},
-		{"http://barn:8080", "http://barn:8080", true},
-		{"//barn:8080", "http://barn:8080", true},
-		{"barn", "http://barn:8081", true},
-		{"localhost:8081", "http://127.0.0.1:8081", true},
-		{"http://localhost:8081", "http://127.0.0.1:8081", true},
+		{"barn:18080", "http://barn:18080", true},
+		{"http://barn:18080", "http://barn:18080", true},
+		{"//barn:18080", "http://barn:18080", true},
+		{"barn", "http://barn:18081", true},
+		{"localhost:18081", "http://127.0.0.1:18081", true},
+		{"http://localhost:18081", "http://127.0.0.1:18081", true},
 		{"https://barn:8443", "https://barn:8443", true},
 		// Not somewhere a peer can dial.
-		{"0.0.0.0:8080", "", false},
+		{"0.0.0.0:18080", "", false},
 		{"", "", false},
 		{"   ", "", false},
 		{"://nonsense", "", false},
@@ -853,12 +853,12 @@ func TestNormaliseAddresses(t *testing.T) {
 // supplied without one.
 func TestNormaliseAppliesTheClusterScheme(t *testing.T) {
 	for _, tc := range []struct{ in, want string }{
-		{"barn:8080", "https://barn:8080"},
-		{"//barn:8080", "https://barn:8080"},
-		{"barn", "https://barn:8081"},
+		{"barn:18080", "https://barn:18080"},
+		{"//barn:18080", "https://barn:18080"},
+		{"barn", "https://barn:18081"},
 		// An explicit scheme is kept, so one machine can still be reached in
 		// the clear while a cluster is being upgraded.
-		{"http://barn:8080", "http://barn:8080"},
+		{"http://barn:18080", "http://barn:18080"},
 		{"https://barn:8443", "https://barn:8443"},
 	} {
 		got, ok := normalise(tc.in, "https")
@@ -1418,7 +1418,7 @@ func TestPeerSchemaMismatchIsReported(t *testing.T) {
 
 	// A peer claiming a schema from the future.
 	ahead := chat.Node{
-		ID: "node2", Name: "barn", Addr: "barn:8080",
+		ID: "node2", Name: "barn", Addr: "barn:18080",
 		Schema: store.SchemaVersion() + 5, Version: "deadbeef",
 		Models: []string{}, LastSeen: time.Now(),
 		Updated: hlc.Stamp{Wall: time.Now().UnixMilli(), Node: "node2"},
@@ -1449,7 +1449,7 @@ func TestPeerSchemaMismatchIsReported(t *testing.T) {
 	}
 
 	// Our own record carries ours, so the two can be compared at all.
-	self := studio.svc.SelfNode(ctx, "studio:8080", nil, nil)
+	self := studio.svc.SelfNode(ctx, "studio:18080", nil, nil)
 	if self.Schema != store.SchemaVersion() {
 		t.Errorf("our schema = %d, want %d", self.Schema, store.SchemaVersion())
 	}
@@ -1465,7 +1465,7 @@ func TestPeerWithNoSchemaCountsAsSkewed(t *testing.T) {
 	studio := newNode(t, "studio")
 
 	old := chat.Node{
-		ID: "node2", Name: "barn", Addr: "barn:8080",
+		ID: "node2", Name: "barn", Addr: "barn:18080",
 		Models: []string{}, LastSeen: time.Now(),
 		Updated: hlc.Stamp{Wall: time.Now().UnixMilli(), Node: "node2"},
 		// Schema and Version deliberately absent.

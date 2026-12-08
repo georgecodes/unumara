@@ -42,13 +42,13 @@
 		<string>/usr/local/var/unumara/unumara.db</string>
 		<!-- Where browsers connect; the peer protocol listens one port higher. -->
 		<key>UNUMARA_ADDR</key>
-		<string>0.0.0.0:8080</string>
+		<string>0.0.0.0:18080</string>
 		<!-- This machine's name or IP and the peer port, for other nodes to
-		     dial, e.g. studio.local:8081. Needed when listening on 0.0.0.0.
+		     dial, e.g. studio.local:18081. Needed when listening on 0.0.0.0.
 		     Empty takes the default, which is the peer listen address. -->
 		<key>UNUMARA_ADVERTISE</key>
 		<string></string>
-		<!-- Another node's peer address, e.g. barn.local:8081. One is enough;
+		<!-- Another node's peer address, e.g. barn.local:18081. One is enough;
 		     they gossip the rest. Empty means dial nobody. -->
 		<key>UNUMARA_PEER</key>
 		<string></string>

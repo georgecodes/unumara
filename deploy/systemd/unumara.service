@@ -37,7 +37,7 @@ LoadCredential=cluster-key:/etc/unumara/cluster.key
 StateDirectory=unumara
 WorkingDirectory=/var/lib/unumara
 Environment=UNUMARA_DB=/var/lib/unumara/unumara.db
-Environment=UNUMARA_ADDR=0.0.0.0:8080
+Environment=UNUMARA_ADDR=0.0.0.0:18080
 EnvironmentFile=-/etc/unumara/unumara.env
 
 # The node shuts down cleanly on SIGTERM and gives in-flight requests five

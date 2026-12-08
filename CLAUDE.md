@@ -27,7 +27,7 @@ or `internal/api/events.go`.
 
 ```sh
 go build -o unumara ./cmd/unumara
-./unumara                       # one node, http://127.0.0.1:8080
+./unumara                       # one node, http://127.0.0.1:18080
 
 go test ./...
 go test -race -count=1 ./...       # run this before committing; see below
